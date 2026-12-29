@@ -26,7 +26,7 @@ use tokio::time::timeout;
 
 use crate::conn::Ctx;
 use crate::mounts::{
-    LiveInfo, MetaState, MetadataUpdate, MountRuntime, SourceInfo, SourceSlot, StreamHeader,
+    Kicked, LiveInfo, MetaState, MetadataUpdate, MountRuntime, SourceInfo, SourceSlot, StreamHeader,
 };
 
 /// A source that loses sync for this many bytes is no longer sending its codec; dropped.
@@ -61,6 +61,7 @@ pub(crate) enum End {
     TakenOver,
     /// A reload removed the mount.
     MountRemoved,
+    TokenRevoked,
 }
 
 impl End {
@@ -83,6 +84,7 @@ impl End {
             Self::WriteError => "could not send the handshake reply",
             Self::TakenOver => "replaced by a new source (takeover)",
             Self::MountRemoved => "the mount was removed by a config reload",
+            Self::TokenRevoked => "its access token was revoked",
         }
     }
 }
@@ -433,8 +435,12 @@ impl Session {
             let read = tokio::select! {
                 // Both cancel-safe: a kick is kept until awaited, `read_buf` loses nothing.
                 biased;
-                removed = slot.kicked() => {
-                    return if removed { End::MountRemoved } else { End::TakenOver };
+                why = slot.kicked() => {
+                    return match why {
+                        Kicked::MountRemoved => End::MountRemoved,
+                        Kicked::TakenOver => End::TakenOver,
+                        Kicked::TokenRevoked => End::TokenRevoked,
+                    };
                 }
                 read = timeout(idle, stream.read_buf(pending)) => read,
             };

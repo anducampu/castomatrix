@@ -4,14 +4,15 @@
 //!   (`{"v":1,"mount":"/live","events":[...]}`, schema `docs/schema/metadata-v1.json`
 //!   `$defs/history`). `{mount}` is the mount path without its leading `/`.
 //! - `POST /api/v1/mounts/{mount}/metadata` (spec "Sending metadata"): a JSON update
-//!   (`docs/schema/metadata-post-v1.json`) with the mount's source or metadata password as a
-//!   Bearer token or Basic auth. Answers `200 {"seq": N}`, `202` for a `delay_ms` update, or a
+//!   (`docs/schema/metadata-post-v1.json`) with an access token for the
+//!   mount, or its source or metadata password, as a Bearer token or Basic auth. Answers `200 {"seq": N}`, `202` for a `delay_ms` update, or a
 //!   JSON error.
 //!
 //! No mount is private in v0.1; once listener auth lands (v0.2) private mounts need the
 //! stream's credential here too.
 
 use bytes::BytesMut;
+use cmx_auth::Permission;
 use cmx_icy::auth::parse_basic;
 use cmx_icy::request::{Method, RequestHead};
 use cmx_meta::json::{PostError, PostV1};
@@ -129,7 +130,7 @@ fn history(mount: &MountRuntime) -> String {
     })
 }
 
-fn json(head: &RequestHead, status: u16, reason: &str, body: &str) -> Vec<u8> {
+pub(crate) fn json(head: &RequestHead, status: u16, reason: &str, body: &str) -> Vec<u8> {
     response::with_type(head.version, status, reason, JSON, &[], body)
 }
 
@@ -148,7 +149,13 @@ fn error_body(code: &str, detail: &str) -> String {
     .unwrap_or_default()
 }
 
-fn error(head: &RequestHead, status: u16, reason: &str, code: &str, detail: &str) -> Vec<u8> {
+pub(crate) fn error(
+    head: &RequestHead,
+    status: u16,
+    reason: &str,
+    code: &str,
+    detail: &str,
+) -> Vec<u8> {
     json(head, status, reason, &error_body(code, detail))
 }
 
@@ -221,7 +228,8 @@ where
         .into_iter()
         .flatten()
         .collect();
-    let login = Logins::check(ctx, peer, AuthKind::Api, &secrets, &password).await;
+    let may = Permission::SetMetadata(path);
+    let (login, _) = Logins::check(ctx, peer, AuthKind::Api, &secrets, &password, may).await;
     match login {
         Login::LockedOut(left) => return crate::lockout::too_many(head.version, left),
         Login::Busy => return crate::logins::busy(head.version),

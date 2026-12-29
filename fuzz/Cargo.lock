@@ -401,6 +401,7 @@ version = "0.2.0-alpha.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "cmx-auth",
  "cmx-codec",
  "cmx-core",
  "cmx-icy",

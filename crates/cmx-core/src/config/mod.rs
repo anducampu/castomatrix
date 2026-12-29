@@ -139,6 +139,14 @@ pub struct ServerConfig {
     /// ([`secrets`]). A name is looked up here and in the environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_file: Option<std::path::PathBuf>,
+    /// Directory of the state file (access tokens), read at start only. Default:
+    /// `/var/lib/castomatrix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<std::path::PathBuf>,
+    /// Unix socket for `castomatrix token`, read at start only. Default:
+    /// `/run/castomatrix/control.sock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_socket: Option<std::path::PathBuf>,
     /// Start even when a configured password is weak (spec "Security model"). Off by default.
     #[serde(default)]
     pub allow_weak_passwords: bool,
@@ -207,6 +215,8 @@ impl Default for ServerConfig {
             name: default_name(),
             admin_password_env: None,
             secrets_file: None,
+            state_dir: None,
+            control_socket: None,
             allow_weak_passwords: false,
             admin_contact: None,
             location: None,
@@ -690,6 +700,14 @@ impl Config {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
         if let Some(problem) = self.tls.problem() {
             return invalid(problem);
+        }
+        for (name, path) in [
+            ("state_dir", &self.server.state_dir),
+            ("control_socket", &self.server.control_socket),
+        ] {
+            if path.as_ref().is_some_and(|p| !p.is_absolute()) {
+                return invalid(format!("server.{name} must be an absolute path"));
+            }
         }
         self.validate_listen()?;
         for (purpose, var) in self.secret_env_vars() {

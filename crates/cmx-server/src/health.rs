@@ -6,6 +6,8 @@
 //!   from the moment shutdown begins, so a balancer stops sending traffic before sockets close.
 //!   It never depends on a source being live: a server with no source still answers listeners.
 //!
+//! - `/readyz` is `503` too while there is a state file that can't be used: access tokens don't work.
+//!
 //! Capacity, drain, certificate and origin checks arrive with later milestones (v0.2, v0.4).
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -42,12 +44,21 @@ impl Readiness {
 }
 
 /// Answers `/healthz` (`ready == false`) or `/readyz` (`ready == true`).
-pub(crate) fn answer(head: &RequestHead, ready: bool, state: &Readiness) -> Vec<u8> {
+/// `state_unusable`: access tokens can't be checked.
+pub(crate) fn answer(
+    head: &RequestHead,
+    ready: bool,
+    state: &Readiness,
+    state_unusable: bool,
+) -> Vec<u8> {
     let head_only = head.method == Method::Head;
     let (status, reason, body) = if !ready {
         (200, "OK", "ok\n")
     } else {
         match state.get() {
+            READY if state_unusable => {
+                (503, "Service Unavailable", "the state file can't be used\n")
+            }
             READY => (200, "OK", "ready\n"),
             STARTING => (503, "Service Unavailable", "starting\n"),
             _ => (503, "Service Unavailable", "shutting down\n"),
@@ -82,7 +93,7 @@ mod tests {
             Readiness::set_stopping,
         ] {
             step(&s);
-            let r = text(answer(&req("GET", "/healthz"), false, &s));
+            let r = text(answer(&req("GET", "/healthz"), false, &s, false));
             assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
             assert!(r.ends_with("\r\n\r\nok\n"), "{r}");
         }
@@ -91,7 +102,7 @@ mod tests {
     #[test]
     fn readyz_follows_the_lifecycle() {
         let s = Readiness::default();
-        let get = |s: &Readiness| text(answer(&req("GET", "/readyz"), true, s));
+        let get = |s: &Readiness| text(answer(&req("GET", "/readyz"), true, s, false));
         let r = get(&s);
         assert!(r.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{r}");
         assert!(r.ends_with("\r\n\r\nstarting\n"), "{r}");
@@ -111,7 +122,7 @@ mod tests {
     fn head_has_no_body() {
         let s = Readiness::default();
         s.set_ready();
-        let r = text(answer(&req("HEAD", "/readyz"), true, &s));
+        let r = text(answer(&req("HEAD", "/readyz"), true, &s, false));
         assert!(r.contains("\r\nContent-Length: 6\r\n"), "{r}");
         assert!(r.ends_with("\r\n\r\n"), "{r}");
     }

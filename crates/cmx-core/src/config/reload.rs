@@ -2,7 +2,8 @@
 //! change that would drop a mount is reported before it applies).
 //!
 //! [`plan`] compares the running config with a new one, key by key (on their resolved TOML
-//! form), and returns the config to apply plus a report. Everything applies live except `server.workers` (needs a restart); a removed
+//! form), and returns the config to apply plus a report. Everything applies live except `server.workers`, `server.state_dir` and
+//! `server.control_socket` (they need a restart); a removed
 //! mount is flagged, since it closes that mount's source and listeners.
 
 use std::collections::BTreeMap;
@@ -94,8 +95,11 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
         let mut d = Vec::new();
         diff_values(section, a.get(section), b.get(section), &mut d);
         for (what, o, n) in d {
-            // The runtime's threads are started once.
-            let restart = what == "server.workers";
+            // Threads are started, and these files opened, once.
+            let restart = matches!(
+                what.as_str(),
+                "server.workers" | "server.state_dir" | "server.control_socket"
+            );
             changes.push(Change {
                 detail: if restart {
                     format!("{o} → {n} (needs a restart)")

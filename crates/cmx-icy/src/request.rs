@@ -44,6 +44,7 @@ pub enum Method {
     Source,
     Post,
     Options,
+    Delete,
 }
 
 impl Method {
@@ -55,6 +56,7 @@ impl Method {
             "SOURCE" => Self::Source,
             "POST" => Self::Post,
             "OPTIONS" => Self::Options,
+            "DELETE" => Self::Delete,
             _ => return None,
         })
     }
@@ -68,6 +70,7 @@ impl Method {
             Self::Source => "SOURCE",
             Self::Post => "POST",
             Self::Options => "OPTIONS",
+            Self::Delete => "DELETE",
         }
     }
 }

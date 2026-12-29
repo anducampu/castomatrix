@@ -31,7 +31,8 @@ origin/edge scaling, deep per-mount configuration, and a modern security and ope
   Prometheus `/metrics`, config reload without dropping listeners, a hardened systemd unit with
   socket activation, real client IPs behind Cloudflare and reverse proxies.
 - **Security:** memory-safe Rust without `unsafe`, passwords as Argon2id hashes or from the environment, weak ones
-  refused, wrong logins lock the client out.
+  refused, wrong logins lock the client out. New on `main`: an access token for each DJ or program, limited to mounts, with an
+  expiry, revocable while on air.
 - **From a 1-vCPU server to many cores** with the same config: 400 listeners over a real network
   took 5% of its vCPU; one core carried 15,000 on loopback. Measurements, including a
   comparison with Icecast 2.4.4 (also where Icecast is ahead): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).

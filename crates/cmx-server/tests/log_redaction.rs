@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cmx_auth::{NewToken, Role, Store, Tokens};
 use cmx_core::config::{Config, ListenAddress};
 use cmx_server::Server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -109,12 +110,33 @@ async fn credentials_never_reach_the_log() {
             }
         });
     }
+    // Access tokens: one that works, one that is not allowed here, one that doesn't exist.
+    let state = std::env::temp_dir().join(format!("cmx-redaction-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    let mut access = Vec::new();
+    {
+        let tokens = Tokens::load(Store::open(&state).unwrap()).unwrap();
+        for (role, mounts) in [
+            (Role::Source, vec!["/live".to_owned()]),
+            (Role::Viewer, vec![]),
+        ] {
+            let new = NewToken {
+                name: "DJ".into(),
+                role,
+                mounts,
+                expires: None,
+            };
+            let (_, secret) = tokens.create(new, 1).unwrap();
+            access.push(secret.reveal().to_owned());
+        }
+    }
+    access.push(format!("cmxt_00000000_{}", "7".repeat(32)));
     let cfg = Config::parse(
-        &(r#"
-[server]
+        &(format!("[server]\nstate_dir = {state:?}\n")
+            + r#"
 admin_password_env = "ADMIN"
 [limits]
-auth_max_failures = 3
+auth_max_failures = 9
 [defaults.mount]
 metadata_rate_limit = "0s"
 [[listen]]
@@ -124,9 +146,7 @@ roles = ["listeners", "api", "sources", "admin"]
 path = "/live"
 source_password_env = "PW"
 metadata_password_env = "META"
-"#
-        .to_owned()
-            + &relays),
+"# + &relays),
     )
     .unwrap();
     let server = Server::bind_with_env(cfg, |v| match v {
@@ -234,6 +254,18 @@ metadata_password_env = "META"
         post(format!("Bearer {META_PW}")),
         get(&format!("{updinfo}&pass={SOURCE_PW}"), ""),
     ];
+    // Before the lockout.
+    for token in &access {
+        requests.insert(0, get(&format!("{updinfo}&pass={token}"), ""));
+        requests.insert(0, post(format!("Bearer {token}")));
+        requests.insert(
+            0,
+            format!(
+                "PUT /live HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+                basic("source", token)
+            ),
+        );
+    }
     requests.push(format!(
         "PUT /live HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
         basic("source", SOURCE_PW)
@@ -251,6 +283,7 @@ metadata_password_env = "META"
         "metadata updated",
         "bad credentials",
         "locked out",
+        "token refused",
         "the server answered 401",
         "relay redirected",
         "the server redirects too many times",
@@ -274,6 +307,15 @@ metadata_password_env = "META"
             forms.push(base64(format!("{user}:{secret}").as_bytes()));
         }
     }
+    for token in &access {
+        // The part after the ID, in any form.
+        let hidden = token.rsplit('_').next().unwrap();
+        forms.push(hidden.to_owned());
+        for user in ["source", "admin", "playout"] {
+            forms.push(base64(format!("{user}:{token}").as_bytes()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&state);
     for f in &forms {
         assert!(!log.contains(f.as_str()), "{f:?} in the log:\n{log}");
     }

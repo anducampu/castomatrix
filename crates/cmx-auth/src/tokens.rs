@@ -39,6 +39,9 @@ pub enum ChangeError {
         "revoked until the server restarts, but not in the state file: {0}. Revoke it again when that is solved"
     )]
     RevokedInMemoryOnly(StoreError),
+    /// The change itself broke off; see the log.
+    #[error("the change failed")]
+    Failed,
 }
 
 /// All tokens, in memory and in the state file.
@@ -95,6 +98,11 @@ impl Tokens {
     pub fn get(&self, id: &str) -> Option<Arc<Token>> {
         let known = self.known.read().unwrap_or_else(PoisonError::into_inner);
         known.get(id).cloned()
+    }
+
+    /// True if there are none.
+    pub fn is_empty(&self) -> bool {
+        self.list_len() == 0
     }
 
     /// All tokens, the oldest first.

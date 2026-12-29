@@ -7,6 +7,7 @@
 //! Icecast refuses Opus and FLAC mounts while still reporting success, Castomatrix accepts
 //! every codec and reports failures as failures.
 
+use cmx_auth::Permission;
 use cmx_icy::auth::parse_basic;
 use cmx_icy::query;
 use cmx_icy::request::RequestHead;
@@ -116,7 +117,10 @@ pub(crate) async fn metadata(head: &RequestHead, peer: Peer, ctx: &Ctx) -> Vec<u
         b"source" => mount.as_ref().and_then(|m| m.source_password()),
         _ => None,
     };
-    let login = Logins::check(ctx, peer, AuthKind::Admin, secret.as_slice(), &password).await;
+    // An access token goes with any user name.
+    let may = Permission::SetMetadata(mount.as_ref().map_or("", |m| &*m.path));
+    let secrets = secret.as_slice();
+    let (login, _) = Logins::check(ctx, peer, AuthKind::Admin, secrets, &password, may).await;
     match login {
         Login::LockedOut(left) => return crate::lockout::too_many(head.version, left),
         Login::Busy => return crate::logins::busy(head.version),

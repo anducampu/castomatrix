@@ -163,7 +163,7 @@ Content-Type: application/json
 ```
 
 - Every field is optional, but at least one of `title`, `artist` or `stream_title` must be present. `stream_title` sets the ICY `Artist - Title` text directly, for sources that only have one string.
-- **Credentials.** v0.1 accepts the mount's source password, or a separate `metadata_password_env` (write metadata only, cannot publish audio), sent as a Bearer token or Basic auth. From v0.3 these are scoped API tokens (`metadata:write` on named mounts), so playout software never holds a credential that can publish or hijack audio.
+- **Credentials.** v0.1 accepts the mount's source password, or a separate `metadata_password_env` (write metadata only, cannot publish audio), sent as a Bearer token or Basic auth. From v0.3 also an access token with the role `metadata` on named mounts, so playout software never holds a credential that can publish or hijack audio.
 - **Strict input.** The body is capped at 16 KiB and must match the schema. Unknown fields are rejected and types are checked. Text is sanitised (control characters, per-field length caps). `artwork_url` must be `https:` (or a relative path on the same server), and the server never fetches it, so it can't be used for server-side requests to internal addresses. Auth failures count towards the per-IP lockout. The per-mount rate limit applies.
 - **Scheduling.** `delay_ms` (0–60,000) applies the change that many milliseconds of stream time after the current head. Playout software that knows its encoder delay can line a title change up with the real start of a track.
 - **Honest answers.** `200` with `{"seq": 42, "media_time_ms": 8123400}`, or `4xx` with `{"error": "rate_limited" | "invalid_field" | "no_source" | …, "detail": "…"}`.
@@ -295,8 +295,11 @@ The defaults are safe. An operator has to opt out of security, never opt in.
 
 **Identity and access**
 
-- **Roles (RBAC):** `admin` (everything), `operator` (mounts, metadata, kick listeners), `source` (publish to named mounts), `viewer` (read stats). A role is bound to a user or to an API token.
-- **Per-mount, per-DJ source tokens.** Each can be revoked and given an expiry. One leaked token no longer exposes every mount.
+- **Roles (RBAC):** `admin` (everything), `operator` (mounts, metadata, kick listeners), `source` (publish to named mounts and set their titles), `metadata` (only set the titles of named mounts), `viewer` (read stats). A role is bound to a user or to an API token.
+- **Per-mount, per-DJ source tokens.** Each can be revoked and given an expiry. One leaked token no longer exposes every mount. Revoking one ends its source at once; an expired one starts nothing new, but a show on air goes on.
+- **Form:** `cmxt_<ID>_<secret>`, 160 random bits, stored as SHA-256 (there is nothing to guess, so no slow hash). The ID is public and appears in logs.
+- **Control socket.** `castomatrix token` manages them on the server's own machine, through a Unix socket that answers only root and the server's user. So there is no default admin password.
+- **A state file that can't be used** never takes the server off air: passwords from the config work, tokens are refused, `/readyz` fails. It is never replaced by an empty one.
 - The secrets file holds passwords only as Argon2id hashes; tokens are stored only as hashes. A password can also come from an environment variable, plain or hashed. Never in the main config.
 - Hashes are checked off the streaming threads, one at a time, with a bounded queue.
 - Admin UI: session cookies (`Secure`, `HttpOnly`, `SameSite=Strict`), TOTP and WebAuthn 2FA, login rate limiting.

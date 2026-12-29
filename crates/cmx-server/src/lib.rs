@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+mod access;
 mod admin;
 mod api;
 mod conn;
+pub mod control;
 mod cors;
 #[cfg(fuzzing)]
 #[doc(hidden)]
@@ -140,6 +142,9 @@ pub struct ReloadRequest {
     pub reply: tokio::sync::oneshot::Sender<Result<Vec<cmx_core::config::reload::Change>, String>>,
 }
 
+/// How often the state file learns which tokens were used.
+const SAVE_TOKEN_USE_EVERY: Duration = Duration::from_secs(60);
+
 type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Secrets by name: the secrets file's, else the environment's (never both,
@@ -158,6 +163,8 @@ pub struct Server {
     bound: Vec<Bound>,
     /// Accept loops accepting (the systemd watchdog pings only while all expected ones are).
     alive: Arc<std::sync::atomic::AtomicUsize>,
+    /// For `castomatrix token`.
+    control: Option<control::Control>,
     /// Secrets lookup, kept for reloads.
     env: Env,
     /// The secrets file as last read.
@@ -176,7 +183,9 @@ impl Server {
     /// the first address that can't be bound.
     pub async fn bind(cfg: Config) -> Result<Self, ServerError> {
         let shards = shard_count(&cfg);
-        Self::bind_inner(cfg, |var| std::env::var(var).ok(), clock_seq, shards).await
+        let server =
+            Self::bind_inner(cfg, |var| std::env::var(var).ok(), clock_seq, shards).await?;
+        server.with_state(true)
     }
 
     /// Like [`Server::bind`], with secrets looked up through `env` and metadata `seq`s from 1
@@ -191,7 +200,22 @@ impl Server {
             .filter(|_| cfg.server.workers.is_none())
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| shard_count(&cfg));
-        Self::bind_inner(cfg, env, || 0, shards).await
+        let server = Self::bind_inner(cfg, env, || 0, shards).await?;
+        server.with_state(false)
+    }
+
+    /// Opens the state file and the control socket: where the config says, or, with `defaults`,
+    /// in the directories a packaged server has.
+    fn with_state(mut self, defaults: bool) -> Result<Self, ServerError> {
+        let cfg = self.ctx.cfg();
+        let (state, socket) = (&cfg.server.state_dir, &cfg.server.control_socket);
+        if defaults || state.is_some() {
+            self.ctx.access.open(state.as_deref());
+        }
+        if defaults || socket.is_some() {
+            self.control = control::bind(socket.as_deref())?;
+        }
+        Ok(self)
     }
 
     async fn bind_inner(
@@ -242,6 +266,7 @@ impl Server {
         );
         Ok(Self {
             ctx: Arc::new(Ctx {
+                access: access::Access::off(),
                 logins: logins::Logins::new(&cfg.limits),
                 lockout: lockout::Lockout::new(&cfg.limits),
                 started: std::time::SystemTime::now(),
@@ -261,6 +286,7 @@ impl Server {
             connections,
             bound,
             alive: Arc::default(),
+            control: None,
             env: Arc::new(env),
             secrets,
             shards: Arc::new(shards),
@@ -325,6 +351,7 @@ impl Server {
             connections,
             bound,
             alive,
+            control,
             env,
             mut secrets,
             shards,
@@ -420,6 +447,16 @@ impl Server {
                 }
             }
         });
+        let control = control.map(|c| tokio::spawn(control::run(c, Arc::clone(&ctx))));
+        let token_use = tokio::spawn({
+            let ctx = Arc::clone(&ctx);
+            async move {
+                loop {
+                    tokio::time::sleep(SAVE_TOKEN_USE_EVERY).await;
+                    ctx.access.save_use().await;
+                }
+            }
+        });
         let acme = tokio::spawn(tls::acme::run(Arc::clone(&ctx), check_certificates));
         let mut conn_max = ctx.cfg().limits.max_connections;
         let shutdown = std::pin::pin!(shutdown);
@@ -457,12 +494,17 @@ impl Server {
         drop(pulls);
         certificates.abort();
         acme.abort();
+        token_use.abort();
+        if let Some(c) = control {
+            c.abort();
+        }
         // `/readyz` fails first, so in-flight checks see it before the sockets close.
         ctx.readiness.set_stopping();
         stop_tx.send_replace(true);
         while loops.join_next().await.is_some() {}
         // Last: nothing hands listeners over any more.
         shards.stop().await;
+        ctx.access.save_use().await;
     }
 }
 
@@ -583,6 +625,12 @@ async fn apply_reload(
     } else {
         *secrets = new_secrets;
         apply_settings(ctx, &lookup(secrets, &**env), connections, conn_max, &cfg);
+    }
+
+    if ctx.access.is_unusable() {
+        let (ctx, cfg) = (Arc::clone(ctx), Arc::clone(&ctx.cfg()));
+        let open = move || ctx.access.open(cfg.server.state_dir.as_deref());
+        let _ = tokio::task::spawn_blocking(open).await;
     }
 
     // Before any listener needs it.

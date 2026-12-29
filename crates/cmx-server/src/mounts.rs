@@ -144,6 +144,10 @@ struct SourceState {
     titles_from: Option<u64>,
     /// When the current (or last) source session started.
     started: Option<SystemTime>,
+    /// The ID of the access token the connected source logged in with.
+    token: Option<String>,
+    /// That token was revoked: the session must end.
+    revoked: bool,
 }
 
 /// Events kept per mount (spec "Metadata" → History: the last 50).
@@ -350,6 +354,17 @@ pub(crate) struct SourceSlot {
     by_relay: bool,
 }
 
+/// Why a source's session must end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kicked {
+    /// A new source takes the mount over.
+    TakenOver,
+    /// A reload removed the mount.
+    MountRemoved,
+    /// The access token it logged in with was revoked.
+    TokenRevoked,
+}
+
 /// Says that the mount has a relay, for as long as it exists.
 pub(crate) struct RelayClaim<'a>(&'a MountRuntime);
 
@@ -387,18 +402,26 @@ impl SourceSlot {
         self.mount.publish_live(Some(Arc::new(info)));
     }
 
-    /// Resolves when a new source takes the mount over; the session must then end.
-    /// Also when the mount is removed by a reload. Cancel-safe, and a kick that arrives while
+    /// Notes the access token its source logged in with.
+    pub(crate) fn set_token(&self, id: &str) {
+        self.mount.lock_source().token = Some(id.to_owned());
+    }
+
+    /// Resolves when the session must end, with the reason. Cancel-safe, and a kick that arrives while
     /// nobody waits is kept. A kept kick from a takeover that has since given up (it waited too
-    /// long) is ignored: the session goes on. True if the mount was removed.
-    pub(crate) async fn kicked(&self) -> bool {
+    /// long) is ignored: the session goes on.
+    pub(crate) async fn kicked(&self) -> Kicked {
         loop {
             self.kick.notified().await;
             if self.mount.is_removed() {
-                return true;
+                return Kicked::MountRemoved;
             }
-            if self.mount.lock_source().handover {
-                return false;
+            let state = self.mount.lock_source();
+            if state.revoked {
+                return Kicked::TokenRevoked;
+            }
+            if state.handover {
+                return Kicked::TakenOver;
             }
         }
     }
@@ -412,6 +435,7 @@ impl Drop for SourceSlot {
         }
         state.kick = None;
         state.by_relay = false;
+        state.token = None;
         // During a takeover the mount stays live: listeners keep their connections and wait
         // for the new source's audio. Under the lock, so a new source can't go live first.
         // So do they when an encoder leaves the mount to its relay.
@@ -496,6 +520,8 @@ impl MountRuntime {
                 has_relay: false,
                 titles_from: None,
                 started: None,
+                token: None,
+                revoked: false,
             }),
             released: Notify::new(),
             vacant: Notify::new(),
@@ -534,6 +560,25 @@ impl MountRuntime {
         // The reload nudges every ring its listeners may be reading after this.
         self.chain_changed.send_modify(|n| *n = n.wrapping_add(1));
         tracing::info!(mount = %self.path, listeners = self.listeners(), "mount removed");
+    }
+
+    /// True if the connected source logged in with this access token.
+    pub(crate) fn source_used(&self, token: &str) -> bool {
+        self.lock_source().token.as_deref() == Some(token)
+    }
+
+    /// Asks the connected source to leave if it logged in with this token, which was revoked.
+    /// True if it did.
+    pub(crate) fn end_source_of(&self, token: &str) -> bool {
+        let mut state = self.lock_source();
+        if state.token.as_deref() != Some(token) {
+            return false;
+        }
+        state.revoked = true;
+        if let Some(kick) = &state.kick {
+            kick.notify_one();
+        }
+        true
     }
 
     /// True once a reload removed the mount.
@@ -617,6 +662,8 @@ impl MountRuntime {
         let kick = Arc::new(Notify::new());
         state.kick = Some(Arc::clone(&kick));
         state.by_relay = by_relay;
+        state.token = None;
+        state.revoked = false;
         state.handover = false;
         let explicit_before = state
             .titles_from

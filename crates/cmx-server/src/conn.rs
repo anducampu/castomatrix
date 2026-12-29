@@ -25,6 +25,8 @@ pub(crate) struct Ctx {
     pub(crate) listeners: Arc<std::sync::atomic::AtomicUsize>,
     /// The admin password; `None`: admin login disabled.
     pub(crate) admin_password: std::sync::RwLock<Option<Arc<crate::logins::Secret>>>,
+    /// Access tokens.
+    pub(crate) access: crate::access::Access,
     /// The queue for checking passwords against hashes.
     pub(crate) logins: crate::logins::Logins,
     /// Wrong-login counts per client address (source and admin).
@@ -95,7 +97,7 @@ impl std::fmt::Display for Peer {
     }
 }
 
-enum ReadError {
+pub(crate) enum ReadError {
     /// The client closed before sending a whole head.
     Closed,
     Io(std::io::Error),
@@ -103,7 +105,7 @@ enum ReadError {
 }
 
 /// Reads until a complete head is buffered. `buf` keeps any body bytes that followed it.
-async fn read_head<S: AsyncRead + Unpin>(
+pub(crate) async fn read_head<S: AsyncRead + Unpin>(
     stream: &mut S,
     buf: &mut BytesMut,
     limits: &HeadLimits,
@@ -560,7 +562,7 @@ where
             return None;
         }
         Ok(Route::Health { ready }) => {
-            let r = crate::health::answer(&head, ready, &ctx.readiness);
+            let r = crate::health::answer(&head, ready, &ctx.readiness, ctx.access.is_unusable());
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }

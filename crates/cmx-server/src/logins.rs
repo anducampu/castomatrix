@@ -1,5 +1,7 @@
-//! Checking passwords: the three ways to log in (a source, `updinfo`,
+//! Checking passwords and access tokens ([`crate::access`]): the three ways to log in (a source, `updinfo`,
 //! the metadata API) all come through [`Logins::check`].
+//!
+//! Tokens need no slow hash and are answered at once. The rest is about passwords.
 //!
 //! An Argon2id hash costs tens of milliseconds of CPU and 19 MiB, by design, so:
 //! - it runs on a blocking thread, never on one that streams, and one at a time;
@@ -18,12 +20,14 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use aws_lc_rs::hmac;
+use cmx_auth::{Permission, Token};
 use cmx_core::config::Limits;
 use cmx_core::password::{Hashed, PREFIX};
 use cmx_icy::auth::constant_time_eq;
 use cmx_icy::request::Version;
 use tokio::sync::Semaphore;
 
+use crate::access::{self, Answer};
 use crate::conn::{Ctx, Peer};
 use crate::lockout::Lockout;
 use crate::metrics::AuthKind;
@@ -107,7 +111,7 @@ pub(crate) enum Login {
     Wrong,
     /// The address was locked out while this login waited.
     LockedOut(Duration),
-    /// Too many logins are waiting.
+    /// Too many logins are waiting, or a token can't be checked now.
     Busy,
 }
 
@@ -139,20 +143,32 @@ impl Logins {
         self.misses.set_limits(limits);
     }
 
-    /// Checks `candidate` against `secrets` (any may match; none: it is wrong). The caller has
-    /// asked the lockout about `peer` already.
+    /// Checks `candidate`: an access token that allows `may`, or one of `secrets` (none: it is
+    /// wrong). Returns the token too, if it was one. The caller has asked the lockout about `peer`
+    /// already.
     pub(crate) async fn check(
         ctx: &Ctx,
         peer: Peer,
         kind: AuthKind,
         secrets: &[Arc<Secret>],
         candidate: &[u8],
-    ) -> Login {
+        may: Permission<'_>,
+    ) -> (Login, Option<Arc<Token>>) {
+        match access::check(ctx, candidate, may) {
+            Some(Answer::Ok(token)) => return (Login::Ok, Some(token)),
+            Some(Answer::Unusable) => return (Login::Busy, None),
+            Some(Answer::Refused) => {
+                ctx.lockout.failed(peer);
+                ctx.metrics.auth_failed(kind);
+                return (Login::Wrong, None);
+            }
+            None => {}
+        }
         let login = ctx.logins.run(&ctx.lockout, peer, secrets, candidate).await;
         if login == Login::Wrong {
             ctx.metrics.auth_failed(kind);
         }
-        login
+        (login, None)
     }
 
     async fn run(
@@ -232,7 +248,7 @@ pub(crate) fn busy(version: Version) -> Vec<u8> {
         503,
         "Service Unavailable",
         &[("Retry-After", "2")],
-        "Too many logins at once; try again\n",
+        "Logins can't be checked right now; try again\n",
         false,
     )
 }

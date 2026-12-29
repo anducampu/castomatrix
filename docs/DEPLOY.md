@@ -80,7 +80,8 @@ as usual: `icecast://source:<password>@host:8000/live` (ffmpeg), or Icecast 2 in
 Liquidsoap. Listeners use `http://host:8080/live`.
 
 **Changes:** `sudo systemctl reload castomatrix` applies a changed config without dropping
-listeners. The journal lists each change, and anything that needs a restart (`server.workers`). A
+listeners. The journal lists each change, and anything that needs a restart (`server.workers`,
+`server.state_dir`, `server.control_socket`). A
 config that doesn't load is refused, and the running one stays.
 
 **A changed password in `secrets.env` needs a restart:** `sudo systemctl restart castomatrix`.
@@ -129,6 +130,43 @@ can read, and one with a password that isn't hashed.
 Checking a hash takes 19 MiB and some CPU time, one login at a time. Under a flood of guesses, logins
 beyond the 16 waiting get `503`; an encoder that has logged in since the last reload isn't held up.
 `castomatrix_password_hashes_total` and `castomatrix_logins_refused_busy_total` count both.
+
+### Access tokens: a login for each DJ
+
+A token is a login of its own for one person or program. It has a role, works only on the mounts you name, can
+expire, and can be revoked without changing anybody else's. Passwords go on working beside tokens.
+
+```console
+$ sudo castomatrix token create --name "Ana, Friday show" --role source --mount /live --expires 90d
+cmxt_7KQ2M9XA_…
+$ sudo castomatrix token list
+ID        NAME              ROLE    MOUNTS  EXPIRES     LAST USED
+7KQ2M9XA  Ana, Friday show  source  /live   2027-03-29  2026-12-29
+$ sudo castomatrix token revoke 7KQ2M9XA
+```
+
+The token is shown only once. In an encoder it is the password, with the user name `source`; for the metadata API
+it is the `Bearer` token. The changes apply at once, without a reload.
+
+| Role | May |
+| --- | --- |
+| `source` | publish to the named mounts and set their titles |
+| `metadata` | set the titles of the named mounts, nothing else: for playout software |
+| `operator`, `viewer`, `admin` | today: `operator` sets titles, `admin` also publishes, `viewer` nothing yet. The rest comes with the REST API |
+
+- **Revoked:** a source that uses the token is cut off at once, and listeners move to the fallback.
+- **Expired:** the token starts nothing new. A show that is on air goes on until its encoder disconnects.
+- **Refused tokens** count towards the lockout, like wrong passwords. An encoder that keeps trying with an expired or
+  revoked token locks its address out for a while, so change it there too.
+- **A mount without a password** takes sources with a token.
+- **Where they are:** in `/var/lib/castomatrix/state.redb` (`state_dir`), only as hashes. If that file can't be used, the
+  server stays on air with the passwords, answers tokens with `503`, and `/readyz` fails; the journal says why. Solve
+  it, then reload.
+- **Backup:** copy the file while the server is stopped. A copy made while it runs may turn out damaged; the
+  server would refuse it, never start with only a part. An upgrade that changes the file keeps a copy beside it
+  (`state.redb.v1`).
+- **The command** talks to the running server through `/run/castomatrix/control.sock` (`control_socket`), which answers
+  only root and the service's own user. Two servers on one machine each need a `state_dir` and a `control_socket`.
 
 ## 3. Sizing: from 1 vCPU to many cores
 

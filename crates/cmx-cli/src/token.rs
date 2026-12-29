@@ -1,0 +1,247 @@
+//! `castomatrix token create | list | revoke`: asks the running server through its control socket
+//! (`cmx_server::control`).
+
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args as ClapArgs, Subcommand};
+use serde_json::{Value, json};
+
+/// Longer than the server takes to give up.
+const WAIT: Duration = Duration::from_secs(15);
+/// 10,000 tokens with 100 long mount paths each would be more; nobody has that.
+const MAX_ANSWER: u64 = 64 * 1024 * 1024;
+
+#[derive(ClapArgs)]
+pub struct Args {
+    /// The running server's control socket (server.control_socket).
+    #[arg(long, global = true, default_value = cmx_server::control::SOCKET)]
+    socket: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Make a token. Its text goes to stdout, once: the server keeps only a hash.
+    Create {
+        /// Whose it is; shown in lists and in the log.
+        #[arg(long)]
+        name: String,
+        /// source (publish and set titles), metadata (titles only), operator, viewer or admin.
+        #[arg(long)]
+        role: String,
+        /// A mount it is for, such as /live. Give it again for more.
+        #[arg(long = "mount")]
+        mounts: Vec<String>,
+        /// Refuse it after this time: 12h, 90d or 52w. Default: never.
+        #[arg(long, value_parser = parse_time)]
+        expires: Option<Duration>,
+    },
+    /// List all tokens, without their text.
+    List {
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a token. A source that uses it is cut off at once.
+    Revoke {
+        /// Its ID (castomatrix token list).
+        id: String,
+    },
+}
+
+fn parse_time(text: &str) -> Result<Duration, String> {
+    let hours = |unit| match unit {
+        'h' => Some(1),
+        'd' => Some(24),
+        'w' => Some(24 * 7),
+        _ => None,
+    };
+    let seconds = || {
+        let unit = text.chars().last()?;
+        let number: u64 = text.strip_suffix(unit)?.parse().ok()?;
+        number.checked_mul(hours(unit)? * 3600).filter(|s| *s > 0)
+    };
+    seconds()
+        .map(Duration::from_secs)
+        .ok_or_else(|| "expected a number of hours, days or weeks: 12h, 90d, 52w".to_owned())
+}
+
+/// Runs the command.
+pub fn run(args: Args) -> Result<()> {
+    let ask = |method, path: &str, body: Option<&Value>| request(&args.socket, method, path, body);
+    match args.command {
+        Command::Create {
+            name,
+            role,
+            mounts,
+            expires,
+        } => {
+            let mut body = json!({ "name": name, "role": role, "mounts": mounts });
+            if let Some(time) = expires {
+                body["expires_in"] = time.as_secs().into();
+            }
+            let made = ask("POST", "/api/v1/tokens", Some(&body))?;
+            let Some(token) = made["token"].as_str() else {
+                bail!("the server's answer has no token");
+            };
+            println!("{token}");
+            let until = made["expires"]
+                .as_str()
+                .map_or(String::new(), |e| format!(" It expires {e}."));
+            eprintln!(
+                "This is shown only now.{until} In an encoder it is the password, with the user name \"source\"."
+            );
+        }
+        Command::List { json: as_json } => {
+            let list = ask("GET", "/api/v1/tokens", None)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list["tokens"])?);
+            } else {
+                print!("{}", table(&list["tokens"]));
+            }
+        }
+        Command::Revoke { id } => {
+            // Anything else would end up in the request line.
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                bail!("that is not a token's ID: see castomatrix token list");
+            }
+            let done = ask("DELETE", &format!("/api/v1/tokens/{id}"), None)?;
+            let ended = words(&done["sources_ended"]);
+            if ended.is_empty() {
+                println!("{id} revoked");
+            } else {
+                println!("{id} revoked; its source was cut off: {ended}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn words(list: &Value) -> String {
+    let all = list.as_array().into_iter().flatten();
+    all.filter_map(Value::as_str).collect::<Vec<_>>().join(",")
+}
+
+fn table(tokens: &Value) -> String {
+    let day = |v: &Value| v.as_str().and_then(|d| d.get(..10)).map(str::to_owned);
+    let mut rows =
+        vec![["ID", "NAME", "ROLE", "MOUNTS", "EXPIRES", "LAST USED"].map(str::to_owned)];
+    for t in tokens.as_array().into_iter().flatten() {
+        let text = |key: &str| t[key].as_str().unwrap_or("?").to_owned();
+        let mounts = Some(words(&t["mounts"])).filter(|m| !m.is_empty());
+        let mut expires = day(&t["expires"]).unwrap_or_else(|| "never".to_owned());
+        if t["expired"] == true {
+            expires += " (expired)";
+        }
+        rows.push([
+            text("id"),
+            text("name"),
+            text("role"),
+            mounts.unwrap_or_else(|| "all".to_owned()),
+            expires,
+            day(&t["last_used"]).unwrap_or_else(|| "never".to_owned()),
+        ]);
+    }
+    let mut widths = [0; 6];
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = cell.chars().count().max(*width);
+        }
+    }
+    let mut out = String::new();
+    for row in &rows {
+        let mut line = String::new();
+        for (width, cell) in widths.iter().zip(row) {
+            line += &format!("{cell:<width$}  ");
+        }
+        out += line.trim_end();
+        out.push('\n');
+    }
+    out
+}
+
+/// One request; the JSON answer, or the server's explanation as the error.
+fn request(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    let mut stream = match UnixStream::connect(socket) {
+        Ok(s) => s,
+        Err(e) => {
+            let hint = match e.kind() {
+                ErrorKind::PermissionDenied => "run this as root (sudo)",
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+                    "is the server running? --socket names another place"
+                }
+                _ => "the server's control socket",
+            };
+            return Err(e).with_context(|| format!("{}: {hint}", socket.display()));
+        }
+    };
+    stream.set_read_timeout(Some(WAIT))?;
+    stream.set_write_timeout(Some(WAIT))?;
+    let body = body.map_or(String::new(), Value::to_string);
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut answer = String::new();
+    stream
+        .take(MAX_ANSWER)
+        .read_to_string(&mut answer)
+        .context("the server did not answer")?;
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .context("the server closed the connection without an answer")?;
+    let status = head.split(' ').nth(1).unwrap_or_default();
+    let body: Value = serde_json::from_str(body).context("the server's answer is not JSON")?;
+    if !status.starts_with('2') {
+        bail!("{}", body["detail"].as_str().unwrap_or("refused"));
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_have_a_number_and_a_unit() {
+        assert_eq!(parse_time("12h"), Ok(Duration::from_secs(12 * 3600)));
+        assert_eq!(parse_time("90d"), Ok(Duration::from_secs(90 * 86400)));
+        assert_eq!(parse_time("2w"), Ok(Duration::from_secs(14 * 86400)));
+        for bad in [
+            "",
+            "d",
+            "0d",
+            "-1d",
+            "90",
+            "1y",
+            "1.5d",
+            "99999999999999999999d",
+            "9999999999999999d",
+            "5é",
+        ] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_list_lines_up() {
+        let tokens = json!([
+            { "id": "7KQ2M9XA", "name": "Ana, Friday show", "role": "source", "mounts": ["/live"],
+              "expires": "2027-03-29T10:00:00Z", "expired": false, "last_used": null },
+            { "id": "0ABCDEFG", "name": "Zoë", "role": "viewer", "mounts": [],
+              "expires": null, "expired": false, "last_used": "2026-12-29T10:00:00Z" },
+        ]);
+        assert_eq!(
+            table(&tokens),
+            "ID        NAME              ROLE    MOUNTS  EXPIRES     LAST USED\n\
+             7KQ2M9XA  Ana, Friday show  source  /live   2027-03-29  never\n\
+             0ABCDEFG  Zoë               viewer  all     never       2026-12-29\n"
+        );
+    }
+}

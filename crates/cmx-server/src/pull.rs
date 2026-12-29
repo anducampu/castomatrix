@@ -27,7 +27,7 @@ pub(crate) use dial::Authorities;
 use dial::{Failure, Settings, Upstream, dial};
 
 use crate::conn::Ctx;
-use crate::mounts::{MountRuntime, SourceSlot};
+use crate::mounts::{Kicked, MountRuntime, SourceSlot};
 use crate::session::{End, Session};
 
 /// First wait before a retry; doubled each time, up to [`MAX_RETRY`].
@@ -153,7 +153,7 @@ async fn at(when: Option<Instant>) {
     }
 }
 
-async fn kicked(slot: &Option<SourceSlot>) -> bool {
+async fn kicked(slot: &Option<SourceSlot>) -> Kicked {
     match slot {
         Some(s) => s.kicked().await,
         None => std::future::pending().await,
@@ -249,9 +249,9 @@ impl Task {
                 changed = self.settings.changed() => {
                     return if changed.is_ok() { Event::Settings } else { Event::Stop };
                 }
-                removed = kicked(&self.held) => {
+                why = kicked(&self.held) => {
                     self.release();
-                    return if removed { Event::Stop } else { Event::Encoder };
+                    return if why == Kicked::MountRemoved { Event::Stop } else { Event::Encoder };
                 }
                 () = at(self.until) => {
                     tracing::info!(mount = %self.mount.path, "relay not back within reconnect_grace: the mount goes off air");

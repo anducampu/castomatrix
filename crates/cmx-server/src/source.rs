@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
+use cmx_auth::Permission;
 use cmx_icy::auth::parse_basic;
 use cmx_icy::request::{RequestHead, Version};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -47,7 +48,8 @@ pub(crate) async fn serve<S>(
 {
     let path = mount.path.clone();
 
-    let Some(password) = mount.source_password() else {
+    let password = mount.source_password();
+    if password.is_none() && !ctx.access.may_have_tokens() {
         tracing::info!(mount = %path, %peer, "source refused: mount has no source password configured");
         let r = response::simple(
             Version::Http10,
@@ -58,7 +60,7 @@ pub(crate) async fn serve<S>(
             false,
         );
         return reply(&mut stream, &r).await;
-    };
+    }
     if let Err(left) = ctx.lockout.check(peer) {
         // Credentials are not even looked at while the address is locked out.
         tracing::debug!(mount = %path, %peer, "source refused: address locked out");
@@ -70,17 +72,17 @@ pub(crate) async fn serve<S>(
     }
     let credentials = head.header("authorization").and_then(parse_basic);
     // Only wrong credentials count: a request without any is the first leg of a challenge.
-    let login = match &credentials {
+    let (login, token) = match &credentials {
         Some(c) => {
-            let secrets = [password];
-            let secrets = if c.user == b"source" {
-                &secrets[..]
-            } else {
-                &[]
+            // An access token goes with any user name.
+            let secrets = match &password {
+                Some(p) if c.user == b"source" => std::slice::from_ref(p),
+                _ => &[],
             };
-            Logins::check(&ctx, peer, AuthKind::Source, secrets, &c.password).await
+            let may = Permission::Publish(&path);
+            Logins::check(&ctx, peer, AuthKind::Source, secrets, &c.password, may).await
         }
-        None => Login::Wrong,
+        None => (Login::Wrong, None),
     };
     match login {
         Login::LockedOut(left) => {
@@ -102,15 +104,7 @@ pub(crate) async fn serve<S>(
         } else {
             tracing::debug!(mount = %path, %peer, "source refused: no credentials");
         }
-        let r = response::simple(
-            Version::Http10,
-            401,
-            "Authentication Required",
-            &[("WWW-Authenticate", "Basic realm=\"Castomatrix\"")],
-            "You need to authenticate\n",
-            false,
-        );
-        return reply(&mut stream, &r).await;
+        return reply(&mut stream, &unauthorized()).await;
     }
 
     let takeover = mount.config().settings.takeover;
@@ -132,6 +126,18 @@ pub(crate) async fn serve<S>(
         );
         return reply(&mut stream, &r).await;
     };
+    if let Some(token) = &token {
+        slot.set_token(&token.id);
+        // Revoked since the check above; after this, revoking it ends the session.
+        if ctx
+            .access
+            .tokens()
+            .is_ok_and(|t| t.get(&token.id).is_none())
+        {
+            tracing::info!(mount = %path, %peer, token = %token.id, "source refused: token revoked meanwhile");
+            return reply(&mut stream, &unauthorized()).await;
+        }
+    }
     let Some(writer) = slot.writer() else {
         return;
     };
@@ -146,7 +152,8 @@ pub(crate) async fn serve<S>(
     if !write(&mut stream, first).await {
         return;
     }
-    tracing::info!(mount = %path, %peer, "source connected");
+    let token = token.as_ref().map_or("-", |t| &*t.id);
+    tracing::info!(mount = %path, %peer, token, "source connected");
     // Those that asked for `100 Continue` get the `200` with their first body bytes.
     let ok = expect_continue.then_some(SOURCE_OK);
     let end = session
@@ -169,6 +176,17 @@ pub(crate) async fn serve<S>(
     );
     drop(slot);
     let _ = timeout(WRITE_TIMEOUT, stream.shutdown()).await;
+}
+
+fn unauthorized() -> Vec<u8> {
+    response::simple(
+        Version::Http10,
+        401,
+        "Authentication Required",
+        &[("WWW-Authenticate", "Basic realm=\"Castomatrix\"")],
+        "You need to authenticate\n",
+        false,
+    )
 }
 
 async fn reply<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) {

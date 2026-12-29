@@ -12,6 +12,10 @@ admin_password_env = "CMX_ADMIN_PASSWORD"
 # Password hashes, one line each, read again on reload (docs/DEPLOY.md). Make a line with
 # `castomatrix hash-password CMX_SOURCE_LIVE`:
 #   secrets_file = "/etc/castomatrix/secrets.toml"
+# Access tokens (`castomatrix token create`) are kept in state_dir; the command talks to the running
+# server through control_socket. The systemd unit makes both directories. Read at start.
+#   state_dir = "/var/lib/castomatrix"
+#   control_socket = "/run/castomatrix/control.sock"
 admin_contact = "radio@example.com"   # public: "admin" in /status-json.xsl
 location = "Earth"                    # public: "location" in /status-json.xsl
 # Behind Cloudflare or a reverse proxy, believe the real client IP from these peers only

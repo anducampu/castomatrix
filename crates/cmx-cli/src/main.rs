@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cmx_cli::{hash_password, import};
+use cmx_cli::{hash_password, import, token};
 use cmx_core::config::{Config, Warning};
 use logging::LogFormat;
 
@@ -51,6 +51,8 @@ enum Command {
     },
     /// Convert an icecast.xml into a config with hashed passwords, and say what to look at.
     Import(import::Args),
+    /// Make, list and revoke access tokens on the running server (as root).
+    Token(token::Args),
 }
 
 fn main() -> Result<()> {
@@ -96,6 +98,7 @@ fn main() -> Result<()> {
         }
         Command::HashPassword { name, generate } => hash_password::run(name.as_deref(), generate),
         Command::Import(args) => import::run(&args),
+        Command::Token(args) => token::run(args),
     }
 }
 
