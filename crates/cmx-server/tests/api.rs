@@ -134,7 +134,12 @@ async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     } else {
         format!("Content-Length: {}\r\n", body.len())
     };
-    let request = format!("{method} {path} HTTP/1.1\r\nHost: x\r\n{headers}{length}\r\n{body}");
+    let host = if headers.contains("Host: ") {
+        ""
+    } else {
+        "Host: localhost:8080\r\n"
+    };
+    let request = format!("{method} {path} HTTP/1.1\r\n{host}{headers}{length}\r\n{body}");
     s.write_all(request.as_bytes()).await.unwrap();
     let mut answer = Vec::new();
     let read = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut answer));
@@ -446,6 +451,10 @@ async fn tokens_travel_over_https_only() {
         (srv.addr, &https),
         (srv.addr, &http),
         (srv.addr, &format!("{login}Forwarded: for=203.0.113.5\r\n")),
+        // One that doesn't say that it is one, but passes on the name its client asked for.
+        (srv.addr, &format!("{login}Host: stream.example.com\r\n")),
+        // One we know to be a proxy, without a word about its client.
+        (srv.proxied, &login),
     ] {
         let a = srv.send(to, "GET", path, headers, "").await;
         assert_eq!((a.status, a.error().as_str()), (403, "https_required"));
@@ -559,6 +568,54 @@ async fn tokens_can_be_managed_over_the_network() {
         let a = srv.ask("POST", "/api/v1/tokens", &admin, body).await;
         assert_eq!(a.status, 400, "{body}");
     }
+}
+
+/// The body can take as long as the client likes; the token may be gone when it is there.
+#[tokio::test]
+async fn a_token_revoked_while_its_request_arrives_changes_nothing() {
+    let srv = start("meanwhile", "").await;
+    let (id, admin) = srv.make(json!({ "name": "A", "role": "admin" })).await;
+    let (other, _) = srv
+        .make(json!({ "name": "B", "role": "source" , "mounts": ["/live"]}))
+        .await;
+    srv.source("/live", BASIC).await;
+    let mut waiting = Vec::new();
+    for (request, body) in [
+        (
+            "POST /api/v1/tokens".to_owned(),
+            r#"{"name":"Back door","role":"admin"}"#,
+        ),
+        (
+            format!("PATCH /api/v1/tokens/{other}"),
+            r#"{"priority":99}"#,
+        ),
+        (
+            "POST /api/v1/mounts/live/metadata".to_owned(),
+            r#"{"title":"Late"}"#,
+        ),
+    ] {
+        let mut s = TcpStream::connect(srv.addr).await.unwrap();
+        let head = format!(
+            "{request} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{{",
+            body.len()
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        waiting.push((s, body));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let gone = srv
+        .local("DELETE", &format!("/api/v1/tokens/{id}"), "")
+        .await;
+    assert_eq!(gone.status, 200);
+    for (mut s, body) in waiting {
+        s.write_all(&body.as_bytes()[1..]).await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+    }
+    let left = srv.local("GET", "/api/v1/tokens", "").await.json();
+    assert_eq!(left["tokens"].as_array().unwrap().len(), 1, "{left}");
+    assert_eq!(left["tokens"][0]["priority"], 50);
 }
 
 #[tokio::test]

@@ -450,10 +450,12 @@ async fn the_control_socket_says_what_is_wrong() {
     }
     assert_eq!(srv.control("GET", "/status-json.xsl", "").await.0, 404);
     // Over the network, not without a token.
-    let r = srv.http("GET /api/v1/tokens HTTP/1.1\r\n\r\n".into()).await;
+    let r = srv
+        .http("GET /api/v1/tokens HTTP/1.1\r\nHost: localhost\r\n\r\n".into())
+        .await;
     assert_eq!(status(&r), 401);
     let r = srv
-        .http("DELETE /api/v1/tokens/7KQ2M9XA HTTP/1.1\r\n\r\n".into())
+        .http("DELETE /api/v1/tokens/7KQ2M9XA HTTP/1.1\r\nHost: localhost\r\n\r\n".into())
         .await;
     assert_eq!(status(&r), 401, "{r}");
 }

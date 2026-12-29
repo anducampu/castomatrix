@@ -536,7 +536,8 @@ where
             return None;
         }
         Ok(Route::Api { .. }) => {
-            let private = crate::api::is_private(https, proxy_peer, &head);
+            let direct = (named.is_none() && !trust.trusts_peer(proxy_peer)).then_some(proxy_peer);
+            let private = crate::api::is_private(https, direct, &head);
             let r = Box::pin(crate::api::serve(
                 &mut stream,
                 peer,

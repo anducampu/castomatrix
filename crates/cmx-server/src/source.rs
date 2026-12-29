@@ -142,11 +142,7 @@ pub(crate) async fn serve<S>(
     }
     if let Some(token) = &token {
         // Revoked since the check above; after this, revoking it ends the session.
-        if ctx
-            .access
-            .tokens()
-            .is_ok_and(|t| t.get(&token.id).is_none())
-        {
+        if crate::access::is_revoked(&ctx, token) {
             tracing::info!(mount = %path, %peer, token = %token.id, "source refused: token revoked meanwhile");
             return reply(&mut stream, &unauthorized()).await;
         }

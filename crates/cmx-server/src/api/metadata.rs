@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use bytes::BytesMut;
-use cmx_auth::Permission;
+use cmx_auth::{Permission, Token};
 use cmx_icy::request::{Method, RequestHead};
 use cmx_meta::json::{PostError, PostV1};
 use serde::Serialize;
@@ -110,7 +110,7 @@ where
         .flatten()
         .collect();
     let may = Permission::SetMetadata(path);
-    let (login, _) = Logins::check(ctx, peer, AuthKind::Api, &secrets, &password, may).await;
+    let (login, token) = Logins::check(ctx, peer, AuthKind::Api, &secrets, &password, may).await;
     match login {
         Login::LockedOut(left) => return crate::lockout::too_many(head.version, left),
         Login::Busy => return crate::logins::busy(head.version),
@@ -120,15 +120,16 @@ where
         tracing::info!(mount = %path, %peer, "metadata API refused: bad credentials");
         return unauthorized(head, "wrong credentials");
     }
-    apply_metadata(stream, head, buf, mount, ctx).await
+    apply_metadata(stream, head, buf, mount, token.as_deref(), ctx).await
 }
 
-/// Sets the title for a client that may.
+/// Sets the title for a client that may; `token`: what it logged in with, if it did with one.
 pub(crate) async fn apply_metadata<S>(
     stream: &mut S,
     head: &RequestHead,
     buf: BytesMut,
     mount: &Arc<MountRuntime>,
+    token: Option<&Token>,
     ctx: &Ctx,
 ) -> Vec<u8>
 where
@@ -162,6 +163,10 @@ where
         }
         Err(answer) => return answer,
     };
+    // The body can take a while.
+    if token.is_some_and(|t| crate::access::is_revoked(ctx, t)) {
+        return unauthorized(head, "wrong credentials");
+    }
     let (metadata, delay_ms) = match PostV1::parse(&body) {
         Ok(v) => v,
         Err(PostError::Json(d)) => return error(head, 400, "Bad Request", "invalid_json", &d),

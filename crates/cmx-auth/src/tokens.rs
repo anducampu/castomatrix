@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use thiserror::Error;
 
@@ -30,6 +30,8 @@ pub enum ChangeError {
     Token(#[from] TokenError),
     #[error("there are {MAX_TOKENS} tokens already: revoke those not needed")]
     TooMany,
+    #[error("the token that asked for it is not valid any more")]
+    NoLongerAllowed,
     #[error("no token has this ID")]
     NoSuchToken,
     #[error("the state file: {0}")]
@@ -126,9 +128,31 @@ impl Tokens {
         all
     }
 
+    /// A change's turn, if `by`, who asks for it, is still a token now: it may have been revoked
+    /// since it logged in.
+    fn turn(&self, by: Option<&Token>, now: u64) -> Result<MutexGuard<'_, ()>, ChangeError> {
+        let one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        match by {
+            Some(t) if t.is_expired(now) || self.get(&t.id).is_none() => {
+                Err(ChangeError::NoLongerAllowed)
+            }
+            _ => Ok(one),
+        }
+    }
+
     /// Makes a token. It is in the state file when this returns. Waits for the disk.
     pub fn create(&self, new: NewToken, now: u64) -> Result<(Arc<Token>, Secret), ChangeError> {
-        let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.create_for(None, new, now)
+    }
+
+    /// [`Self::create`], asked for with the token `by`.
+    pub fn create_for(
+        &self,
+        by: Option<&Token>,
+        new: NewToken,
+        now: u64,
+    ) -> Result<(Arc<Token>, Secret), ChangeError> {
+        let _one = self.turn(by, now)?;
         if self.list_len() >= MAX_TOKENS {
             return Err(ChangeError::TooMany);
         }
@@ -179,7 +203,18 @@ impl Tokens {
     /// Changes a token's priority, also for a source that is on air with it. It is in the state
     /// file when this returns. Waits for the disk.
     pub fn set_priority(&self, id: &str, priority: u8) -> Result<Arc<Token>, ChangeError> {
-        let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.set_priority_for(None, id, priority, 0)
+    }
+
+    /// [`Self::set_priority`], asked for with the token `by`.
+    pub fn set_priority_for(
+        &self,
+        by: Option<&Token>,
+        id: &str,
+        priority: u8,
+        now: u64,
+    ) -> Result<Arc<Token>, ChangeError> {
+        let _one = self.turn(by, now)?;
         let token = self.get(id).ok_or(ChangeError::NoSuchToken)?;
         check_priority(token.role, priority)?;
         let before = token.set_priority(priority);

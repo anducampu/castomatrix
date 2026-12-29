@@ -50,6 +50,9 @@ fn no_body(head: &RequestHead) -> Vec<u8> {
 
 fn failed(head: &RequestHead, e: &ChangeError) -> Vec<u8> {
     let (status, reason, code) = match e {
+        ChangeError::NoLongerAllowed => {
+            return super::challenge(head, super::BEARER, "not a valid access token");
+        }
         ChangeError::Token(_) => (400, "Bad Request", "invalid_field"),
         ChangeError::TooMany => (409, "Conflict", "too_many_tokens"),
         ChangeError::NoSuchToken => (404, "Not Found", "unknown_token"),
@@ -103,7 +106,8 @@ where
         expires: new.expires_in.map(|s| now.saturating_add(s)),
         priority: new.priority,
     };
-    let made = tokio::task::spawn_blocking(move || tokens.create(new, now))
+    let by = who.token();
+    let made = tokio::task::spawn_blocking(move || tokens.create_for(by.as_deref(), new, now))
         .await
         .unwrap_or(Err(ChangeError::Failed));
     match made {
@@ -136,9 +140,12 @@ where
         Err(answer) => return answer,
     };
     let id = id.to_owned();
-    let changed = tokio::task::spawn_blocking(move || tokens.set_priority(&id, change.priority))
-        .await
-        .unwrap_or(Err(ChangeError::Failed));
+    let by = who.token();
+    let changed = tokio::task::spawn_blocking(move || {
+        tokens.set_priority_for(by.as_deref(), &id, change.priority, unix_now())
+    })
+    .await
+    .unwrap_or(Err(ChangeError::Failed));
     match changed {
         Ok(t) => {
             tracing::info!(token = %t.id, priority = t.priority(), by = %who, "token priority changed");

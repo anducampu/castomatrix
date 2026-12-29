@@ -44,6 +44,13 @@ impl Who {
             Self::Token(t) => t.allows(permission),
         }
     }
+
+    fn token(&self) -> Option<Arc<Token>> {
+        match self {
+            Self::Local => None,
+            Self::Token(t) => Some(Arc::clone(t)),
+        }
+    }
 }
 
 /// For the log.
@@ -57,22 +64,43 @@ impl std::fmt::Display for Who {
 }
 
 /// True if nobody on the way can read what this client sends: HTTPS, or the client is on this
-/// machine. A proxy on this machine that isn't in `trusted_proxies` gives itself away by the
-/// headers it adds: its client may be anywhere.
-pub(crate) fn is_private(https: bool, from: Peer, head: &RequestHead) -> bool {
-    const PROXIED: [&str; 5] = [
+/// machine and shows no sign of being a proxy, whose own client may be anywhere. `direct`: the
+/// connection's peer, unless this listener's settings already say that it is a proxy.
+///
+/// A proxy here that isn't in `trusted_proxies`, adds no header and asks for `localhost` can't be
+/// told from a client. A `[[listen]]` on a Unix socket is there for a proxy.
+pub(crate) fn is_private(https: bool, direct: Option<Peer>, head: &RequestHead) -> bool {
+    const PROXIED: [&str; 7] = [
         "forwarded",
+        "via",
         "x-forwarded-for",
+        "x-forwarded-host",
         "x-forwarded-proto",
         "x-real-ip",
         "cf-connecting-ip",
     ];
-    let here = match from {
-        Peer::Tcp(a) => a.ip().to_canonical().is_loopback(),
-        Peer::Unix => true,
-        Peer::Forwarded { .. } => false,
-    };
-    https || here && PROXIED.iter().all(|h| head.header(h).is_none())
+    let here = matches!(direct, Some(Peer::Tcp(a)) if a.ip().to_canonical().is_loopback());
+    https
+        || here
+            && head.header_str("host").is_some_and(is_this_machine)
+            && PROXIED.iter().all(|h| head.header(h).is_none())
+}
+
+/// Whether a `Host` header names this machine as only itself can: `localhost` or a loopback
+/// address.
+fn is_this_machine(host: &str) -> bool {
+    let host = host.trim();
+    if let Some(v6) = host.strip_prefix('[') {
+        let ip = v6.split(']').next().unwrap_or("");
+        return ip
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let name = host.split(':').next().unwrap_or("");
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Answers a request that came over the network. `private`: see [`is_private`].
@@ -244,7 +272,7 @@ where
         (Endpoint::Mount(_), _, Some(m)) => json(head, 200, "OK", &show::mount(&m, ctx)),
         (Endpoint::Source(_), Method::Get | Method::Head, Some(m)) => show::source(head, &m),
         (Endpoint::Metadata(_), _, Some(m)) => {
-            metadata::apply_metadata(stream, head, body, &m, ctx).await
+            metadata::apply_metadata(stream, head, body, &m, who.token().as_deref(), ctx).await
         }
         (Endpoint::Certificates, ..) => ok(head, &show::certificates(ctx)),
         (Endpoint::Tokens, Method::Post, _) => tokens::create(stream, head, body, who, ctx).await,

@@ -117,6 +117,14 @@ fn is_missing(file: &Path) -> bool {
     std::fs::symlink_metadata(file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Whether `token` was revoked since it logged in. Not whether it expired: a show outlives its
+/// token.
+pub(crate) fn is_revoked(ctx: &Ctx, token: &Token) -> bool {
+    ctx.access
+        .tokens()
+        .is_ok_and(|t| t.get(&token.id).is_none())
+}
+
 /// Whose token it is.
 pub(crate) enum Identity {
     Known(Arc<Token>),
