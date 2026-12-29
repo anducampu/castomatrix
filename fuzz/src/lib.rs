@@ -26,6 +26,7 @@ pub mod request;
 pub mod response;
 mod sync;
 pub mod tls;
+pub mod token;
 
 /// Numbers derived from the input: the same input always gives the same run.
 pub struct Numbers(u64);
