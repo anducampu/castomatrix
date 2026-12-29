@@ -140,8 +140,8 @@ expire, and can be revoked without changing anybody else's. Passwords go on work
 $ sudo castomatrix token create --name "Ana, Friday show" --role source --mount /live --expires 90d
 cmxt_7KQ2M9XA_…
 $ sudo castomatrix token list
-ID        NAME              ROLE    MOUNTS  EXPIRES     LAST USED
-7KQ2M9XA  Ana, Friday show  source  /live   2027-03-29  2026-12-29
+ID        NAME              ROLE    MOUNTS  PRIORITY  EXPIRES     LAST USED
+7KQ2M9XA  Ana, Friday show  source  /live   50        2027-03-29  2026-12-29
 $ sudo castomatrix token revoke 7KQ2M9XA
 ```
 
@@ -164,9 +164,44 @@ it is the `Bearer` token. The changes apply at once, without a reload.
   it, then reload.
 - **Backup:** copy the file while the server is stopped. A copy made while it runs may turn out damaged; the
   server would refuse it, never start with only a part. An upgrade that changes the file keeps a copy beside it
-  (`state.redb.v1`).
+  (`state.redb.v1`). An older version of the server refuses the changed file, and needs that copy.
 - **The command** talks to the running server through `/run/castomatrix/control.sock` (`control_socket`), which answers
   only root and the service's own user. Two servers on one machine each need a `state_dir` and a `control_socket`.
+
+### Who may take over a mount
+
+By default a mount takes one source, and the next one is refused until the first leaves. With `takeover` a new source
+replaces the one on air, and listeners stay connected:
+
+| `takeover` | A new source replaces the one on air if its priority is |
+| --- | --- |
+| `false` (default) | never |
+| `"higher"` | higher |
+| `true` | the same or higher |
+
+The priority is a number from 1 to 100 that belongs to the token. Without one it is 50, and a source password counts as 50.
+A station with an AutoDJ, some DJs and a manager:
+
+```console
+$ sudo castomatrix token create --name "AutoDJ" --role source --mount /live --priority 10
+$ sudo castomatrix token create --name "Ana" --role source --mount /live
+$ sudo castomatrix token create --name "Manager" --role source --mount /live --priority 90
+$ sudo castomatrix token set 7KQ2M9XA --priority 60      # Ana, from now on
+```
+
+```toml
+[[mount]]
+path = "/live"
+takeover = "higher"
+```
+
+- **Prefer `"higher"`.** Most encoders reconnect by themselves. With `true`, two of the same priority replace each other
+  every few seconds, for as long as both run.
+- **The one that was replaced** is refused (`403`, "Mountpoint in use") while the other is on air. If its encoder keeps
+  trying, it is back by itself afterwards; until then listeners get the fallback. Trying doesn't lock it out.
+- **After a lost connection** the same token gets back in once nothing has arrived on the old connection for 3 seconds,
+  whatever `takeover` says. With a password it takes until `source_idle_timeout` (10 s).
+- **A relay** gives way to every source.
 
 ## 3. Sizing: from 1 vCPU to many cores
 

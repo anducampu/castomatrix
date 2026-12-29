@@ -22,9 +22,10 @@ use tokio::time::timeout;
 use crate::conn::{Ctx, Peer};
 use crate::logins::{Login, Logins};
 use crate::metrics::AuthKind;
-use crate::mounts::MountRuntime;
+use crate::mounts::{Busy, MountRuntime};
 use crate::response;
 use crate::session::{Session, WRITE_TIMEOUT, write};
+use crate::turn::Holder;
 
 /// Observed Icecast 2.4.4 reply to `Expect: 100-continue` on a source `PUT`.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n";
@@ -108,26 +109,37 @@ pub(crate) async fn serve<S>(
     }
 
     let takeover = mount.config().settings.takeover;
-    if takeover && mount.is_source_connected() {
-        tracing::info!(mount = %path, %peer, "source taking over from the connected one");
-    }
-    // A relay always gives way.
-    let slot = mount.take_over(TAKEOVER_WAIT, takeover).await;
-    let Some(slot) = slot else {
-        tracing::info!(mount = %path, %peer, "source refused: mount is busy");
-        // Observed body text, which some encoders show to the user.
-        let r = response::simple(
-            Version::Http10,
-            403,
-            "Forbidden",
-            &[],
-            "Mountpoint in use",
-            false,
-        );
-        return reply(&mut stream, &r).await;
+    let new = Holder::source(token.clone());
+    let slot = match mount.take_over(TAKEOVER_WAIT, new.clone(), takeover).await {
+        Ok(slot) => slot,
+        Err(why) => {
+            match why {
+                Busy::Stays(on_air) => {
+                    tracing::info!(mount = %path, %peer, source = %new, %on_air, "source refused: mount is busy");
+                }
+                Busy::Stuck => {
+                    tracing::warn!(mount = %path, %peer, source = %new, "source refused: the one before did not leave in time");
+                }
+                Busy::Removed => {
+                    tracing::info!(mount = %path, %peer, "source refused: the mount was removed");
+                }
+            }
+            // Observed body text, which some encoders show to the user.
+            let r = response::simple(
+                Version::Http10,
+                403,
+                "Forbidden",
+                &[],
+                "Mountpoint in use",
+                false,
+            );
+            return reply(&mut stream, &r).await;
+        }
     };
+    if let Some(replaced) = slot.replaced() {
+        tracing::info!(mount = %path, %peer, source = %new, %replaced, "source took over from the connected one");
+    }
     if let Some(token) = &token {
-        slot.set_token(&token.id);
         // Revoked since the check above; after this, revoking it ends the session.
         if ctx
             .access
@@ -152,8 +164,8 @@ pub(crate) async fn serve<S>(
     if !write(&mut stream, first).await {
         return;
     }
-    let token = token.as_ref().map_or("-", |t| &*t.id);
-    tracing::info!(mount = %path, %peer, token, "source connected");
+    let name = token.as_ref().map_or("-", |t| &*t.id);
+    tracing::info!(mount = %path, %peer, token = name, priority = new.priority(), "source connected");
     // Those that asked for `100 Continue` get the `200` with their first body bytes.
     let ok = expect_continue.then_some(SOURCE_OK);
     let end = session

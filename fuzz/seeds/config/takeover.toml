@@ -1,0 +1,13 @@
+[[listen]]
+address = "127.0.0.1:8000"
+
+[defaults.mount]
+takeover = true
+
+[[mount]]
+path = "/live"
+takeover = "higher"
+
+[[mount]]
+path = "/b"
+takeover = false

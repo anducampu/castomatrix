@@ -108,6 +108,7 @@ fn token(name: &str) -> Token {
         role: Role::Metadata,
         mounts: vec!["/live".into()],
         expires: Some(4_000_000_000),
+        priority: None,
     };
     Token::create(new, 1).unwrap().0
 }
@@ -243,14 +244,14 @@ fn stop_half_way(tx: &WriteTransaction) -> Result<(), StoreError> {
 #[test]
 fn an_upgrade_keeps_a_copy_and_happens_whole_or_not_at_all() {
     let dir = Dir::new("upgrade");
-    let store = Store::open(&dir.0).unwrap();
+    let store = Store::open_with(&dir.0, &[]).unwrap();
     store.insert(&token("old")).unwrap();
     drop(store);
 
     let e = Store::open_with(&dir.0, &[add_table, stop_half_way]).unwrap_err();
     assert!(e.to_string().contains("no room"), "{e}");
     assert_eq!(
-        names(&Store::open(&dir.0).unwrap()),
+        names(&Store::open_with(&dir.0, &[]).unwrap()),
         ["old"],
         "still version 1"
     );
@@ -264,7 +265,7 @@ fn an_upgrade_keeps_a_copy_and_happens_whole_or_not_at_all() {
     assert!(!dir.0.join("state.redb.v1").exists());
 
     // Back to the older program: it says so, and the newer one can go on with the file.
-    let e = Store::open(&dir.0).unwrap_err();
+    let e = Store::open_with(&dir.0, &[]).unwrap_err();
     assert!(matches!(e, StoreError::Newer { found: 3, known: 1 }), "{e}");
     let newer = Store::open_with(&dir.0, &[add_table, add_table]).unwrap();
     assert_eq!(names(&newer), ["old"]);
@@ -273,37 +274,41 @@ fn an_upgrade_keeps_a_copy_and_happens_whole_or_not_at_all() {
 #[test]
 fn the_copy_made_before_an_upgrade_can_be_used() {
     let dir = Dir::new("copy");
-    let store = Store::open(&dir.0).unwrap();
+    let store = Store::open_with(&dir.0, &[]).unwrap();
     store.insert(&token("old")).unwrap();
     drop(store);
     drop(Store::open_with(&dir.0, &[add_table]).unwrap());
     let copy = dir.0.join("state.redb.v1");
     assert_eq!(mode(&copy), 0o600);
     std::fs::rename(copy, dir.file()).unwrap();
-    assert_eq!(names(&Store::open(&dir.0).unwrap()), ["old"]);
+    assert_eq!(names(&Store::open_with(&dir.0, &[]).unwrap()), ["old"]);
 }
 
-/// Written by the first version with a state file. Every later one must open it. The token is
+/// Written by every version that changed the schema. All later ones must open them. The tokens are
 /// for this test only.
 #[test]
 fn files_of_every_earlier_version_can_be_opened() {
-    let dir = Dir::new("versions");
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/state/v1.redb");
-    std::fs::write(dir.file(), std::fs::read(path).unwrap()).unwrap();
-    std::fs::set_permissions(dir.file(), PermissionsExt::from_mode(0o600)).unwrap();
-    let tokens = Store::open(&dir.0).unwrap().tokens().unwrap();
-    let text = std::fs::read_to_string(path.replace(".redb", ".txt")).unwrap();
-    let text = text.trim();
-    let shown = Presented::parse(text.as_bytes()).unwrap();
-    let [t] = &tokens[..] else {
-        panic!("{tokens:?}")
-    };
-    assert!(t.matches(&shown));
-    assert_eq!((t.name.as_str(), t.role), ("Version 1", Role::Source));
-    assert_eq!(
-        (&t.mounts[..], t.expires),
-        (&["/live".to_owned()][..], None)
-    );
+    for (version, priority) in [(1, 50), (2, 80)] {
+        let dir = Dir::new("versions");
+        let path = format!("{}/tests/state/v{version}.redb", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(dir.file(), std::fs::read(&path).unwrap()).unwrap();
+        std::fs::set_permissions(dir.file(), PermissionsExt::from_mode(0o600)).unwrap();
+        let tokens = Store::open(&dir.0).unwrap().tokens().unwrap();
+        let text = std::fs::read_to_string(path.replace(".redb", ".txt")).unwrap();
+        let shown = Presented::parse(text.trim().as_bytes()).unwrap();
+        let [t] = &tokens[..] else {
+            panic!("{tokens:?}")
+        };
+        assert!(t.matches(&shown));
+        assert_eq!(t.name, format!("Version {version}"));
+        assert_eq!((t.role, t.priority()), (Role::Source, priority));
+        assert_eq!(
+            (&t.mounts[..], t.expires),
+            (&["/live".to_owned()][..], None)
+        );
+        let copy = dir.0.join(format!("{FILE}.v{version}"));
+        assert_eq!(copy.exists(), version < version_after(UPGRADES));
+    }
 }
 
 /// `CMX_WRITE_STATE=<dir> cargo test -p cmx-auth write_a_state -- --ignored` makes the files for
@@ -312,13 +317,17 @@ fn files_of_every_earlier_version_can_be_opened() {
 #[ignore = "makes test files"]
 fn write_a_state_file() {
     let dir = PathBuf::from(std::env::var_os("CMX_WRITE_STATE").unwrap());
+    let version = version_after(UPGRADES);
     let new = NewToken {
-        name: "Version 1".into(),
+        name: format!("Version {version}"),
         role: Role::Source,
         mounts: vec!["/live".into()],
         expires: None,
+        priority: Some(80),
     };
     let (t, secret) = Token::create(new, 1).unwrap();
     Store::open(&dir).unwrap().insert(&t).unwrap();
-    std::fs::write(dir.join("v1.txt"), format!("{}\n", secret.reveal())).unwrap();
+    std::fs::rename(dir.join(FILE), dir.join(format!("v{version}.redb"))).unwrap();
+    let text = format!("{}\n", secret.reveal());
+    std::fs::write(dir.join(format!("v{version}.txt")), text).unwrap();
 }

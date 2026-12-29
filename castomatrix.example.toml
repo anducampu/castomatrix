@@ -116,7 +116,7 @@ max_listeners = 5000
 fallback = "/autodj"           # listeners move here when the live source drops
 fallback_override = true       # ...and back to /live when it returns
 icy_name = "My Station — Live"
-takeover = true                # a new DJ can take over the live mount
+takeover = "higher"            # a source with a higher priority takes over; true: the same priority is enough
 
 [[mount]]
 path = "/autodj"

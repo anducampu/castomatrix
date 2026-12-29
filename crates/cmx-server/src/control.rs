@@ -27,6 +27,8 @@ use crate::api::{MAX_BODY, error, json};
 use crate::conn::Ctx;
 use crate::response::rfc3339_date;
 
+pub use cmx_auth::PRIORITIES;
+
 /// Where the socket is unless `server.control_socket` says otherwise (systemd's
 /// `RuntimeDirectory=castomatrix`).
 pub const SOCKET: &str = "/run/castomatrix/control.sock";
@@ -149,6 +151,8 @@ struct Shown<'a> {
     role: Role,
     /// Empty: all of them.
     mounts: &'a [String],
+    /// Only of a token that may publish.
+    priority: Option<u8>,
     created: String,
     expires: Option<String>,
     expired: bool,
@@ -165,6 +169,7 @@ impl<'a> Shown<'a> {
             name: &t.name,
             role: t.role,
             mounts: &t.mounts,
+            priority: t.role.publishes().then(|| t.priority()),
             created: date(t.created),
             expires: t.expires.map(date),
             expired: t.is_expired(now),
@@ -204,6 +209,26 @@ struct Create {
     /// Seconds from now. Without it the token doesn't expire.
     #[serde(default)]
     expires_in: Option<u64>,
+    /// 1 to 100. Without it: 50.
+    #[serde(default)]
+    priority: Option<u8>,
+}
+
+/// What `PATCH /api/v1/tokens/{id}` takes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    priority: u8,
+}
+
+fn no_body(head: &RequestHead) -> Vec<u8> {
+    error(
+        head,
+        400,
+        "Bad Request",
+        "incomplete_body",
+        "send Content-Length and a body of at most 16 KiB",
+    )
 }
 
 async fn answer(stream: &mut UnixStream, head: &RequestHead, body: BytesMut, ctx: &Ctx) -> Vec<u8> {
@@ -233,13 +258,7 @@ async fn answer(stream: &mut UnixStream, head: &RequestHead, body: BytesMut, ctx
         }
         (Method::Post, "/api/v1/tokens", _) => {
             let Some(body) = read_body(stream, head, body).await else {
-                return error(
-                    head,
-                    400,
-                    "Bad Request",
-                    "incomplete_body",
-                    "send Content-Length and a body of at most 16 KiB",
-                );
+                return no_body(head);
             };
             let new: Create = match serde_json::from_slice(&body) {
                 Ok(new) => new,
@@ -255,15 +274,38 @@ async fn answer(stream: &mut UnixStream, head: &RequestHead, body: BytesMut, ctx
                 role: new.role,
                 mounts: new.mounts,
                 expires: new.expires_in.map(|s| now.saturating_add(s)),
+                priority: new.priority,
             };
             let made = tokio::task::spawn_blocking(move || tokens.create(new, now))
                 .await
                 .unwrap_or(Err(ChangeError::Failed));
             match made {
                 Ok((t, secret)) => {
-                    tracing::info!(token = %t.id, name = %t.name, role = %t.role, mounts = ?t.mounts, "token created");
+                    tracing::info!(token = %t.id, name = %t.name, role = %t.role, mounts = ?t.mounts, priority = t.priority(), "token created");
                     let shown = Shown::new(&t, now, Some(secret.reveal()));
                     ok(201, "Created", serde_json::to_string(&shown))
+                }
+                Err(e) => failed(head, &e),
+            }
+        }
+        (Method::Patch, _, Some(id)) => {
+            let Some(body) = read_body(stream, head, body).await else {
+                return no_body(head);
+            };
+            let change: Change = match serde_json::from_slice(&body) {
+                Ok(change) => change,
+                Err(e) => return error(head, 400, "Bad Request", "invalid_json", &e.to_string()),
+            };
+            let id = id.to_owned();
+            let done =
+                tokio::task::spawn_blocking(move || tokens.set_priority(&id, change.priority))
+                    .await
+                    .unwrap_or(Err(ChangeError::Failed));
+            match done {
+                Ok(t) => {
+                    tracing::info!(token = %t.id, priority = t.priority(), "token priority changed");
+                    let shown = Shown::new(&t, unix_now(), None);
+                    ok(200, "OK", serde_json::to_string(&shown))
                 }
                 Err(e) => failed(head, &e),
             }

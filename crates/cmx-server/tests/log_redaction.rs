@@ -125,6 +125,7 @@ async fn credentials_never_reach_the_log() {
                 role,
                 mounts,
                 expires: None,
+                priority: None,
             };
             let (_, secret) = tokens.create(new, 1).unwrap();
             access.push(secret.reveal().to_owned());

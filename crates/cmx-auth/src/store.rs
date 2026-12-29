@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use thiserror::Error;
 
-use crate::token::Token;
+use crate::token::{Token, record_1_to_2};
 
 /// The file's name inside the state directory.
 pub const FILE: &str = "state.redb";
@@ -31,7 +31,26 @@ const CACHE: usize = 1024 * 1024;
 type Upgrade = fn(&WriteTransaction) -> Result<(), StoreError>;
 
 /// The first one leads from version 1 to 2. The current version is one more than there are.
-const UPGRADES: &[Upgrade] = &[];
+const UPGRADES: &[Upgrade] = &[add_priorities];
+
+/// Version 2: tokens have a priority.
+fn add_priorities(tx: &WriteTransaction) -> Result<(), StoreError> {
+    let mut table = tx.open_table(TOKENS).map_err(failed)?;
+    let mut new = Vec::new();
+    for entry in table.iter().map_err(damaged)? {
+        let (id, record) = entry.map_err(damaged)?;
+        let id = id.value().to_owned();
+        let record = record_1_to_2(record.value())
+            .map_err(|e| StoreError::Damaged(format!("token {id:?}: {e}")))?;
+        new.push((id, record));
+    }
+    for (id, record) in &new {
+        table
+            .insert(id.as_str(), record.as_slice())
+            .map_err(failed)?;
+    }
+    Ok(())
+}
 
 /// Why the state file can't be used. The text never quotes what is in it.
 #[derive(Debug, Error)]

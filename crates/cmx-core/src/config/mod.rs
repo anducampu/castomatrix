@@ -354,9 +354,9 @@ mount_settings! { limits, profile =>
     /// `icy-url` (station web site); overrides the source's `ice-url`. `http(s)://` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     icy_url: Option<String> = None,
-    /// Let a new authenticated source replace the connected one (DJ handover) instead of
-    /// being refused with `403`.
-    takeover: bool = false,
+    /// Whether a new source may replace the connected one (DJ handover) instead of being refused
+    /// with `403`: `false`, `true` (its priority is the same or higher) or `"higher"`.
+    takeover: Takeover = Takeover::Never,
     /// Listeners moved to a fallback move back up the chain as soon as a mount before it is
     /// live again (Icecast's `fallback-override`). Off: they stay on the fallback while it is
     /// live, until they reconnect. Applies to listeners that asked for this mount.
@@ -435,6 +435,55 @@ pub enum Transport {
     HttpsOnly,
     /// Plain HTTP.
     HttpOnly,
+}
+
+/// Which new source may replace the one on air. The priority belongs to the access token; a source
+/// password counts as 50.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Takeover {
+    /// `false`: none.
+    #[default]
+    Never,
+    /// `true`: one with the same priority or a higher one.
+    SameOrHigher,
+    /// `"higher"`: one with a higher priority.
+    Higher,
+}
+
+impl Serialize for Takeover {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Never => s.serialize_bool(false),
+            Self::SameOrHigher => s.serialize_bool(true),
+            Self::Higher => s.serialize_str("higher"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Takeover {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Value;
+        impl serde::de::Visitor<'_> for Value {
+            type Value = Takeover;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("true, false or \"higher\"")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Takeover, E> {
+                Ok(if v {
+                    Takeover::SameOrHigher
+                } else {
+                    Takeover::Never
+                })
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Takeover, E> {
+                match v {
+                    "higher" => Ok(Takeover::Higher),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+        }
+        d.deserialize_any(Value)
+    }
 }
 
 /// Which clients of a mount are sent from plain HTTP to HTTPS.
@@ -1639,11 +1688,33 @@ mod tests {
         assert!(s.inband_metadata);
         assert!(!s.icy_latin1);
         assert!(s.allow_updinfo);
-        assert!(!s.takeover && !s.allow_unknown_format);
+        assert!(s.takeover == Takeover::Never && !s.allow_unknown_format);
         assert!(s.fallback_override);
         assert_eq!(s.cors_origins, ["*"]);
         assert_eq!(s.access, Access::Public);
         assert!(s.icy_name.is_none() && s.icy_url.is_none());
+    }
+
+    #[test]
+    fn takeover_is_true_false_or_higher() {
+        let with = |v: &str| parse(&format!("[[mount]]\npath = \"/a\"\ntakeover = {v}\n"));
+        for (text, value) in [
+            ("false", Takeover::Never),
+            ("true", Takeover::SameOrHigher),
+            ("\"higher\"", Takeover::Higher),
+        ] {
+            assert_eq!(
+                with(text).unwrap().mount("/a").unwrap().settings.takeover,
+                value
+            );
+            let shown = toml::Value::try_from(value).unwrap().to_string();
+            assert_eq!(shown, text);
+        }
+        for bad in ["\"Higher\"", "\"true\"", "\"\"", "1", "[]"] {
+            let e = with(bad).unwrap_err();
+            let e = std::error::Error::source(&e).map_or(String::new(), ToString::to_string);
+            assert!(e.contains("true, false or \"higher\""), "{bad}: {e}");
+        }
     }
 
     #[test]

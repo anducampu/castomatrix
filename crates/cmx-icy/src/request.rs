@@ -45,6 +45,7 @@ pub enum Method {
     Post,
     Options,
     Delete,
+    Patch,
 }
 
 impl Method {
@@ -57,6 +58,7 @@ impl Method {
             "POST" => Self::Post,
             "OPTIONS" => Self::Options,
             "DELETE" => Self::Delete,
+            "PATCH" => Self::Patch,
             _ => return None,
         })
     }
@@ -71,6 +73,7 @@ impl Method {
             Self::Post => "POST",
             Self::Options => "OPTIONS",
             Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
         }
     }
 }

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -17,6 +18,7 @@ fn new() -> NewToken {
         role: Role::Source,
         mounts: vec!["/live".into()],
         expires: None,
+        priority: None,
     }
 }
 
@@ -50,6 +52,61 @@ fn every_answered_change_survives_a_kill() {
         answered > 400,
         "too few changes to mean anything: {answered}"
     );
+}
+
+/// Opens the file, and says so just before.
+#[test]
+#[ignore = "started by the test below"]
+fn upgrading_child() {
+    if let Some(dir) = std::env::var_os("CMX_KILL_DIR") {
+        eprintln!("now");
+        Store::open(&PathBuf::from(dir)).unwrap();
+        eprintln!("done");
+    }
+}
+
+#[test]
+fn an_upgrade_that_is_killed_loses_nothing() {
+    let sets: Vec<_> = (0..5)
+        .map(|set| std::thread::spawn(move || upgrades(set)))
+        .collect();
+    let half_way: usize = sets.into_iter().map(|s| s.join().unwrap()).sum();
+    assert!(half_way >= 10, "too few kills hit the upgrade: {half_way}");
+}
+
+/// 10 kills; returns how many came before the upgrade was done.
+fn upgrades(set: u64) -> usize {
+    let old = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/state/v1.redb");
+    let dir = std::env::temp_dir().join(format!("cmx-auth-upgrade-{}-{set}", std::process::id()));
+    let mut half_way = 0;
+    for round in 0..10 {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("state.redb");
+        std::fs::write(&file, std::fs::read(old).unwrap()).unwrap();
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "upgrading_child", "--nocapture"])
+            .env("CMX_KILL_DIR", &dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "now");
+        std::thread::sleep(Duration::from_micros((set * 10 + round) * 300));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        half_way += usize::from(lines.next().is_none());
+
+        let tokens = Tokens::load(Store::open(&dir).unwrap()).unwrap().list();
+        let [t] = &tokens[..] else {
+            panic!("{set}/{round}: {tokens:?}")
+        };
+        assert_eq!((t.name.as_str(), t.priority()), ("Version 1", 50));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    half_way
 }
 
 /// 50 kills; returns how many changes were answered.

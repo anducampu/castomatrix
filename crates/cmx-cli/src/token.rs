@@ -1,4 +1,4 @@
-//! `castomatrix token create | list | revoke`: asks the running server through its control socket
+//! `castomatrix token create | list | set | revoke`: asks the running server through its control socket
 //! (`cmx_server::control`).
 
 use std::io::{ErrorKind, Read, Write};
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args as ClapArgs, Subcommand};
+use cmx_server::control::PRIORITIES;
 use serde_json::{Value, json};
 
 /// Longer than the server takes to give up.
@@ -40,6 +41,10 @@ enum Command {
         /// Refuse it after this time: 12h, 90d or 52w. Default: never.
         #[arg(long, value_parser = parse_time)]
         expires: Option<Duration>,
+        /// Which sources it may replace where the mount's `takeover` allows it: 1 to 100.
+        /// Default: 50, which is also what a source password counts as.
+        #[arg(long, value_parser = priority())]
+        priority: Option<u8>,
     },
     /// List all tokens, without their text.
     List {
@@ -47,11 +52,24 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Change a token's priority. It counts at once, also for a source that is on air with it.
+    Set {
+        /// Its ID (castomatrix token list).
+        id: String,
+        /// 1 to 100.
+        #[arg(long, value_parser = priority())]
+        priority: u8,
+    },
     /// Revoke a token. A source that uses it is cut off at once.
     Revoke {
         /// Its ID (castomatrix token list).
         id: String,
     },
+}
+
+fn priority() -> clap::builder::RangedI64ValueParser<u8> {
+    let (least, most) = (*PRIORITIES.start(), *PRIORITIES.end());
+    clap::value_parser!(u8).range(i64::from(least)..=i64::from(most))
 }
 
 fn parse_time(text: &str) -> Result<Duration, String> {
@@ -80,10 +98,14 @@ pub fn run(args: Args) -> Result<()> {
             role,
             mounts,
             expires,
+            priority,
         } => {
             let mut body = json!({ "name": name, "role": role, "mounts": mounts });
             if let Some(time) = expires {
                 body["expires_in"] = time.as_secs().into();
+            }
+            if let Some(priority) = priority {
+                body["priority"] = priority.into();
             }
             let made = ask("POST", "/api/v1/tokens", Some(&body))?;
             let Some(token) = made["token"].as_str() else {
@@ -105,11 +127,14 @@ pub fn run(args: Args) -> Result<()> {
                 print!("{}", table(&list["tokens"]));
             }
         }
+        Command::Set { id, priority } => {
+            check_id(&id)?;
+            let body = json!({ "priority": priority });
+            ask("PATCH", &format!("/api/v1/tokens/{id}"), Some(&body))?;
+            println!("{id} has priority {priority} now");
+        }
         Command::Revoke { id } => {
-            // Anything else would end up in the request line.
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                bail!("that is not a token's ID: see castomatrix token list");
-            }
+            check_id(&id)?;
             let done = ask("DELETE", &format!("/api/v1/tokens/{id}"), None)?;
             let ended = words(&done["sources_ended"]);
             if ended.is_empty() {
@@ -122,6 +147,14 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
+/// Anything else would end up in the request line.
+fn check_id(id: &str) -> Result<()> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        bail!("that is not a token's ID: see castomatrix token list");
+    }
+    Ok(())
+}
+
 fn words(list: &Value) -> String {
     let all = list.as_array().into_iter().flatten();
     all.filter_map(Value::as_str).collect::<Vec<_>>().join(",")
@@ -129,8 +162,18 @@ fn words(list: &Value) -> String {
 
 fn table(tokens: &Value) -> String {
     let day = |v: &Value| v.as_str().and_then(|d| d.get(..10)).map(str::to_owned);
-    let mut rows =
-        vec![["ID", "NAME", "ROLE", "MOUNTS", "EXPIRES", "LAST USED"].map(str::to_owned)];
+    let mut rows = vec![
+        [
+            "ID",
+            "NAME",
+            "ROLE",
+            "MOUNTS",
+            "PRIORITY",
+            "EXPIRES",
+            "LAST USED",
+        ]
+        .map(str::to_owned),
+    ];
     for t in tokens.as_array().into_iter().flatten() {
         let text = |key: &str| t[key].as_str().unwrap_or("?").to_owned();
         let mounts = Some(words(&t["mounts"])).filter(|m| !m.is_empty());
@@ -143,11 +186,14 @@ fn table(tokens: &Value) -> String {
             text("name"),
             text("role"),
             mounts.unwrap_or_else(|| "all".to_owned()),
+            t["priority"]
+                .as_u64()
+                .map_or_else(|| "-".to_owned(), |p| p.to_string()),
             expires,
             day(&t["last_used"]).unwrap_or_else(|| "never".to_owned()),
         ]);
     }
-    let mut widths = [0; 6];
+    let mut widths = [0; 7];
     for row in &rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = cell.chars().count().max(*width);
@@ -232,16 +278,16 @@ mod tests {
     #[test]
     fn the_list_lines_up() {
         let tokens = json!([
-            { "id": "7KQ2M9XA", "name": "Ana, Friday show", "role": "source", "mounts": ["/live"],
+            { "id": "7KQ2M9XA", "name": "Ana, Friday show", "role": "source", "mounts": ["/live"], "priority": 80,
               "expires": "2027-03-29T10:00:00Z", "expired": false, "last_used": null },
             { "id": "0ABCDEFG", "name": "Zoë", "role": "viewer", "mounts": [],
               "expires": null, "expired": false, "last_used": "2026-12-29T10:00:00Z" },
         ]);
         assert_eq!(
             table(&tokens),
-            "ID        NAME              ROLE    MOUNTS  EXPIRES     LAST USED\n\
-             7KQ2M9XA  Ana, Friday show  source  /live   2027-03-29  never\n\
-             0ABCDEFG  Zoë               viewer  all     never       2026-12-29\n"
+            "ID        NAME              ROLE    MOUNTS  PRIORITY  EXPIRES     LAST USED\n\
+             7KQ2M9XA  Ana, Friday show  source  /live   80        2027-03-29  never\n\
+             0ABCDEFG  Zoë               viewer  all     -         never       2026-12-29\n"
         );
     }
 }

@@ -5,7 +5,7 @@
 //! are the same check, and the mount clock (`media_time`) keeps running across sources
 //! (spec "Scaling out" → rule 1).
 //!
-//! With `takeover = true` a new source can ask the connected one to leave. The old session
+//! With `takeover` a new source (see [`crate::turn`] for which) can ask the connected one to leave. The old session
 //! gives the writer back with a "handover" flag set, so the mount does not go off air and
 //! listeners stay connected while the new source starts.
 //!
@@ -20,12 +20,13 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use cmx_core::config::{Config, MountConfig};
+use cmx_core::config::{Config, MountConfig, Takeover};
 use cmx_core::ring::{self, RingHandle, RingLimits, RingStats, RingWriter};
 use cmx_meta::{Metadata, Origin};
 use tokio::sync::{Notify, watch};
 
 use crate::logins::Secret;
+use crate::turn::Holder;
 
 /// Hard cap on ring memory: `buffer` × this many bytes per second (10 Mbit/s: above 24-bit
 /// 192 kHz stereo FLAC, about 6 Mbit/s, and raw 24/192 PCM rates), so a source with bogus
@@ -80,6 +81,8 @@ pub(crate) struct MountRuntime {
     source: Mutex<SourceState>,
     /// Woken when a source gives the writer back (a waiting takeover picks it up).
     released: Notify,
+    /// Woken when a takeover is over, one way or the other: a higher source may wait for that.
+    settled: Notify,
     /// The same for a relay waiting for its turn, which must not use up a takeover's wake-up.
     vacant: Notify,
     /// The source password (`None`: the mount accepts no sources, the secure default) and the
@@ -131,11 +134,13 @@ struct SourceState {
     writer: Option<RingWriter>,
     /// Asks the connected source's session to end (a takeover); `None` while free.
     kick: Option<Arc<Notify>>,
-    /// A takeover is in progress: the leaving source must not take the mount off air, and
-    /// other new sources are refused until it completes.
-    handover: bool,
-    /// The source is the mount's relay: any encoder may take over.
-    by_relay: bool,
+    /// A takeover is in progress, by this source: the leaving one must not take the mount off
+    /// air, and other new ones are refused until it completes, or wait if they are higher.
+    taking: Option<Holder>,
+    /// Who is connected (or was).
+    holder: Holder,
+    /// When something last arrived from it.
+    heard: tokio::time::Instant,
     /// The mount has a relay ([`RelayClaim`]). It takes over when an encoder leaves, so the mount
     /// stays on air then.
     has_relay: bool,
@@ -144,9 +149,7 @@ struct SourceState {
     titles_from: Option<u64>,
     /// When the current (or last) source session started.
     started: Option<SystemTime>,
-    /// The ID of the access token the connected source logged in with.
-    token: Option<String>,
-    /// That token was revoked: the session must end.
+    /// The connected source's access token was revoked: the session must end.
     revoked: bool,
 }
 
@@ -352,6 +355,19 @@ pub(crate) struct SourceSlot {
     kick: Arc<Notify>,
     explicit_before: u64,
     by_relay: bool,
+    /// Whom it replaced, for the log.
+    replaced: Option<Holder>,
+}
+
+/// Why a source did not get the mount.
+#[derive(Debug)]
+pub(crate) enum Busy {
+    /// This one stays: it is on air, or about to be.
+    Stays(Holder),
+    /// The one that should have left didn't in time.
+    Stuck,
+    /// A reload removed the mount.
+    Removed,
 }
 
 /// Why a source's session must end.
@@ -373,7 +389,7 @@ impl Drop for RelayClaim<'_> {
         let mut state = self.0.lock_source();
         state.has_relay = false;
         // Left on air by an encoder, for a relay that will not come.
-        if state.writer.is_some() && !state.handover && self.0.live_info().is_some() {
+        if state.writer.is_some() && state.taking.is_none() && self.0.live_info().is_some() {
             self.0.publish_live(None);
         }
     }
@@ -402,9 +418,14 @@ impl SourceSlot {
         self.mount.publish_live(Some(Arc::new(info)));
     }
 
-    /// Notes the access token its source logged in with.
-    pub(crate) fn set_token(&self, id: &str) {
-        self.mount.lock_source().token = Some(id.to_owned());
+    /// Whom this source replaced.
+    pub(crate) fn replaced(&self) -> Option<&Holder> {
+        self.replaced.as_ref()
+    }
+
+    /// Notes that something arrived from the source.
+    pub(crate) fn heard(&self) {
+        self.mount.lock_source().heard = tokio::time::Instant::now();
     }
 
     /// Resolves when the session must end, with the reason. Cancel-safe, and a kick that arrives while
@@ -420,7 +441,7 @@ impl SourceSlot {
             if state.revoked {
                 return Kicked::TokenRevoked;
             }
-            if state.handover {
+            if state.taking.is_some() {
                 return Kicked::TakenOver;
             }
         }
@@ -434,19 +455,18 @@ impl Drop for SourceSlot {
             state.writer = Some(w);
         }
         state.kick = None;
-        state.by_relay = false;
-        state.token = None;
+        state.holder = Holder::Password;
         // During a takeover the mount stays live: listeners keep their connections and wait
         // for the new source's audio. Under the lock, so a new source can't go live first.
         // So do they when an encoder leaves the mount to its relay.
         let to_relay = state.has_relay && !self.by_relay;
-        if !state.handover && !to_relay {
+        if state.taking.is_none() && !to_relay {
             self.mount.publish_live(None);
         }
         // A title scheduled for this source's programme is not the next one's.
         self.mount.cancel_delayed();
         // Still under the lock: once it is free, a new source may set its own first title.
-        let keep_after = state.titles_from.filter(|_| state.handover);
+        let keep_after = state.titles_from.filter(|_| state.taking.is_some());
         self.mount.clear_metadata(keep_after);
         drop(state);
         self.mount.released.notify_one();
@@ -515,15 +535,16 @@ impl MountRuntime {
             source: Mutex::new(SourceState {
                 writer: Some(writer),
                 kick: None,
-                handover: false,
-                by_relay: false,
+                taking: None,
+                holder: Holder::Password,
+                heard: tokio::time::Instant::now(),
                 has_relay: false,
                 titles_from: None,
                 started: None,
-                token: None,
                 revoked: false,
             }),
             released: Notify::new(),
+            settled: Notify::new(),
             vacant: Notify::new(),
             passwords: RwLock::new(Passwords::load(m, env)),
             live: watch::Sender::new(None),
@@ -564,14 +585,14 @@ impl MountRuntime {
 
     /// True if the connected source logged in with this access token.
     pub(crate) fn source_used(&self, token: &str) -> bool {
-        self.lock_source().token.as_deref() == Some(token)
+        self.lock_source().holder.token() == Some(token)
     }
 
     /// Asks the connected source to leave if it logged in with this token, which was revoked.
     /// True if it did.
     pub(crate) fn end_source_of(&self, token: &str) -> bool {
         let mut state = self.lock_source();
-        if state.token.as_deref() != Some(token) {
+        if state.holder.token() != Some(token) {
             return false;
         }
         state.revoked = true;
@@ -651,7 +672,7 @@ impl MountRuntime {
     }
 
     /// Takes the writer out of `state` as a slot (the caller checked it is there).
-    fn slot_from(self: &Arc<Self>, state: &mut SourceState, by_relay: bool) -> Option<SourceSlot> {
+    fn slot_from(self: &Arc<Self>, state: &mut SourceState, holder: Holder) -> Option<SourceSlot> {
         // Under the source lock, which `retire` takes after setting `removed`: either this sees
         // the removal, or `retire` sees this slot's kick and ends it. A removed mount never
         // gets a source.
@@ -661,10 +682,12 @@ impl MountRuntime {
         let writer = state.writer.take()?;
         let kick = Arc::new(Notify::new());
         state.kick = Some(Arc::clone(&kick));
-        state.by_relay = by_relay;
-        state.token = None;
+        let by_relay = matches!(holder, Holder::Relay);
+        state.holder = holder;
+        state.heard = tokio::time::Instant::now();
         state.revoked = false;
-        state.handover = false;
+        state.taking = None;
+        self.settled.notify_waiters();
         let explicit_before = state
             .titles_from
             .take()
@@ -679,26 +702,27 @@ impl MountRuntime {
             kick,
             explicit_before,
             by_relay,
+            replaced: None,
         })
     }
 
     /// Takes the source slot, or `None` if a source is connected or a takeover is under way.
     #[cfg(test)]
     pub(crate) fn take_source_slot(self: &Arc<Self>) -> Option<SourceSlot> {
-        self.take_free_slot(false)
+        self.take_free_slot(Holder::Password)
     }
 
     /// The same for the mount's relay.
     pub(crate) fn take_relay_slot(self: &Arc<Self>) -> Option<SourceSlot> {
-        self.take_free_slot(true)
+        self.take_free_slot(Holder::Relay)
     }
 
-    fn take_free_slot(self: &Arc<Self>, by_relay: bool) -> Option<SourceSlot> {
+    fn take_free_slot(self: &Arc<Self>, holder: Holder) -> Option<SourceSlot> {
         let mut state = self.lock_source();
-        if state.handover {
+        if state.taking.is_some() {
             return None;
         }
-        self.slot_from(&mut state, by_relay)
+        self.slot_from(&mut state, holder)
     }
 
     /// Notes that the mount has a relay.
@@ -716,9 +740,9 @@ impl MountRuntime {
             vacant.as_mut().enable();
             {
                 let mut state = self.lock_source();
-                if state.writer.is_some() && !state.handover {
+                if state.writer.is_some() && state.taking.is_none() {
                     return match self.live_info() {
-                        Some(_) => self.slot_from(&mut state, true),
+                        Some(_) => self.slot_from(&mut state, Holder::Relay),
                         None => None,
                     };
                 }
@@ -727,54 +751,71 @@ impl MountRuntime {
         }
     }
 
-    /// Takes the source slot, replacing the connected source if there is one and it is the
-    /// mount's relay or `encoders` allows it (`takeover`): that source's session is told to end,
-    /// and the slot passes over without the mount going off air. `None` if the source stays,
-    /// another takeover is already under way, or the source did not let go within `wait`.
+    /// Takes the source slot for `new`, replacing the connected source if there is one and `setting`
+    /// allows it ([`Holder::may_replace`]): that source's session is told to end, and the slot
+    /// passes over without the mount going off air. If another takeover is under way, a source that
+    /// is higher waits for its end and is then compared with whoever has the mount. All of it
+    /// within `wait`.
     pub(crate) async fn take_over(
         self: &Arc<Self>,
         wait: Duration,
-        encoders: bool,
-    ) -> Option<SourceSlot> {
-        {
-            let mut state = self.lock_source();
-            if state.handover {
-                return None;
-            }
-            if state.writer.is_some() {
-                return self.slot_from(&mut state, false);
-            }
-            if !state.by_relay && !encoders {
-                return None;
-            }
-            state.handover = true;
-            state.titles_from = Some(self.explicit_updates());
-            if let Some(kick) = &state.kick {
-                kick.notify_one();
-            }
-        }
+        new: Holder,
+        setting: Takeover,
+    ) -> Result<SourceSlot, Busy> {
         let deadline = tokio::time::Instant::now() + wait;
+        let replaced = loop {
+            // Registered before the check, so an end in between is not missed.
+            let settled = self.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            {
+                let mut state = self.lock_source();
+                if let Some(taking) = &state.taking {
+                    if setting == Takeover::Never || !new.outranks(taking) {
+                        return Err(Busy::Stays(taking.clone()));
+                    }
+                } else if state.writer.is_some() {
+                    return self.slot_from(&mut state, new).ok_or(Busy::Removed);
+                } else if new.may_replace(&state.holder, state.heard.elapsed(), setting) {
+                    state.taking = Some(new.clone());
+                    state.titles_from = Some(self.explicit_updates());
+                    if let Some(kick) = &state.kick {
+                        kick.notify_one();
+                    }
+                    break state.holder.clone();
+                } else {
+                    return Err(Busy::Stays(state.holder.clone()));
+                }
+            }
+            if tokio::time::timeout_at(deadline, settled).await.is_err() {
+                return Err(Busy::Stuck);
+            }
+        };
         loop {
             // Registered before the check, so a release in between is not missed.
             let released = self.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            {
+            let in_time = {
                 let mut state = self.lock_source();
                 if state.writer.is_some() {
-                    return self.slot_from(&mut state, false);
+                    let mut slot = self.slot_from(&mut state, new).ok_or(Busy::Removed)?;
+                    slot.replaced = Some(replaced);
+                    return Ok(slot);
                 }
-            }
-            if tokio::time::timeout_at(deadline, released).await.is_err() {
-                let mut state = self.lock_source();
-                if state.writer.is_some() {
-                    return self.slot_from(&mut state, false);
+                let in_time = tokio::time::Instant::now() < deadline;
+                if !in_time {
+                    // The old source keeps the mount; when it does leave, it goes off air.
+                    state.taking = None;
+                    state.titles_from = None;
+                    self.settled.notify_waiters();
                 }
-                // The old source keeps the mount; when it does leave, it goes off air.
-                state.handover = false;
-                state.titles_from = None;
-                return None;
+                in_time
+            };
+            if !in_time {
+                return Err(Busy::Stuck);
             }
+            let _ = tokio::time::timeout_at(deadline, released).await;
         }
     }
 
@@ -1375,6 +1416,7 @@ impl Mounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::turn::tests::dj;
 
     fn mounts() -> Mounts {
         let cfg = Config::parse(
@@ -1840,7 +1882,15 @@ mod tests {
         let title = |m: &MountRuntime| m.metadata().unwrap().metadata.display_title();
         let begin = |a: &Arc<MountRuntime>| {
             let a = Arc::clone(a);
-            tokio::spawn(async move { a.take_over(Duration::from_secs(60), true).await.unwrap() })
+            tokio::spawn(async move {
+                a.take_over(
+                    Duration::from_secs(60),
+                    Holder::Password,
+                    Takeover::SameOrHigher,
+                )
+                .await
+                .unwrap()
+            })
         };
         let gap = Duration::from_secs(5); // longer than the rate limit
 
@@ -2045,7 +2095,15 @@ mod tests {
         // One that looked the mount up before the removal can't take it afterwards.
         assert!(a.is_removed());
         assert!(a.take_source_slot().is_none());
-        assert!(a.take_over(Duration::from_millis(50), true).await.is_none());
+        assert!(
+            a.take_over(
+                Duration::from_millis(50),
+                Holder::Password,
+                Takeover::SameOrHigher
+            )
+            .await
+            .is_err()
+        );
         assert!(m.get("/a").is_none());
     }
 
@@ -2085,7 +2143,14 @@ mod tests {
     async fn takeover_keeps_the_mount_live_and_the_clock_running() {
         let m = mounts();
         let a = m.get("/a").unwrap();
-        let slot = a.take_over(Duration::from_secs(1), true).await.unwrap();
+        let slot = a
+            .take_over(
+                Duration::from_secs(1),
+                Holder::Password,
+                Takeover::SameOrHigher,
+            )
+            .await
+            .unwrap();
         slot.writer()
             .unwrap()
             .push(Bytes::from_static(b"x"), Duration::from_millis(50));
@@ -2095,7 +2160,11 @@ mod tests {
         live.borrow_and_update();
 
         let new = a
-            .take_over(Duration::from_secs(1), true)
+            .take_over(
+                Duration::from_secs(1),
+                Holder::Password,
+                Takeover::SameOrHigher,
+            )
             .await
             .expect("took over");
         old.await.unwrap();
@@ -2120,7 +2189,14 @@ mod tests {
         let slot = a.take_source_slot().unwrap();
         slot.set_live(live_mp3());
         let old = session(slot);
-        let new = a.take_over(Duration::from_secs(1), true).await.unwrap();
+        let new = a
+            .take_over(
+                Duration::from_secs(1),
+                Holder::Password,
+                Takeover::SameOrHigher,
+            )
+            .await
+            .unwrap();
         old.await.unwrap();
         assert!(a.is_live());
         drop(new); // e.g. it never sent a known codec
@@ -2134,15 +2210,116 @@ mod tests {
         // A source that ignores the kick for a while.
         let slot = a.take_source_slot().unwrap();
         let a2 = Arc::clone(&a);
-        let first = tokio::spawn(async move { a2.take_over(Duration::from_secs(2), true).await });
+        let first = tokio::spawn(async move {
+            a2.take_over(
+                Duration::from_secs(2),
+                Holder::Password,
+                Takeover::SameOrHigher,
+            )
+            .await
+        });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
-            a.take_over(Duration::from_secs(1), true).await.is_none(),
+            a.take_over(
+                Duration::from_secs(1),
+                Holder::Password,
+                Takeover::SameOrHigher
+            )
+            .await
+            .is_err(),
             "busy"
         );
         assert!(a.take_source_slot().is_none(), "busy");
         drop(slot);
-        assert!(first.await.unwrap().is_some());
+        assert!(first.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_higher_source_waits_for_the_takeover_under_way() {
+        let m = mounts();
+        let a = m.get("/a").unwrap();
+        let wait = Duration::from_secs(2);
+        // Ignores the kick for a while.
+        let old = a.take_over(wait, dj(10), Takeover::Higher).await.unwrap();
+        let start = |p| {
+            let a = Arc::clone(&a);
+            tokio::spawn(async move { a.take_over(wait, dj(p), Takeover::Higher).await })
+        };
+        let mid = start(50);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let high = start(90);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let e = start(50).await.unwrap().err().expect("not higher");
+        assert!(matches!(e, Busy::Stays(h) if h.priority() == 50));
+        assert!(!high.is_finished());
+        drop(old);
+        let mid = mid.await.unwrap().unwrap();
+        assert_eq!(mid.replaced().unwrap().priority(), 10);
+        tokio::time::timeout(Duration::from_secs(1), mid.kicked())
+            .await
+            .expect("told to leave by the higher one");
+        drop(mid);
+        let high = high.await.unwrap().unwrap();
+        assert_eq!(high.replaced().unwrap().priority(), 50);
+        assert!(a.take_over(wait, dj(90), Takeover::Higher).await.is_err());
+    }
+
+    /// Whatever the order in which they arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_many_at_once_the_highest_gets_the_mount() {
+        for setting in [Takeover::Higher, Takeover::SameOrHigher] {
+            for round in 0..100 {
+                let m = mounts();
+                let a = m.get("/a").unwrap();
+                let all: Vec<_> = (1..=20u8)
+                    .map(|i| {
+                        let a = Arc::clone(&a);
+                        // Another order each round.
+                        let priority = (i * 7 + round) % 20 + 1;
+                        tokio::spawn(async move {
+                            let slot = a
+                                .take_over(Duration::from_secs(3), dj(priority), setting)
+                                .await
+                                .ok()?;
+                            let left =
+                                tokio::time::timeout(Duration::from_millis(100), slot.kicked());
+                            left.await.is_err().then_some((priority, slot))
+                        })
+                    })
+                    .collect();
+                let mut stayed = Vec::new();
+                for one in all {
+                    stayed.extend(one.await.unwrap());
+                }
+                let [(priority, _slot)] = &stayed[..] else {
+                    panic!("{round}: {} sources", stayed.len())
+                };
+                assert_eq!(*priority, 20, "round {round}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_replaces_its_own_silent_connection() {
+        let m = mounts();
+        let a = m.get("/a").unwrap();
+        let me = dj(50);
+        let wait = Duration::from_secs(1);
+        let old = a
+            .take_over(wait, me.clone(), Takeover::Never)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(2_500)).await;
+        old.heard();
+        tokio::time::advance(Duration::from_millis(2_500)).await;
+        let two = a.take_over(wait, me.clone(), Takeover::Never).await;
+        assert!(two.is_err(), "the other one is still sending");
+        tokio::time::advance(Duration::from_millis(600)).await;
+        assert!(a.take_over(wait, dj(99), Takeover::Never).await.is_err());
+        let old = session(old);
+        let new = a.take_over(wait, me, Takeover::Never).await.unwrap();
+        assert_eq!(new.replaced().unwrap().priority(), 50);
+        old.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -2151,7 +2328,15 @@ mod tests {
         let a = m.get("/a").unwrap();
         let slot = a.take_source_slot().unwrap();
         slot.set_live(live_mp3());
-        assert!(a.take_over(Duration::from_secs(1), true).await.is_none());
+        assert!(
+            a.take_over(
+                Duration::from_secs(1),
+                Holder::Password,
+                Takeover::SameOrHigher
+            )
+            .await
+            .is_err()
+        );
         assert!(a.is_live(), "the old source keeps the mount");
         // The kick it never waited for is not held against it later.
         assert!(
@@ -2162,13 +2347,20 @@ mod tests {
         );
         // A later takeover still kicks it.
         let a2 = Arc::clone(&a);
-        let next = tokio::spawn(async move { a2.take_over(Duration::from_secs(1), true).await });
+        let next = tokio::spawn(async move {
+            a2.take_over(
+                Duration::from_secs(1),
+                Holder::Password,
+                Takeover::SameOrHigher,
+            )
+            .await
+        });
         tokio::time::timeout(Duration::from_secs(1), slot.kicked())
             .await
             .expect("kicked by the new takeover");
         drop(slot);
         // The new source took it, then left without sending audio: off air.
-        assert!(next.await.unwrap().is_some());
+        assert!(next.await.unwrap().is_ok());
         assert!(!a.is_live());
     }
 

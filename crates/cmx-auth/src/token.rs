@@ -3,7 +3,7 @@
 //! The first part is the ID: public, shown in lists and logs. The second is 160 random bits, of
 //! which only the SHA-256 is kept. Nobody can guess those, so they need no slow hash.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::digest::{SHA256, digest};
@@ -20,6 +20,10 @@ pub const SECRET_LEN: usize = 32;
 pub const MAX_MOUNTS: usize = 100;
 /// Longest name, in characters.
 pub const MAX_NAME: usize = 100;
+/// What a source's priority may be.
+pub const PRIORITIES: std::ops::RangeInclusive<u8> = 1..=100;
+/// The priority of a token made without one, and of a source that logs in with a password.
+pub const DEFAULT_PRIORITY: u8 = 50;
 
 /// 5 bits each. Without I, L, O and U: they are read as 1, 1, 0 and V.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -59,6 +63,11 @@ impl Role {
             Self::Metadata => "metadata",
             Self::Viewer => "viewer",
         }
+    }
+
+    /// True if it may publish somewhere, so that a priority means something.
+    pub fn publishes(self) -> bool {
+        matches!(self, Self::Admin | Self::Source)
     }
 }
 
@@ -110,6 +119,10 @@ pub enum TokenError {
     /// The text is not quoted: it could be a password in the wrong place.
     #[error("mount number {0} is not a mount path such as /live")]
     Mount(usize),
+    #[error("the priority must be from {} to {}", PRIORITIES.start(), PRIORITIES.end())]
+    Priority,
+    #[error("a token with the role {0} doesn't publish, so it has no priority")]
+    PriorityRefused(Role),
     #[error("the expiry is in the past")]
     Expired,
     #[error("no random numbers from the system")]
@@ -126,6 +139,19 @@ pub struct NewToken {
     pub mounts: Vec<String>,
     /// Unix time from which it is refused.
     pub expires: Option<u64>,
+    /// Which sources it may replace: one of [`PRIORITIES`]. `None`: [`DEFAULT_PRIORITY`].
+    pub priority: Option<u8>,
+}
+
+/// Whether a token with this role can have this priority.
+pub(crate) fn check_priority(role: Role, priority: u8) -> Result<(), TokenError> {
+    if !role.publishes() {
+        return Err(TokenError::PriorityRefused(role));
+    }
+    if !PRIORITIES.contains(&priority) {
+        return Err(TokenError::Priority);
+    }
+    Ok(())
 }
 
 impl NewToken {
@@ -157,7 +183,8 @@ impl NewToken {
         if self.expires.is_some_and(|at| at <= now) {
             return Err(TokenError::Expired);
         }
-        Ok(())
+        self.priority
+            .map_or(Ok(()), |p| check_priority(self.role, p))
     }
 }
 
@@ -185,6 +212,8 @@ pub struct Token {
     pub mounts: Vec<String>,
     pub created: u64,
     pub expires: Option<u64>,
+    /// Can change while a source is on air with it.
+    priority: AtomicU8,
     hash: [u8; 32],
     /// 0: never.
     last_used: AtomicU64,
@@ -200,6 +229,7 @@ impl std::fmt::Debug for Token {
             .field("role", &self.role)
             .field("mounts", &self.mounts)
             .field("expires", &self.expires)
+            .field("priority", &self.priority())
             .finish_non_exhaustive()
     }
 }
@@ -215,6 +245,7 @@ impl Token {
             role,
             mut mounts,
             expires,
+            priority,
         } = new;
         mounts.sort();
         mounts.dedup();
@@ -225,6 +256,7 @@ impl Token {
             mounts,
             created: now,
             expires,
+            priority: AtomicU8::new(priority.unwrap_or(DEFAULT_PRIORITY)),
             hash: sha256(text.as_bytes()),
             last_used: AtomicU64::new(0),
             saved_use: AtomicU64::new(0),
@@ -264,6 +296,16 @@ impl Token {
         role && mount
     }
 
+    /// Which sources one with this token may replace.
+    pub fn priority(&self) -> u8 {
+        self.priority.load(Ordering::Relaxed)
+    }
+
+    /// Sets the priority; returns the one before.
+    pub(crate) fn set_priority(&self, priority: u8) -> u8 {
+        self.priority.swap(priority, Ordering::Relaxed)
+    }
+
     /// Unix time of the last use.
     pub fn last_used(&self) -> Option<u64> {
         Some(self.last_used.load(Ordering::Relaxed)).filter(|t| *t != 0)
@@ -293,6 +335,7 @@ impl Token {
             created: self.created,
             expires: self.expires,
             last_used: self.last_used(),
+            priority: self.priority(),
             sha256: self.hash,
         })
     }
@@ -306,6 +349,9 @@ impl Token {
         if r.v != RECORD_VERSION {
             return Err("the entry's version is unknown");
         }
+        if !PRIORITIES.contains(&r.priority) {
+            return Err("the priority is damaged");
+        }
         Ok(Self {
             id: id.to_owned(),
             name: r.name,
@@ -313,6 +359,7 @@ impl Token {
             mounts: r.mounts,
             created: r.created,
             expires: r.expires,
+            priority: AtomicU8::new(r.priority),
             hash: r.sha256,
             last_used: AtomicU64::new(r.last_used.unwrap_or(0)),
             saved_use: AtomicU64::new(r.last_used.unwrap_or(0)),
@@ -320,7 +367,7 @@ impl Token {
     }
 }
 
-const RECORD_VERSION: u32 = 1;
+const RECORD_VERSION: u32 = 2;
 
 /// A token in the state file (JSON). A field that is missing or unknown makes it unreadable: a
 /// limit must not get lost.
@@ -336,7 +383,46 @@ struct Record {
     expires: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_used: Option<u64>,
+    priority: u8,
     sha256: [u8; 32],
+}
+
+/// [`Record`] as it was in schema version 1. Never change it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record1 {
+    v: u32,
+    name: String,
+    role: Role,
+    mounts: Vec<String>,
+    created: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    expires: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    last_used: Option<u64>,
+    sha256: [u8; 32],
+}
+
+/// Turns an entry of schema version 1 into one of version 2, which added the priority. The error
+/// doesn't quote it.
+pub(crate) fn record_1_to_2(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let r: Record1 = serde_json::from_slice(bytes).map_err(|_| "the entry is damaged")?;
+    if r.v != 1 {
+        return Err("the entry's version is unknown");
+    }
+    serde_json::to_vec(&Record {
+        v: 2,
+        name: r.name,
+        role: r.role,
+        mounts: r.mounts,
+        created: r.created,
+        expires: r.expires,
+        last_used: r.last_used,
+        // Not the constant: what version 1 turns into must stay the same.
+        priority: 50,
+        sha256: r.sha256,
+    })
+    .map_err(|_| "the entry can't be written")
 }
 
 /// Something in the form of a token that a client sent.
@@ -404,6 +490,7 @@ mod tests {
             role,
             mounts: mounts.iter().map(|m| (*m).to_owned()).collect(),
             expires: None,
+            priority: None,
         }
     }
 
@@ -519,6 +606,20 @@ mod tests {
             };
             assert_eq!(refused(n), TokenError::Expired);
         }
+        for p in [0, 101, 255] {
+            let n = NewToken {
+                priority: Some(p),
+                ..new(Role::Admin, &[])
+            };
+            assert_eq!(refused(n), TokenError::Priority);
+        }
+        for role in [Role::Operator, Role::Viewer] {
+            let n = NewToken {
+                priority: Some(50),
+                ..new(role, &[])
+            };
+            assert_eq!(refused(n), TokenError::PriorityRefused(role));
+        }
         assert_eq!("root".parse::<Role>(), Err(TokenError::Role));
         for r in Role::ALL {
             assert_eq!(r.as_str().parse(), Ok(r));
@@ -530,6 +631,7 @@ mod tests {
         let (t, secret) = Token::create(
             NewToken {
                 expires: Some(2000),
+                priority: Some(80),
                 ..new(Role::Source, &["/b", "/a", "/b"])
             },
             1000,
@@ -542,6 +644,7 @@ mod tests {
         assert!(back.matches(&Presented::parse(secret.reveal().as_bytes()).unwrap()));
         assert_eq!(back.mounts, ["/a", "/b"]);
         assert_eq!((back.created, back.last_used()), (1000, Some(1500)));
+        assert_eq!(back.priority(), 80);
         assert!(!back.is_expired(1999) && back.is_expired(2000));
 
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -555,8 +658,10 @@ mod tests {
         more["ip_limit"] = "192.0.2.1".into();
         assert!(Token::from_record(&t.id, &serde_json::to_vec(&more).unwrap()).is_err());
         let mut newer = json;
-        newer["v"] = 2.into();
+        newer["v"] = 3.into();
         assert!(Token::from_record(&t.id, &serde_json::to_vec(&newer).unwrap()).is_err());
         assert!(Token::from_record("nope", &bytes).is_err());
+        // An entry of version 1 is not read as one of today, and the other way round.
+        assert!(record_1_to_2(&bytes).is_err());
     }
 }

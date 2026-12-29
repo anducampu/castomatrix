@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use thiserror::Error;
 
 use crate::store::{Store, StoreError};
-use crate::token::{NewToken, Permission, Presented, Secret, Token, TokenError};
+use crate::token::{NewToken, Permission, Presented, Secret, Token, TokenError, check_priority};
 
 /// Tokens one server keeps.
 pub const MAX_TOKENS: usize = 10_000;
@@ -164,6 +164,20 @@ impl Tokens {
         }
     }
 
+    /// Changes a token's priority, also for a source that is on air with it. It is in the state
+    /// file when this returns. Waits for the disk.
+    pub fn set_priority(&self, id: &str, priority: u8) -> Result<Arc<Token>, ChangeError> {
+        let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let token = self.get(id).ok_or(ChangeError::NoSuchToken)?;
+        check_priority(token.role, priority)?;
+        let before = token.set_priority(priority);
+        if let Err(e) = self.store.refresh(std::iter::once(&*token)) {
+            token.set_priority(before);
+            return Err(e.into());
+        }
+        Ok(token)
+    }
+
     /// Writes when tokens were last used, if any was since the last call, and removes from the
     /// file what [`Self::revoke`] could not. Waits for the disk.
     pub fn save_use(&self) -> Result<(), StoreError> {
@@ -212,6 +226,7 @@ mod tests {
             role: Role::Source,
             mounts: vec!["/live".into()],
             expires: Some(100),
+            priority: None,
         }
     }
 
@@ -260,6 +275,34 @@ mod tests {
     }
 
     #[test]
+    fn a_priority_can_be_changed_and_is_kept() {
+        let dir = Dir::new("priority");
+        let tokens = Tokens::load(Store::open(&dir.0).unwrap()).unwrap();
+        let (a, _) = tokens.create(new("a"), 1).unwrap();
+        let titles = NewToken {
+            role: Role::Metadata,
+            ..new("t")
+        };
+        let (t, _) = tokens.create(titles, 1).unwrap();
+        assert_eq!(a.priority(), 50);
+        for bad in [0, 101] {
+            assert!(tokens.set_priority(&a.id, bad).is_err());
+        }
+        assert!(tokens.set_priority(&t.id, 50).is_err());
+        assert!(matches!(
+            tokens.set_priority("00000000", 50),
+            Err(ChangeError::NoSuchToken)
+        ));
+        tokens.set_priority(&a.id, 100).unwrap();
+        // Whoever holds the token already sees it.
+        assert_eq!(a.priority(), 100);
+        tokens.save_use().unwrap();
+        drop(tokens);
+        let tokens = Tokens::load(Store::open(&dir.0).unwrap()).unwrap();
+        assert_eq!(tokens.get(&a.id).unwrap().priority(), 100);
+    }
+
+    #[test]
     fn a_full_disk_loses_nothing_and_a_revoked_token_stays_refused() {
         let dir = Dir::new("full");
         let (store, full) = full_store(&dir.0);
@@ -277,6 +320,11 @@ mod tests {
         assert!(matches!(e, ChangeError::RevokedInMemoryOnly(_)), "{e}");
         assert!(tokens.check(secret.reveal().as_bytes(), LIVE, 5).is_err());
         assert!(tokens.save_use().is_err());
+        assert!(matches!(
+            tokens.set_priority(&b.id, 80),
+            Err(ChangeError::Store(_))
+        ));
+        assert_eq!(b.priority(), 50, "what was not saved does not count");
 
         // Room again: no restart needed, and the revocation reaches the file by itself.
         full.set(false);

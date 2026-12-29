@@ -122,7 +122,7 @@ pub fn route(
                 &[Method::Put, Method::Source],
                 Route::Source { mount },
             ),
-            Method::Options | Method::Post | Method::Delete => {
+            Method::Options | Method::Post | Method::Delete | Method::Patch => {
                 let methods: &'static [Method] = match (has(Role::Listeners), has(Role::Sources)) {
                     (true, true) => &[
                         Method::Get,

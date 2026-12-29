@@ -117,6 +117,12 @@ which says nothing about the server.
     the server log), each with one title, no junk bytes and no warnings. Their other codecs were
     not run. In desktop VLC the window title follows the title changes; checked on MP3.
 
+13. **After another source took the mount over** (2026-12-30, `takeover = "higher"`). Liquidsoap 2.2.4 tries again
+    every 4 s, is refused while the source with the higher priority is on air, and is back by itself after that one
+    leaves (2.8 s later in the test). ffmpeg 6.1 ends with an error (`Broken pipe`), so it needs something that starts it
+    again. Listeners stay connected; the longest gap was 0.12 s, the same as with `takeover = true`. BUTT and Mixxx
+    were not run.
+
 Also on 2026-11-23, the maintainer played every test mount of `scripts/compat-server.sh` by hand
 over the LAN with VLC and a browser, with no problems.
 

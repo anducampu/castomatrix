@@ -59,6 +59,10 @@ path = "/live"
 source_password_env = "PW"
 [[mount]]
 path = "/no-password"
+[[mount]]
+path = "/shared"
+source_password_env = "PW"
+takeover = "higher"
 "#,
         dir.join("control.sock")
     ))
@@ -263,6 +267,80 @@ async fn revoking_a_token_ends_its_source_and_nobody_elses() {
 }
 
 #[tokio::test]
+async fn a_source_with_a_higher_priority_takes_over() {
+    let srv = start(dir("priority")).await;
+    let dj = |name: &str, priority: Value| {
+        let mut body = json!({ "name": name, "role": "source", "mounts": ["/shared", "/live"] });
+        if !priority.is_null() {
+            body["priority"] = priority;
+        }
+        body
+    };
+    let (_, auto) = srv.make(dj("AutoDJ", json!(10))).await;
+    let (ana_id, ana) = srv.make(dj("Ana", Value::Null)).await;
+    let (_, manager) = srv.make(dj("Manager", json!(90))).await;
+
+    let (code, mut a) = srv.publish("/shared", "source", &auto).await;
+    assert_eq!(code, 200);
+    // A password counts as 50.
+    let (code, mut b) = srv.publish("/shared", "source", PASSWORD).await;
+    assert_eq!(code, 200);
+    assert!(closes(&mut a).await);
+    // Often, as an encoder does that keeps trying: right logins, so no lockout.
+    for _ in 0..8 {
+        assert_eq!(srv.publish("/shared", "source", &auto).await.0, 403);
+        assert_eq!(srv.publish("/shared", "source", &ana).await.0, 403);
+    }
+    assert!(!closes(&mut b).await);
+
+    // Raised while she waits, and again while she is on air.
+    let path = format!("/api/v1/tokens/{ana_id}");
+    let (code, shown) = srv.control("PATCH", &path, r#"{"priority":60}"#).await;
+    assert_eq!((code, &shown["priority"]), (200, &json!(60)));
+    let (code, mut c) = srv.publish("/shared", "source", &ana).await;
+    assert_eq!(code, 200);
+    assert!(closes(&mut b).await);
+    srv.control("PATCH", &path, r#"{"priority":90}"#).await;
+    assert_eq!(srv.publish("/shared", "source", &manager).await.0, 403);
+    srv.control("PATCH", &path, r#"{"priority":89}"#).await;
+    let (code, d) = srv.publish("/shared", "source", &manager).await;
+    assert_eq!(code, 200);
+    assert!(closes(&mut c).await);
+    drop(d);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(srv.publish("/shared", "source", &auto).await.0, 200);
+
+    // Without `takeover`, no priority helps.
+    let (code, _low) = srv.publish("/live", "source", &auto).await;
+    assert_eq!(code, 200);
+    assert_eq!(srv.publish("/live", "source", &manager).await.0, 403);
+}
+
+/// The encoder's network went away without a goodbye: it needn't wait for the idle timeout.
+#[tokio::test]
+async fn a_dj_gets_back_in_after_a_lost_connection() {
+    let srv = start(dir("lost")).await;
+    let (_, ana) = srv
+        .make(json!({ "name": "Ana", "role": "source", "mounts": ["/live"] }))
+        .await;
+    let (_, ben) = srv
+        .make(json!({ "name": "Ben", "role": "source", "mounts": ["/live"], "priority": 99 }))
+        .await;
+    let (code, mut lost) = srv.publish("/live", "source", &ana).await;
+    assert_eq!(code, 200);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    // As long as something arrives, a second encoder with her token stays out.
+    lost.write_all(&[0; 10]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert_eq!(srv.publish("/live", "source", &ana).await.0, 403);
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(srv.publish("/live", "source", &ben).await.0, 403);
+    assert_eq!(srv.publish("/live", "source", PASSWORD).await.0, 403);
+    assert_eq!(srv.publish("/live", "source", &ana).await.0, 200);
+    assert!(closes(&mut lost).await);
+}
+
+#[tokio::test]
 async fn wrong_tokens_count_towards_the_lockout_and_get_the_same_answer() {
     let srv = start(dir("lockout")).await;
     let (id, _) = srv
@@ -339,6 +417,18 @@ async fn the_control_socket_says_what_is_wrong() {
             r#"{"name":"x","role":"admin","expires_in":99999999999999}"#,
             "invalid_field",
         ),
+        (
+            r#"{"name":"x","role":"admin","priority":101}"#,
+            "invalid_field",
+        ),
+        (
+            r#"{"name":"x","role":"viewer","priority":50}"#,
+            "invalid_field",
+        ),
+        (
+            r#"{"name":"x","role":"admin","priority":300}"#,
+            "invalid_json",
+        ),
     ] {
         let (status, answer) = srv.control("POST", "/api/v1/tokens", body).await;
         assert_eq!(
@@ -346,6 +436,17 @@ async fn the_control_socket_says_what_is_wrong() {
             (400, Some(code)),
             "{body}"
         );
+    }
+    let (id, _) = srv.make(json!({ "name": "x", "role": "viewer" })).await;
+    for (id, body, expected) in [
+        (&*id, r#"{"priority":80}"#, (400, "invalid_field")),
+        (&*id, r#"{"name":"y"}"#, (400, "invalid_json")),
+        (&*id, "", (400, "invalid_json")),
+        ("00000000", r#"{"priority":80}"#, (404, "unknown_token")),
+    ] {
+        let path = format!("/api/v1/tokens/{id}");
+        let (status, answer) = srv.control("PATCH", &path, body).await;
+        assert_eq!((status, answer["error"].as_str().unwrap()), expected);
     }
     assert_eq!(srv.control("GET", "/status-json.xsl", "").await.0, 404);
     // Not on the network.
@@ -368,6 +469,7 @@ async fn a_damaged_state_file_stops_tokens_and_nothing_else() {
             role: Role::Source,
             mounts: vec!["/live".into()],
             expires: None,
+            priority: None,
         };
         let (_, secret) = tokens.create(new, unix_now()).unwrap();
         secret.reveal().to_owned()

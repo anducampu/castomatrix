@@ -447,7 +447,7 @@ impl Session {
             match read {
                 Err(_) => return End::IdleTimeout,
                 Ok(Ok(0)) => return End::Closed,
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => slot.heard(),
                 // Encoders often end with a reset rather than a clean close (ffmpeg does, for
                 // example, when it never reads the final `200 OK`): that is a normal disconnect.
                 Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {

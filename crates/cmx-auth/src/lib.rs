@@ -10,7 +10,9 @@ pub mod token;
 mod tokens;
 
 pub use store::{Store, StoreError};
-pub use token::{NewToken, Permission, Presented, Role, Secret, Token, TokenError};
+pub use token::{
+    DEFAULT_PRIORITY, NewToken, PRIORITIES, Permission, Presented, Role, Secret, Token, TokenError,
+};
 pub use tokens::{ChangeError, Refused, Tokens};
 
 /// Seconds since 1970, the only form of time that is stored.
