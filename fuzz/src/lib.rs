@@ -10,6 +10,7 @@
 //! else a target needs (where to cut) is derived from the input itself.
 
 pub mod adts;
+pub mod api_path;
 pub mod chunked;
 pub mod config;
 pub mod deinterleave;

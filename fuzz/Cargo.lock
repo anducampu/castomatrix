@@ -301,6 +301,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cmx-api"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "cmx-auth",
+ "cmx-core",
+ "cmx-icy",
+ "serde",
+]
+
+[[package]]
 name = "cmx-auth"
 version = "0.2.0-alpha.1"
 dependencies = [
@@ -356,6 +366,7 @@ name = "cmx-fuzz"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "cmx-api",
  "cmx-auth",
  "cmx-cli",
  "cmx-codec",

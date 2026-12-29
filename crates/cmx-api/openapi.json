@@ -1,0 +1,1880 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Castomatrix REST API",
+    "version": "1",
+    "license": {
+      "name": "MIT OR Apache-2.0",
+      "identifier": "MIT OR Apache-2.0"
+    },
+    "description": "Status and control of a Castomatrix server. Every request but those for titles needs HTTPS and an access token (castomatrix token create) as a Bearer token. x-role names the least role it needs. New fields may be added to answers: ignore those you do not know."
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ],
+  "security": [
+    {
+      "token": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "server",
+      "description": "The server itself"
+    },
+    {
+      "name": "mounts",
+      "description": "Mounts, which the config file defines"
+    },
+    {
+      "name": "sources",
+      "description": "Who is on air"
+    },
+    {
+      "name": "listeners",
+      "description": "Who listens"
+    },
+    {
+      "name": "metadata",
+      "description": "Titles"
+    },
+    {
+      "name": "tokens",
+      "description": "Access tokens"
+    }
+  ],
+  "paths": {
+    "/openapi.json": {
+      "get": {
+        "operationId": "getDescription",
+        "summary": "This description",
+        "tags": [
+          "server"
+        ],
+        "x-role": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "An OpenAPI 3.1 document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/server": {
+      "get": {
+        "operationId": "getServer",
+        "summary": "The server as a whole",
+        "tags": [
+          "server"
+        ],
+        "x-role": "viewer",
+        "responses": {
+          "200": {
+            "description": "The server.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Server"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/certificates": {
+      "get": {
+        "operationId": "listCertificates",
+        "summary": "Certificates for HTTPS",
+        "tags": [
+          "server"
+        ],
+        "x-role": "viewer",
+        "responses": {
+          "200": {
+            "description": "The certificates.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Certificates"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/reload": {
+      "post": {
+        "operationId": "reload",
+        "summary": "Read the config file again",
+        "tags": [
+          "server"
+        ],
+        "description": "Refused if it would disconnect somebody, unless allow_drops says so. A config with an error changes nothing.",
+        "x-role": "admin",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Reloaded"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "409": {
+            "description": "It would disconnect somebody. Nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReloadRefused"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/mounts": {
+      "get": {
+        "operationId": "listMounts",
+        "summary": "All mounts",
+        "tags": [
+          "mounts"
+        ],
+        "x-role": "viewer",
+        "responses": {
+          "200": {
+            "description": "The mounts, by path.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Mounts"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/mounts/{mount}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/mount"
+        }
+      ],
+      "get": {
+        "operationId": "getMount",
+        "summary": "One mount",
+        "tags": [
+          "mounts"
+        ],
+        "x-role": "viewer",
+        "responses": {
+          "200": {
+            "description": "The mount.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Mount"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/mounts/{mount}/source": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/mount"
+        }
+      ],
+      "get": {
+        "operationId": "getSource",
+        "summary": "Who is on air",
+        "tags": [
+          "sources"
+        ],
+        "x-role": "operator",
+        "responses": {
+          "200": {
+            "description": "The source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "endSource",
+        "summary": "End the source",
+        "tags": [
+          "sources"
+        ],
+        "description": "Listeners move to the fallback. Many encoders connect again by themselves: to keep one out, revoke its token. The relay of a mount cannot be ended (409).",
+        "x-role": "operator",
+        "responses": {
+          "200": {
+            "description": "It was told to leave.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceEnded"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/mounts/{mount}/listeners": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/mount"
+        }
+      ],
+      "get": {
+        "operationId": "listListeners",
+        "summary": "Listeners of a mount",
+        "tags": [
+          "listeners"
+        ],
+        "x-role": "operator",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many, at most.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Go on after this ID (next of the answer before).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A part of the list, by ID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Listeners"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/listeners/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{8,64}$"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "endListener",
+        "summary": "Disconnect a listener",
+        "tags": [
+          "listeners"
+        ],
+        "description": "A player may connect again at once.",
+        "x-role": "operator",
+        "responses": {
+          "200": {
+            "description": "It was disconnected.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenerEnded"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/mounts/{mount}/history": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/mount"
+        }
+      ],
+      "get": {
+        "operationId": "getHistory",
+        "summary": "The last titles of a mount",
+        "tags": [
+          "metadata"
+        ],
+        "description": "Also over plain HTTP, and from other web sites if the mount allows it.",
+        "x-role": "none",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The events.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/History"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/mounts/{mount}/metadata": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/mount"
+        }
+      ],
+      "post": {
+        "operationId": "setMetadata",
+        "summary": "Set the title",
+        "tags": [
+          "metadata"
+        ],
+        "description": "Also over plain HTTP, and with the source or metadata password of the mount.",
+        "x-role": "metadata",
+        "security": [
+          {
+            "token": []
+          },
+          {
+            "password": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetadataUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "It is set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataApplied"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "It will be set after delay_ms.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataScheduled"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/tokens": {
+      "get": {
+        "operationId": "listTokens",
+        "summary": "All access tokens",
+        "tags": [
+          "tokens"
+        ],
+        "x-role": "admin",
+        "responses": {
+          "200": {
+            "description": "The tokens, the oldest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tokens"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createToken",
+        "summary": "Make an access token",
+        "tags": [
+          "tokens"
+        ],
+        "x-role": "admin",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewToken"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The token; its text is shown only here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MadeToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/tokens/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9A-Z]{8}$"
+          }
+        }
+      ],
+      "patch": {
+        "operationId": "changeToken",
+        "summary": "Change the priority of a token",
+        "tags": [
+          "tokens"
+        ],
+        "description": "It counts at once, also for a source on air.",
+        "x-role": "admin",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The token as it is now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Token"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "revokeToken",
+        "summary": "Revoke an access token",
+        "tags": [
+          "tokens"
+        ],
+        "description": "A source that uses it is cut off.",
+        "x-role": "admin",
+        "responses": {
+          "200": {
+            "description": "It is refused from now on.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenRevoked"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "token": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An access token, cmxt_..."
+      },
+      "password": {
+        "type": "http",
+        "scheme": "basic",
+        "description": "Any user name, with the source or metadata password of the mount."
+      }
+    },
+    "parameters": {
+      "mount": {
+        "name": "mount",
+        "in": "path",
+        "required": true,
+        "description": "The path of the mount without its first slash, such as live or radio/live (the slash is not encoded). If it ends in /source, /listeners, /history or /-, add /- to it.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._~/-]+$"
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "The request makes no sense: detail says why.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "No token, or not a valid one.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The token may not do this (forbidden), or the request came over plain HTTP (https_required).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "There is no such thing, or not for this token.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Not possible now: detail says why.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooMany": {
+        "description": "Too many requests or wrong logins.",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "Access tokens cannot be checked, or too many logins are waiting."
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "description": "Why a request was refused.",
+        "required": [
+          "error",
+          "detail"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "A code for programs, such as unknown_mount."
+          },
+          "detail": {
+            "type": "string",
+            "description": "An explanation for people."
+          }
+        }
+      },
+      "Server": {
+        "type": "object",
+        "description": "The server as a whole.",
+        "required": [
+          "name",
+          "version",
+          "started",
+          "uptime_seconds",
+          "ready",
+          "connections",
+          "listeners",
+          "max_listeners",
+          "mounts",
+          "mounts_on_air",
+          "egress_bytes"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name of the station."
+          },
+          "version": {
+            "type": "string"
+          },
+          "started": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "uptime_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "As /readyz."
+          },
+          "connections": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Of every kind."
+          },
+          "listeners": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_listeners": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mounts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "mounts_on_air": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "egress_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Sent to listeners since the start."
+          }
+        }
+      },
+      "Mount": {
+        "type": "object",
+        "description": "A mount and what is on it.",
+        "required": [
+          "mount",
+          "on_air",
+          "playing",
+          "since",
+          "content_type",
+          "codec",
+          "bitrate_kbps",
+          "metadata",
+          "listeners",
+          "listener_peak",
+          "max_listeners",
+          "metadata_clients",
+          "fallback",
+          "relay",
+          "egress_bytes",
+          "skips"
+        ],
+        "properties": {
+          "mount": {
+            "type": "string",
+            "description": "The mount, such as /live.",
+            "pattern": "^/"
+          },
+          "on_air": {
+            "type": "boolean",
+            "description": "Its own source is on air."
+          },
+          "playing": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The mount that new listeners hear: this one, a fallback, or null for none.",
+            "pattern": "^/"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Since when its source is connected; null without one.",
+            "format": "date-time"
+          },
+          "content_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it sends, such as audio/mpeg. null until the first audio."
+          },
+          "codec": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of an Ogg stream: Opus, Vorbis or FLAC."
+          },
+          "bitrate_kbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "metadata": {
+            "description": "Its last metadata event; null before the first.",
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MetadataEvent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "listeners": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "listener_peak": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Most at once since the current source connected."
+          },
+          "max_listeners": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "metadata_clients": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Clients of the metadata stream."
+          },
+          "fallback": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where listeners go when the source leaves.",
+            "pattern": "^/"
+          },
+          "relay": {
+            "type": "boolean",
+            "description": "It takes its stream from another server."
+          },
+          "egress_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Sent to its listeners since the start."
+          },
+          "skips": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Times a slow listener skipped forward."
+          }
+        }
+      },
+      "Mounts": {
+        "type": "object",
+        "description": "All mounts.",
+        "required": [
+          "mounts"
+        ],
+        "properties": {
+          "mounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Mount"
+            }
+          }
+        }
+      },
+      "Source": {
+        "type": "object",
+        "description": "Who is on air.",
+        "required": [
+          "mount",
+          "kind",
+          "token",
+          "name",
+          "priority",
+          "address",
+          "since",
+          "content_type",
+          "codec",
+          "bitrate_kbps"
+        ],
+        "properties": {
+          "mount": {
+            "type": "string",
+            "description": "The mount, such as /live.",
+            "pattern": "^/"
+          },
+          "kind": {
+            "type": "string",
+            "description": "How it logged in.",
+            "enum": [
+              "token",
+              "password",
+              "relay"
+            ]
+          },
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The ID of its access token."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name of its access token."
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "description": "null for a relay, which gives way to every source."
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null for a relay, or through a Unix socket."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "content_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it sends, such as audio/mpeg. null until the first audio."
+          },
+          "codec": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of an Ogg stream: Opus, Vorbis or FLAC."
+          },
+          "bitrate_kbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "SourceEnded": {
+        "type": "object",
+        "description": "A source that was told to leave.",
+        "required": [
+          "mount",
+          "ended"
+        ],
+        "properties": {
+          "mount": {
+            "type": "string",
+            "description": "The mount, such as /live.",
+            "pattern": "^/"
+          },
+          "ended": {
+            "type": "boolean",
+            "description": "false: it had left already."
+          }
+        }
+      },
+      "Listener": {
+        "type": "object",
+        "description": "One listener.",
+        "required": [
+          "id",
+          "address",
+          "player",
+          "since",
+          "https"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The value of the Castomatrix-Session header it got.",
+            "pattern": "^[A-Za-z0-9_-]{8,64}$"
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: through a Unix socket."
+          },
+          "player": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What it calls itself (User-Agent).",
+            "maxLength": 128
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "https": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Listeners": {
+        "type": "object",
+        "description": "Listeners of one mount, by ID.",
+        "required": [
+          "mount",
+          "total",
+          "listeners",
+          "next"
+        ],
+        "properties": {
+          "mount": {
+            "type": "string",
+            "description": "The mount, such as /live.",
+            "pattern": "^/"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "All of them, not only those here."
+          },
+          "listeners": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Listener"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ask again with after set to this. null: these were the last."
+          }
+        }
+      },
+      "ListenerEnded": {
+        "type": "object",
+        "description": "A listener that was disconnected.",
+        "required": [
+          "id",
+          "mount",
+          "disconnected"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "mount": {
+            "type": "string",
+            "description": "The mount, such as /live.",
+            "pattern": "^/"
+          },
+          "disconnected": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Connections with this ID."
+          }
+        }
+      },
+      "Certificate": {
+        "type": "object",
+        "description": "A certificate for HTTPS.",
+        "required": [
+          "names",
+          "expires",
+          "expired",
+          "automatic",
+          "fault"
+        ],
+        "properties": {
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "expires": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "automatic": {
+            "type": "boolean",
+            "description": "Requested and renewed by the server."
+          },
+          "fault": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why its newer files are not in use."
+          }
+        }
+      },
+      "Certificates": {
+        "type": "object",
+        "description": "All certificates in use.",
+        "required": [
+          "certificates"
+        ],
+        "properties": {
+          "certificates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Certificate"
+            }
+          }
+        }
+      },
+      "Reload": {
+        "type": "object",
+        "description": "How to reload.",
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "description": "Only say what would change.",
+            "default": false
+          },
+          "allow_drops": {
+            "type": "boolean",
+            "description": "Go on even if somebody is disconnected.",
+            "default": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "Change": {
+        "type": "object",
+        "description": "A setting that changed.",
+        "required": [
+          "setting",
+          "detail",
+          "applied",
+          "drops"
+        ],
+        "properties": {
+          "setting": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string",
+            "description": "The old and the new value."
+          },
+          "applied": {
+            "type": "boolean",
+            "description": "false: it needs a restart, or failed."
+          },
+          "drops": {
+            "type": "boolean",
+            "description": "It disconnects somebody."
+          }
+        }
+      },
+      "Reloaded": {
+        "type": "object",
+        "description": "What a reload changed.",
+        "required": [
+          "applied",
+          "changes"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean",
+            "description": "false: it was a dry run."
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Change"
+            }
+          }
+        }
+      },
+      "ReloadRefused": {
+        "type": "object",
+        "description": "A reload that would disconnect somebody.",
+        "required": [
+          "error",
+          "detail",
+          "changes"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Change"
+            }
+          }
+        }
+      },
+      "Token": {
+        "type": "object",
+        "description": "An access token, without its text.",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "mounts",
+          "priority",
+          "created",
+          "expires",
+          "expired",
+          "last_used"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Public: shown in lists and logs.",
+            "pattern": "^[0-9A-Z]{8}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "description": "What the token may do.",
+            "enum": [
+              "admin",
+              "operator",
+              "source",
+              "metadata",
+              "viewer"
+            ]
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "The mount, such as /live.",
+              "pattern": "^/"
+            },
+            "description": "Empty: every mount."
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Which sources it may replace. null for a role that does not publish."
+          },
+          "created": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: never.",
+            "format": "date-time"
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "last_used": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "Tokens": {
+        "type": "object",
+        "description": "All access tokens.",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Token"
+            }
+          }
+        }
+      },
+      "NewToken": {
+        "type": "object",
+        "description": "What to make.",
+        "required": [
+          "name",
+          "role"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Whose it is.",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "role": {
+            "type": "string",
+            "description": "What the token may do.",
+            "enum": [
+              "admin",
+              "operator",
+              "source",
+              "metadata",
+              "viewer"
+            ]
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "The mount, such as /live.",
+              "pattern": "^/"
+            },
+            "description": "source and metadata need at least one; admin and viewer take none.",
+            "maxItems": 100
+          },
+          "expires_in": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Seconds from now. Without it the token does not expire."
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "description": "For admin and source. Without it: 50."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MadeToken": {
+        "type": "object",
+        "description": "A new token.",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "mounts",
+          "priority",
+          "created",
+          "expires",
+          "expired",
+          "last_used",
+          "token"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Public: shown in lists and logs.",
+            "pattern": "^[0-9A-Z]{8}$"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "description": "What the token may do.",
+            "enum": [
+              "admin",
+              "operator",
+              "source",
+              "metadata",
+              "viewer"
+            ]
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "The mount, such as /live.",
+              "pattern": "^/"
+            },
+            "description": "Empty: every mount."
+          },
+          "priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Which sources it may replace. null for a role that does not publish."
+          },
+          "created": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: never.",
+            "format": "date-time"
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "last_used": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "token": {
+            "type": "string",
+            "description": "Its text, shown only now."
+          }
+        }
+      },
+      "TokenChange": {
+        "type": "object",
+        "description": "What to change.",
+        "required": [
+          "priority"
+        ],
+        "properties": {
+          "priority": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "additionalProperties": false
+      },
+      "TokenRevoked": {
+        "type": "object",
+        "description": "A token that is refused from now on.",
+        "required": [
+          "id",
+          "sources_ended"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sources_ended": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "The mount, such as /live.",
+              "pattern": "^/"
+            },
+            "description": "Mounts whose source was cut off."
+          }
+        }
+      },
+      "MetadataUpdate": {
+        "type": "object",
+        "description": "A new title. One of title, artist and stream_title is needed. The complete rules: docs/schema/metadata-post-v1.json.",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "artist": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "album": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "stream_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "artwork_url": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tags": {
+            "type": "object",
+            "maxProperties": 32,
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            }
+          },
+          "delay_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Apply it this many milliseconds later.",
+            "maximum": 60000
+          }
+        },
+        "additionalProperties": false
+      },
+      "MetadataApplied": {
+        "type": "object",
+        "description": "The title is set.",
+        "required": [
+          "seq",
+          "media_time_ms"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "media_time_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Where in the stream."
+          }
+        }
+      },
+      "MetadataScheduled": {
+        "type": "object",
+        "description": "The title will be set.",
+        "required": [
+          "scheduled",
+          "delay_ms",
+          "media_time_ms"
+        ],
+        "properties": {
+          "scheduled": {
+            "type": "boolean"
+          },
+          "delay_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "media_time_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "MetadataEvent": {
+        "type": "object",
+        "description": "One metadata change. The complete rules: docs/schema/metadata-v1.json.",
+        "required": [
+          "v",
+          "mount",
+          "seq",
+          "at",
+          "origin"
+        ],
+        "properties": {
+          "v": {
+            "const": 1
+          },
+          "mount": {
+            "type": "string",
+            "description": "The mount, such as /live.",
+            "pattern": "^/"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Increases by one with every change."
+          },
+          "media_time_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "stream_title": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "artist": {
+            "type": "string"
+          },
+          "album": {
+            "type": "string"
+          },
+          "artwork_url": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tags": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "api",
+              "updinfo",
+              "inband",
+              "server"
+            ]
+          }
+        }
+      },
+      "History": {
+        "type": "object",
+        "description": "The last 50 events, oldest first.",
+        "required": [
+          "v",
+          "mount",
+          "events"
+        ],
+        "properties": {
+          "v": {
+            "const": 1
+          },
+          "mount": {
+            "type": "string",
+            "description": "The mount, such as /live.",
+            "pattern": "^/"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetadataEvent"
+            }
+          }
+        }
+      }
+    }
+  }
+}

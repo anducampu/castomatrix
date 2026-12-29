@@ -607,7 +607,11 @@ Long-running radio servers must not need babysitting.
 Everything an operator does in the UI is also possible through the API and config. A station can be run fully as code.
 
 - **Config:** a single `castomatrix.toml`, validated at load, with clear error messages (see "Configuration model"). `SIGHUP` or `POST /api/v1/reload` (v0.3) applies changes without dropping listeners. A change that would drop a mount is reported before it applies.
-- **REST API** `/api/v1`, described with OpenAPI 3.1: mounts, sources, listeners (list and kick), metadata, tokens, users, certificates, stats.
+- **REST API** `/api/v1`, described with OpenAPI 3.1: mounts, sources, listeners (list and kick), metadata, tokens, users, certificates, stats. (v0.3)
+  - The description is `crates/cmx-api/openapi.json`, served at `/api/v1/openapi.json`.
+  - Everything but the metadata endpoints needs an access token as a `Bearer` token, and HTTPS (`[api] require_tls`; not from the machine itself, or through a trusted proxy that says its client used HTTPS). Config passwords are not good for it.
+  - The config file stays the only place where mounts and settings are made: the API shows mounts, and reloads the file.
+  - Listener addresses are personal data: only operators and admins get them.
 - **Metrics:** Prometheus at `/metrics`, covering listeners per mount and rendition, relays, egress bytes, source bitrate and drops, buffer lag, slow-client skips, TLS handshakes, certificate expiry and auth failures. A Grafana dashboard ships in the repo.
 - **Logs:** structured JSON via `tracing`, with access logs in combined format optional for existing log tooling. OpenTelemetry tracing is optional.
 - **Health:** `/healthz` (liveness) and `/readyz` (mounts loaded, certificates valid, origin reachable for edges).

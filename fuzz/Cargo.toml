@@ -16,6 +16,7 @@ cargo-fuzz = true
 
 [dependencies]
 bytes = "1"
+cmx-api = { path = "../crates/cmx-api" }
 cmx-auth = { path = "../crates/cmx-auth" }
 cmx-cli = { path = "../crates/cmx-cli" }
 cmx-codec = { path = "../crates/cmx-codec" }
@@ -153,6 +154,13 @@ bench = false
 [[bin]]
 name = "token"
 path = "fuzz_targets/token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_path"
+path = "fuzz_targets/api_path.rs"
 test = false
 doc = false
 bench = false

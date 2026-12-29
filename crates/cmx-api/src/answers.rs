@@ -1,0 +1,233 @@
+//! What the endpoints answer, and what they take. New fields may come; clients must ignore those
+//! they don't know.
+
+use cmx_auth::Role;
+use serde::{Deserialize, Serialize};
+
+/// `GET /server`
+#[derive(Debug, Serialize)]
+pub struct Server<'a> {
+    /// The station's name (`server.name`).
+    pub name: &'a str,
+    pub version: &'a str,
+    /// RFC 3339, UTC, as all times.
+    pub started: String,
+    pub uptime_seconds: u64,
+    /// As `/readyz`.
+    pub ready: bool,
+    pub connections: usize,
+    pub listeners: usize,
+    pub max_listeners: usize,
+    pub mounts: usize,
+    pub mounts_on_air: usize,
+    /// To listeners, since the start.
+    pub egress_bytes: u64,
+}
+
+/// `GET /mounts`
+#[derive(Debug, Serialize)]
+pub struct Mounts<'a, E> {
+    pub mounts: Vec<Mount<'a, E>>,
+}
+
+/// `GET /mounts/{mount}`. `E`: a metadata event.
+#[derive(Debug, Serialize)]
+pub struct Mount<'a, E> {
+    pub mount: &'a str,
+    /// Its own source is on air.
+    pub on_air: bool,
+    /// The mount that new listeners hear: this one, a fallback or none.
+    pub playing: Option<&'a str>,
+    /// Since when the current source is connected.
+    pub since: Option<String>,
+    pub content_type: Option<&'a str>,
+    /// Of an Ogg stream: `Opus`, `Vorbis` or `FLAC`.
+    pub codec: Option<&'a str>,
+    pub bitrate_kbps: Option<u32>,
+    /// Its last metadata event, as `/{mount}/metadata.json`.
+    pub metadata: Option<E>,
+    pub listeners: usize,
+    /// Most at once since the current source connected.
+    pub listener_peak: usize,
+    pub max_listeners: usize,
+    /// Clients of the metadata stream.
+    pub metadata_clients: usize,
+    pub fallback: Option<&'a str>,
+    /// It takes its stream from another server.
+    pub relay: bool,
+    /// To its listeners, since the start.
+    pub egress_bytes: u64,
+    /// Times a slow listener skipped forward.
+    pub skips: u64,
+}
+
+/// How a source logged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    Token,
+    Password,
+    Relay,
+}
+
+/// `GET /mounts/{mount}/source`
+#[derive(Debug, Serialize)]
+pub struct Source<'a> {
+    pub mount: &'a str,
+    pub kind: SourceKind,
+    /// The token's ID.
+    pub token: Option<&'a str>,
+    /// The token's name.
+    pub name: Option<&'a str>,
+    /// `None` for a relay, which gives way to everyone.
+    pub priority: Option<u8>,
+    pub address: Option<String>,
+    pub since: Option<String>,
+    /// `None` until its first audio.
+    pub content_type: Option<&'a str>,
+    pub codec: Option<&'a str>,
+    pub bitrate_kbps: Option<u32>,
+}
+
+/// `DELETE /mounts/{mount}/source`
+#[derive(Debug, Serialize)]
+pub struct SourceEnded<'a> {
+    pub mount: &'a str,
+    pub ended: bool,
+}
+
+/// `GET /mounts/{mount}/listeners`
+#[derive(Debug, Serialize)]
+pub struct Listeners<'a> {
+    pub mount: &'a str,
+    /// All of them, not only those here.
+    pub total: usize,
+    pub listeners: Vec<Listener>,
+    /// Ask again with `after` set to this for more; `None`: these were the last.
+    pub next: Option<String>,
+}
+
+/// One listener.
+#[derive(Debug, Serialize)]
+pub struct Listener {
+    pub id: String,
+    /// `None`: through a Unix socket.
+    pub address: Option<String>,
+    /// What it calls itself (`User-Agent`), cut to 128 characters.
+    pub player: Option<String>,
+    pub since: String,
+    pub https: bool,
+}
+
+/// `DELETE /listeners/{id}`
+#[derive(Debug, Serialize)]
+pub struct ListenerEnded<'a> {
+    pub id: &'a str,
+    pub mount: &'a str,
+    /// Connections with this ID.
+    pub disconnected: usize,
+}
+
+/// `GET /certificates`
+#[derive(Debug, Serialize)]
+pub struct Certificates {
+    pub certificates: Vec<Certificate>,
+}
+
+/// One certificate.
+#[derive(Debug, Serialize)]
+pub struct Certificate {
+    pub names: Vec<String>,
+    pub expires: String,
+    pub expired: bool,
+    /// Requested and renewed by the server.
+    pub automatic: bool,
+    /// Why its newer files are not in use.
+    pub fault: Option<String>,
+}
+
+/// `POST /reload` takes this; without a body, both are false.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Reload {
+    /// Only say what would change.
+    pub dry_run: bool,
+    /// Go on even if somebody is disconnected.
+    pub allow_drops: bool,
+}
+
+/// The answer to `POST /reload`.
+#[derive(Debug, Serialize)]
+pub struct Reloaded {
+    /// The new config is in use. `false`: it was a dry run.
+    pub applied: bool,
+    pub changes: Vec<Change>,
+}
+
+/// One setting that a reload changes.
+#[derive(Debug, Serialize)]
+pub struct Change {
+    pub setting: String,
+    /// `old → new`.
+    pub detail: String,
+    /// `false`: it needs a restart, or failed.
+    pub applied: bool,
+    /// It disconnects somebody.
+    pub drops: bool,
+}
+
+/// `GET /tokens`
+#[derive(Debug, Serialize)]
+pub struct Tokens<'a> {
+    pub tokens: Vec<Token<'a>>,
+}
+
+/// A token as it is shown.
+#[derive(Debug, Serialize)]
+pub struct Token<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub role: Role,
+    /// Empty: all of them.
+    pub mounts: &'a [String],
+    /// Only of a token that may publish.
+    pub priority: Option<u8>,
+    pub created: String,
+    pub expires: Option<String>,
+    pub expired: bool,
+    pub last_used: Option<String>,
+    /// Only in the answer that makes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<&'a str>,
+}
+
+/// `POST /tokens` takes this.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewToken {
+    pub name: String,
+    pub role: Role,
+    #[serde(default)]
+    pub mounts: Vec<String>,
+    /// Seconds from now. Without it the token doesn't expire.
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    /// 1 to 100. Without it: 50.
+    #[serde(default)]
+    pub priority: Option<u8>,
+}
+
+/// `PATCH /tokens/{id}` takes this.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenChange {
+    pub priority: u8,
+}
+
+/// `DELETE /tokens/{id}`
+#[derive(Debug, Serialize)]
+pub struct TokenRevoked<'a> {
+    pub id: &'a str,
+    /// The mounts whose source was cut off.
+    pub sources_ended: Vec<String>,
+}

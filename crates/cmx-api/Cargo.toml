@@ -1,0 +1,22 @@
+[package]
+name = "cmx-api"
+description = "Castomatrix REST API: its endpoints, answers and OpenAPI description"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cmx-auth.workspace = true
+cmx-core.workspace = true
+cmx-icy.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+# Checks answers against the schemas of the description.
+boon = "0.6"
+serde_json.workspace = true
+
+[lints]
+workspace = true
