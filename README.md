@@ -45,7 +45,7 @@ See [`docs/SPEC.md`](docs/SPEC.md).
 
 Each release will come with static binaries for x86_64 and aarch64 Linux and Debian packages. Until the first one,
 `scripts/build-release.sh` makes them (its first lines say what it needs), or run it from the source as under "Development".
-Setup, sizing, systemd, Cloudflare and reverse proxies: [`docs/DEPLOY.md`](docs/DEPLOY.md).
+Setup, sizing, systemd, Cloudflare and reverse proxies: [`docs/DEPLOY.md`](docs/DEPLOY.md). The REST API: [`docs/API.md`](docs/API.md).
 
 ```sh
 sudo apt install ./castomatrix_<version>_amd64.deb

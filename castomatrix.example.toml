@@ -72,6 +72,11 @@ roles = ["sources", "admin"]
 address = "127.0.0.1:9100"
 roles = ["metrics"]
 
+# The REST API (docs/API.md) is answered by listeners with the "api" role, to access tokens only
+# (`castomatrix token create --role operator`), and only over HTTPS or on this machine:
+#   [api]
+#   require_tls = false                 # also over plain HTTP: anybody on the way can read the token
+
 [limits]
 max_listeners = 10000
 max_connections = 20000   # all open connections, incl. ones still sending headers; [[listen]]

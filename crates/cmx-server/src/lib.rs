@@ -22,6 +22,7 @@ mod page;
 mod proxy;
 mod pull;
 mod relays;
+mod reload;
 mod response;
 pub mod route;
 mod session;
@@ -55,6 +56,7 @@ use tokio::task::JoinSet;
 
 use conn::{Ctx, Peer};
 pub use mounts::{MetadataUpdate, MountStats, Mounts};
+use reload::Outcome;
 
 /// Where a new mount's metadata `seq` starts: the time in milliseconds. After a restart it is
 /// past anything handed out before (titles are far rarer than one per millisecond), so the
@@ -143,6 +145,12 @@ pub struct ReloadRequest {
     pub reply: tokio::sync::oneshot::Sender<Result<Vec<cmx_core::config::reload::Change>, String>>,
 }
 
+/// Who waits for a reload.
+enum Reply {
+    Signal(tokio::sync::oneshot::Sender<Result<Vec<cmx_core::config::reload::Change>, String>>),
+    Api(tokio::sync::oneshot::Sender<Result<Outcome, String>>),
+}
+
 /// How often the state file learns which tokens were used.
 const SAVE_TOKEN_USE_EVERY: Duration = Duration::from_secs(60);
 
@@ -166,6 +174,8 @@ pub struct Server {
     alive: Arc<std::sync::atomic::AtomicUsize>,
     /// For `castomatrix token`.
     control: Option<control::Control>,
+    /// Reloads that the API asks for.
+    wanted: tokio::sync::mpsc::Receiver<reload::Wanted>,
     /// Secrets lookup, kept for reloads.
     env: Env,
     /// The secrets file as last read.
@@ -265,6 +275,7 @@ impl Server {
             cfg.server.admin_password_env.as_deref(),
             &lookup(&secrets, &env),
         );
+        let (reloads, wanted) = reload::Reloads::new();
         Ok(Self {
             ctx: Arc::new(Ctx {
                 access: access::Access::off(),
@@ -272,6 +283,7 @@ impl Server {
                 lockout: lockout::Lockout::new(&cfg.limits),
                 started: std::time::SystemTime::now(),
                 readiness: health::Readiness::default(),
+                reloads,
                 tls,
                 push_per_ip: sse::PerIp::new(cfg.limits.max_push_per_ip),
                 sessions: sessions::Sessions::new(cfg.limits.max_listeners),
@@ -288,6 +300,7 @@ impl Server {
             bound,
             alive: Arc::default(),
             control: None,
+            wanted,
             env: Arc::new(env),
             secrets,
             shards: Arc::new(shards),
@@ -295,6 +308,17 @@ impl Server {
             authorities: pull::Authorities::default(),
             relay_linger: pull::LINGER,
         })
+    }
+
+    /// Lets `POST /api/v1/reload` read the config again: `load` reads and checks the file, and may
+    /// wait for the disk. Its error goes to the client and the log.
+    #[must_use]
+    pub fn with_loader(
+        self,
+        load: impl Fn() -> Result<Config, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.ctx.reloads.set_loader(Arc::new(load));
+        self
     }
 
     /// Looks for changed certificate files this often instead of every 30 s (for tests).
@@ -353,6 +377,7 @@ impl Server {
             bound,
             alive,
             control,
+            mut wanted,
             env,
             mut secrets,
             shards,
@@ -464,24 +489,52 @@ impl Server {
         let mut shutdown = shutdown;
         let mut reloads_open = true;
         loop {
-            tokio::select! {
+            let (config, mode, reply) = tokio::select! {
                 () = &mut shutdown => break,
                 req = reloads.recv(), if reloads_open => {
                     let Some(req) = req else {
                         reloads_open = false;
                         continue;
                     };
-                    if let Some(n) = &notifier {
-                        n.notify("RELOADING=1");
-                    }
-                    let result = apply_reload(&ctx, &env, &mut secrets, &connections, &mut conn_max, req.config, |b, loops_running| {
-                        spawn(&mut loops, loops_running, b);
-                    }, &mut running, &expected).await;
-                    pulls.apply(&ctx, &ctx.cfg(), &*env);
-                    if let Some(n) = &notifier {
-                        n.notify(&format!("READY=1\nSTATUS=serving on {} listener(s)", running.len()));
-                    }
-                    let _ = req.reply.send(result);
+                    (req.config, reload::Mode::SIGNAL, Reply::Signal(req.reply))
+                }
+                // The other end is in `ctx`, so this never ends.
+                Some(w) = wanted.recv() => (w.config, w.mode, Reply::Api(w.reply)),
+            };
+            let notifier = notifier.as_ref().filter(|_| !mode.dry_run);
+            if let Some(n) = notifier {
+                n.notify("RELOADING=1");
+            }
+            let result = apply_reload(
+                &ctx,
+                &env,
+                &mut secrets,
+                &connections,
+                &mut conn_max,
+                config,
+                mode,
+                |b, loops_running| spawn(&mut loops, loops_running, b),
+                &mut running,
+                &expected,
+            )
+            .await;
+            if !mode.dry_run {
+                pulls.apply(&ctx, &ctx.cfg(), &*env);
+            }
+            if let Some(n) = notifier {
+                n.notify(&format!(
+                    "READY=1\nSTATUS=serving on {} listener(s)",
+                    running.len()
+                ));
+            }
+            match reply {
+                Reply::Api(reply) => {
+                    let _ = reply.send(result);
+                }
+                Reply::Signal(reply) => {
+                    let _ = reply.send(result.map(|o| match o {
+                        Outcome::Done(c) | Outcome::Planned(c) | Outcome::Refused(c) => c,
+                    }));
                 }
             }
         }
@@ -520,7 +573,8 @@ fn shard_count(cfg: &Config) -> usize {
 
 /// Applies a reload: plans it, binds new listeners, then switches every setting. Returns the
 /// changes as applied (a failed bind is reported, not fatal; the listeners being removed then
-/// stay), or why nothing was applied.
+/// stay), or why nothing was applied. `mode` can ask to change nothing, or only if nobody is
+/// disconnected by it.
 #[allow(clippy::too_many_arguments)]
 async fn apply_reload(
     ctx: &Arc<Ctx>,
@@ -529,10 +583,11 @@ async fn apply_reload(
     connections: &Arc<Semaphore>,
     conn_max: &mut usize,
     new: Config,
+    mode: reload::Mode,
     mut spawn: impl FnMut(Bound, &mut std::collections::HashMap<String, LoopCtl>),
     running: &mut std::collections::HashMap<String, LoopCtl>,
     expected: &Arc<std::sync::atomic::AtomicUsize>,
-) -> Result<Vec<cmx_core::config::reload::Change>, String> {
+) -> Result<Outcome, String> {
     use cmx_core::config::reload::plan;
     let old = ctx.cfg();
     let plan = plan(&old, &new).map_err(|e| e.to_string())?;
@@ -565,26 +620,35 @@ async fn apply_reload(
     };
     // The plan, before anything changes (spec: a change that would drop something is
     // reported before it applies).
+    let mut somebody = false;
     for c in &mut changes {
+        if !c.drops {
+            continue;
+        }
+        // Say what it drops, before it does.
+        let mount = c
+            .what
+            .strip_prefix("mount ")
+            .and_then(|p| ctx.mounts.get(p));
+        if let Some(m) = mount {
+            let (listeners, clients) = (m.listeners(), m.push_clients());
+            let source = m.is_source_connected();
+            somebody |= listeners + clients > 0 || source;
+            c.detail = format!(
+                "{} ({listeners} listener(s), {clients} metadata client(s){})",
+                c.detail,
+                if source { ", a source" } else { "" }
+            );
+        }
+    }
+    if mode.dry_run {
+        return Ok(Outcome::Planned(changes));
+    }
+    if somebody && !mode.allow_drops {
+        return Ok(Outcome::Refused(changes));
+    }
+    for c in &changes {
         if c.drops {
-            // Say what it drops, before it does.
-            if let Some(m) = c
-                .what
-                .strip_prefix("mount ")
-                .and_then(|p| ctx.mounts.get(p))
-            {
-                c.detail = format!(
-                    "{} ({} listener(s), {} metadata client(s){})",
-                    c.detail,
-                    m.listeners(),
-                    m.push_clients(),
-                    if m.is_source_connected() {
-                        ", a source"
-                    } else {
-                        ""
-                    }
-                );
-            }
             tracing::warn!(setting = %c.what, change = %c.detail, "reload plan: drops connections");
         } else {
             tracing::info!(setting = %c.what, change = %c.detail, "reload plan: apply");
@@ -735,7 +799,7 @@ async fn apply_reload(
         tracing::warn!(%address, %detail, "reload: listener not added");
         not_applied(&mut changes, &address, detail);
     }
-    Ok(changes)
+    Ok(Outcome::Done(changes))
 }
 
 /// Why a removed listener is still there after a reload.

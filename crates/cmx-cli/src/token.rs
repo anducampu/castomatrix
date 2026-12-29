@@ -1,7 +1,8 @@
-//! `castomatrix token create | list | set | revoke`: asks the running server through its control socket
-//! (`cmx_server::control`).
+//! `castomatrix token create | list | set | revoke | backup`: asks the running server through its
+//! control socket (`cmx_server::control`).
 
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -59,6 +60,11 @@ enum Command {
         /// 1 to 100.
         #[arg(long, value_parser = priority())]
         priority: u8,
+    },
+    /// Write a copy of the state file, with every token, to a new file. The server goes on.
+    Backup {
+        /// Where to. There must be no such file yet.
+        file: PathBuf,
     },
     /// Revoke a token. A source that uses it is cut off at once.
     Revoke {
@@ -133,6 +139,14 @@ pub fn run(args: Args) -> Result<()> {
             ask("PATCH", &format!("/api/v1/tokens/{id}"), Some(&body))?;
             println!("{id} has priority {priority} now");
         }
+        Command::Backup { file } => {
+            let copy = exchange(&args.socket, "GET", "/state", None)?;
+            save(&file, &copy).with_context(|| file.display().to_string())?;
+            println!("{} bytes written to {}", copy.len(), file.display());
+            eprintln!(
+                "To use it: stop the server and put it in place of state.redb in the state directory, with the same owner."
+            );
+        }
         Command::Revoke { id } => {
             check_id(&id)?;
             let done = ask("DELETE", &format!("/api/v1/tokens/{id}"), None)?;
@@ -145,6 +159,20 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Writes a new file that only its owner can read, whole or not at all.
+fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// Anything else would end up in the request line.
@@ -211,8 +239,14 @@ fn table(tokens: &Value) -> String {
     out
 }
 
-/// One request; the JSON answer, or the server's explanation as the error.
+/// One request; the JSON answer.
 fn request(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    let answer = exchange(socket, method, path, body)?;
+    serde_json::from_slice(&answer).context("the server's answer is not JSON")
+}
+
+/// One request; the answer's body, or the server's explanation as the error.
+fn exchange(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> Result<Vec<u8>> {
     let mut stream = match UnixStream::connect(socket) {
         Ok(s) => s,
         Err(e) => {
@@ -234,17 +268,30 @@ fn request(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> Res
         body.len()
     );
     stream.write_all(request.as_bytes())?;
-    let mut answer = String::new();
+    let mut answer = Vec::new();
     stream
         .take(MAX_ANSWER)
-        .read_to_string(&mut answer)
+        .read_to_end(&mut answer)
         .context("the server did not answer")?;
-    let (head, body) = answer
-        .split_once("\r\n\r\n")
+    let end = answer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .context("the server closed the connection without an answer")?;
-    let status = head.split(' ').nth(1).unwrap_or_default();
-    let body: Value = serde_json::from_str(body).context("the server's answer is not JSON")?;
-    if !status.starts_with('2') {
+    let body = answer.split_off(end + 4);
+    let head = String::from_utf8_lossy(&answer);
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .and_then(|n| n.parse().ok());
+    if length != Some(body.len()) {
+        bail!("the server's answer is not complete");
+    }
+    if !head
+        .split(' ')
+        .nth(1)
+        .is_some_and(|status| status.starts_with('2'))
+    {
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
         bail!("{}", body["detail"].as_str().unwrap_or("refused"));
     }
     Ok(body)

@@ -46,6 +46,8 @@ pub(crate) struct Ctx {
     pub(crate) push_per_ip: Arc<crate::sse::PerIp>,
     /// For the listeners with `tls`.
     pub(crate) tls: crate::tls::Tls,
+    /// Asks the main loop for a config reload.
+    pub(crate) reloads: crate::reload::Reloads,
     /// Starting, ready or stopping (`/readyz`).
     pub(crate) readiness: crate::health::Readiness,
 }
@@ -146,6 +148,8 @@ pub(crate) struct Listener<S> {
     pub(crate) mount: Arc<crate::mounts::MountRuntime>,
     /// `Strict-Transport-Security` for the answer.
     pub(crate) hsts: Option<String>,
+    /// How it came, also if a trusted proxy says so.
+    pub(crate) https: bool,
     pub(crate) ctx: Arc<Ctx>,
 }
 
@@ -590,6 +594,7 @@ where
                 head,
                 mount,
                 hsts,
+                https,
                 ctx,
             });
         }

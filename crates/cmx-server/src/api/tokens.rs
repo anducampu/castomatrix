@@ -165,3 +165,22 @@ pub(super) async fn revoke(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -
         Err(e) => failed(head, &e),
     }
 }
+
+/// The state file as it is now.
+pub(super) async fn backup(head: &RequestHead, ctx: &Ctx) -> Vec<u8> {
+    let tokens = match open(head, ctx) {
+        Ok(tokens) => tokens,
+        Err(answer) => return answer,
+    };
+    let copy = tokio::task::spawn_blocking(move || tokens.backup())
+        .await
+        .map_err(|_| ChangeError::Failed)
+        .and_then(|copy| Ok(copy?));
+    match copy {
+        Ok(copy) => {
+            tracing::info!(bytes = copy.len(), "state file copied");
+            crate::response::with_bytes(head.version, "application/octet-stream", &copy)
+        }
+        Err(e) => failed(head, &e),
+    }
+}

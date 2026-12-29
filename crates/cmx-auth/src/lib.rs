@@ -5,6 +5,7 @@
 //! - [`Tokens`]: the tokens the server knows, checked in memory and changed on disk.
 #![forbid(unsafe_code)]
 
+mod copy;
 pub mod store;
 pub mod token;
 mod tokens;

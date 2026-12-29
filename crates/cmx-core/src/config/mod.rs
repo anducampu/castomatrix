@@ -621,6 +621,8 @@ pub enum Warning {
     RelayPasswordInClear { mount: String },
     /// A public listen port that a proxied Cloudflare record cannot reach.
     CloudflarePort { addr: std::net::SocketAddr },
+    /// The mount's name ends like an endpoint of the REST API.
+    MountLikeEndpoint { mount: String },
     /// Every client may name any address as its own in forwarding headers.
     TrustsEveryone { listen: String },
     /// `[tls]` has certificates, but no `[[listen]]` block uses TLS.
@@ -658,6 +660,10 @@ impl fmt::Display for Warning {
                  record use 80, 443, 8080 or 8443",
                 addr.port()
             ),
+            Self::MountLikeEndpoint { mount } => write!(
+                f,
+                "mount {mount}: its name ends like a part of the REST API, where its path is /api/v1/mounts{mount}/- (with /- at the end)"
+            ),
             Self::TrustsEveryone { listen } => write!(
                 f,
                 "listen address {listen}: trusted_proxies covers every address, so any client can claim to be another one (lockout and per-IP limits don't hold)"
@@ -680,6 +686,10 @@ impl fmt::Display for Warning {
         }
     }
 }
+
+/// Endings of a mount's path that the REST API would read as something else (`cmx-api` has the same
+/// list).
+pub const ENDPOINT_NAMES: [&str; 4] = ["/source", "/listeners", "/history", "/-"];
 
 /// Ports Cloudflare proxies on HTTP(S) records (spec "Deploying behind Cloudflare").
 const CLOUDFLARE_PORTS: &[u16] = &[
@@ -1161,6 +1171,14 @@ impl Config {
             if everyone {
                 out.push(Warning::TrustsEveryone {
                     listen: l.address.to_string(),
+                });
+            }
+        }
+        for m in &self.mounts {
+            let like = |end: &str| m.path.len() > end.len() && m.path.ends_with(end);
+            if ENDPOINT_NAMES.iter().any(|e| like(e)) {
+                out.push(Warning::MountLikeEndpoint {
+                    mount: m.path.clone(),
                 });
             }
         }
@@ -2269,5 +2287,30 @@ mod tests {
         let c = Config::parse(EXAMPLE).unwrap();
         let text = c.to_effective_toml().unwrap();
         assert_eq!(Config::parse(&text).unwrap(), c, "{text}");
+    }
+
+    #[test]
+    fn a_mount_named_like_an_endpoint_is_mentioned() {
+        let paths = [
+            "/live",
+            "/radio/source",
+            "/source",
+            "/a/history",
+            "/sources",
+        ];
+        let text: String = paths
+            .iter()
+            .map(|p| format!("[[mount]]\npath = \"{p}\"\n"))
+            .collect();
+        let c = Config::parse(&format!("[[listen]]\naddress = \"127.0.0.1:80\"\n{text}")).unwrap();
+        let found: Vec<String> = c
+            .warnings(|_| None)
+            .into_iter()
+            .filter_map(|w| match w {
+                Warning::MountLikeEndpoint { mount } => Some(mount),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, ["/radio/source", "/a/history"]);
     }
 }

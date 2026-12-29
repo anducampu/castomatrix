@@ -225,6 +225,15 @@ impl Tokens {
         Ok(token)
     }
 
+    /// The bytes of a state file with everything as it is now, also when each token was last used
+    /// if the disk takes that. Waits for the disk.
+    pub fn backup(&self) -> Result<Vec<u8>, StoreError> {
+        if let Err(e) = self.save_use() {
+            tracing::warn!(error = %e, "backup: when tokens were last used may be missing");
+        }
+        self.store.copy()
+    }
+
     /// Writes when tokens were last used, if any was since the last call, and removes from the
     /// file what [`Self::revoke`] could not. Waits for the disk.
     pub fn save_use(&self) -> Result<(), StoreError> {

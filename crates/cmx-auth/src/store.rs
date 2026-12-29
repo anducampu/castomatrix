@@ -176,6 +176,11 @@ impl Store {
         })
     }
 
+    /// The bytes of a state file with everything in this one now.
+    pub fn copy(&self) -> Result<Vec<u8>, StoreError> {
+        self.with(crate::copy::copy)
+    }
+
     fn write(
         &self,
         change: impl FnOnce(&WriteTransaction) -> Result<(), StoreError>,
@@ -217,11 +222,11 @@ fn version_after(upgrades: &[Upgrade]) -> u32 {
     u32::try_from(upgrades.len()).map_or(u32::MAX, |n| n.saturating_add(1))
 }
 
-fn damaged(e: impl std::fmt::Display) -> StoreError {
+pub(crate) fn damaged(e: impl std::fmt::Display) -> StoreError {
     StoreError::Damaged(e.to_string())
 }
 
-fn failed(e: impl std::fmt::Display) -> StoreError {
+pub(crate) fn failed(e: impl std::fmt::Display) -> StoreError {
     StoreError::Write(e.to_string())
 }
 
@@ -238,7 +243,7 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError
         .unwrap_or_else(|_| Err(StoreError::Damaged("its contents make no sense".into())))
 }
 
-fn builder() -> Builder {
+pub(crate) fn builder() -> Builder {
     let mut b = Builder::new();
     // Reads the whole file, which is small; without it damage could go unnoticed.
     b.set_cache_size(CACHE).set_check_integrity_on_open(true);

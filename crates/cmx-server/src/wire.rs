@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
+
+use crate::sessions::SessionGuard;
 
 /// Most buffers per write call.
 pub(crate) const MAX_SLICES: usize = 64;
@@ -33,31 +35,68 @@ impl Wire for tokio::net::UnixStream {}
 #[cfg(test)]
 impl Wire for tokio::io::DuplexStream {}
 
+/// How long a write may wait for a client that takes nothing.
+#[derive(Clone, Copy)]
+pub(crate) enum Patience<'a> {
+    Stall(Duration),
+    /// [`LISTENER_STALL`], or until this listener is told to leave (`ConnectionAborted`).
+    Listener(&'a SessionGuard),
+}
+
+/// A write to a listener that makes no progress for this long means the peer is gone.
+pub(crate) const LISTENER_STALL: Duration = Duration::from_secs(15);
+
+impl From<Duration> for Patience<'_> {
+    fn from(stall: Duration) -> Self {
+        Self::Stall(stall)
+    }
+}
+
+impl<'a> From<&'a SessionGuard> for Patience<'a> {
+    fn from(listener: &'a SessionGuard) -> Self {
+        Self::Listener(listener)
+    }
+}
+
+/// How often a write that waits looks whether its listener was told to leave.
+const LOOK: Duration = Duration::from_millis(500);
+
 /// Waits for `poll`, which writes to `w`; `TimedOut` when the socket takes nothing for `stall`.
 ///
 /// Most writes go straight into the socket's buffer. Only one that has to wait gets a timer, and
 /// that one is on the heap: in place, every listener's task would have room for it all the time.
 async fn unless_stalled<W: Wire, T>(
     w: &mut W,
-    stall: Duration,
+    patience: Patience<'_>,
     mut poll: impl FnMut(&mut W, &mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> io::Result<T> {
     if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(poll(w, cx))).await {
         return done;
     }
     Box::pin(async move {
+        let (stall, listener) = match patience {
+            Patience::Stall(stall) => (stall, None),
+            Patience::Listener(l) => (LISTENER_STALL, Some(l)),
+        };
+        let mut end = Instant::now() + stall;
         loop {
+            if listener.is_some_and(SessionGuard::is_cut) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            let wait = listener.map_or(left, |_| left.min(LOOK));
             let before = w.taken();
             let done = poll_fn(|cx| match poll(w, cx) {
                 Poll::Ready(done) => Poll::Ready(Some(done)),
                 Poll::Pending if w.taken() != before => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             });
-            match timeout(stall, done).await {
+            match timeout(wait, done).await {
+                Err(_) if wait < left => {}
                 Err(_) => return Err(io::ErrorKind::TimedOut.into()),
                 Ok(Some(done)) => return done,
                 // It moved: the time starts again.
-                Ok(None) => {}
+                Ok(None) => end = Instant::now() + stall,
             }
         }
     })
@@ -65,32 +104,33 @@ async fn unless_stalled<W: Wire, T>(
 }
 
 /// Waits until the socket has everything written so far. On a plain socket that is always so.
-async fn flush<W: Wire>(w: &mut W, stall: Duration) -> io::Result<()> {
+async fn flush<W: Wire>(w: &mut W, stall: Patience<'_>) -> io::Result<()> {
     unless_stalled(w, stall, |w, cx| Pin::new(w).poll_flush(cx)).await
 }
 
 /// Writes all of `data`, until the socket has it; `TimedOut` when it took nothing for `stall`.
-pub(crate) async fn write_all<W: Wire>(
+pub(crate) async fn write_all<'a, W: Wire>(
     w: &mut W,
     mut data: &[u8],
-    stall: Duration,
+    patience: impl Into<Patience<'a>> + Copy,
 ) -> io::Result<()> {
     while !data.is_empty() {
-        let n = unless_stalled(w, stall, |w, cx| Pin::new(w).poll_write(cx, data)).await?;
+        let n =
+            unless_stalled(w, patience.into(), |w, cx| Pin::new(w).poll_write(cx, data)).await?;
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
         data = &data[n..];
     }
-    flush(w, stall).await
+    flush(w, patience.into()).await
 }
 
 /// Like [`write_all`] for several buffers, with vectored writes, slicing (not copying) a
 /// partly written one. Adds what was written to `sent`, also on an error.
-pub(crate) async fn write_all_vectored<W: Wire>(
+pub(crate) async fn write_all_vectored<'a, W: Wire>(
     w: &mut W,
     bufs: &mut [Bytes],
-    stall: Duration,
+    patience: impl Into<Patience<'a>> + Copy,
     sent: &mut u64,
 ) -> io::Result<()> {
     let mut start = 0;
@@ -100,10 +140,10 @@ pub(crate) async fn write_all_vectored<W: Wire>(
             start += 1;
         }
         if start >= bufs.len() {
-            return flush(w, stall).await;
+            return flush(w, patience.into()).await;
         }
         // The slices live only inside a poll, not in every listener's task.
-        let n = unless_stalled(w, stall, |w, cx| {
+        let n = unless_stalled(w, patience.into(), |w, cx| {
             // The usual case, one chunk: a plain send costs the kernel less than a vectored one.
             if let [buf] = &bufs[start..] {
                 return Pin::new(w).poll_write(cx, buf);
@@ -156,7 +196,7 @@ pub(crate) async fn drain<R: AsyncRead + Unpin>(r: &mut R) {
 mod tests {
     use super::*;
     use std::task::{Context, Poll};
-    use tokio::time::{Instant, Sleep, sleep};
+    use tokio::time::{Sleep, sleep};
 
     /// Accepts `step` bytes every `every`, or nothing at all.
     struct Trickle {

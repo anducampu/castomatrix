@@ -152,8 +152,9 @@ struct SourceState {
     titles_from: Option<u64>,
     /// When the current (or last) source session started.
     started: Option<SystemTime>,
-    /// The connected source's access token was revoked: the session must end.
-    revoked: bool,
+    /// The connected source was told to leave for good: [`Kicked::TokenRevoked`] or
+    /// [`Kicked::ByOperator`].
+    told: Option<Kicked>,
 }
 
 /// Events kept per mount (spec "Metadata" → History: the last 50).
@@ -389,6 +390,18 @@ pub(crate) enum Kicked {
     MountRemoved,
     /// The access token it logged in with was revoked.
     TokenRevoked,
+    /// Through the API.
+    ByOperator,
+}
+
+/// What [`MountRuntime::end_source`] found.
+#[derive(Debug)]
+pub(crate) enum EndSource {
+    Ended(Holder),
+    /// Nobody is on air.
+    None,
+    /// It is the mount's relay, which would connect again.
+    Relay,
 }
 
 /// Says that the mount has a relay, for as long as it exists.
@@ -453,8 +466,8 @@ impl SourceSlot {
                 return Kicked::MountRemoved;
             }
             let state = self.mount.lock_source();
-            if state.revoked {
-                return Kicked::TokenRevoked;
+            if let Some(why) = state.told {
+                return why;
             }
             if state.taking.is_some() {
                 return Kicked::TakenOver;
@@ -557,7 +570,7 @@ impl MountRuntime {
                 has_relay: false,
                 titles_from: None,
                 started: None,
-                revoked: false,
+                told: None,
             }),
             released: Notify::new(),
             settled: Notify::new(),
@@ -621,11 +634,27 @@ impl MountRuntime {
         if state.holder.token() != Some(token) {
             return false;
         }
-        state.revoked = true;
+        state.told = Some(Kicked::TokenRevoked);
         if let Some(kick) = &state.kick {
             kick.notify_one();
         }
         true
+    }
+
+    /// Asks the connected source to leave, whoever it is.
+    pub(crate) fn end_source(&self) -> EndSource {
+        let mut state = self.lock_source();
+        if state.writer.is_some() {
+            return EndSource::None;
+        }
+        if matches!(state.holder, Holder::Relay) {
+            return EndSource::Relay;
+        }
+        state.told.get_or_insert(Kicked::ByOperator);
+        if let Some(kick) = &state.kick {
+            kick.notify_one();
+        }
+        EndSource::Ended(state.holder.clone())
     }
 
     /// True once a reload removed the mount.
@@ -712,7 +741,7 @@ impl MountRuntime {
         state.holder = holder;
         state.from = None;
         state.heard = tokio::time::Instant::now();
-        state.revoked = false;
+        state.told = None;
         state.taking = None;
         self.settled.notify_waiters();
         let explicit_before = state

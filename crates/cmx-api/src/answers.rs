@@ -158,6 +158,14 @@ pub struct Reloaded {
     pub changes: Vec<Change>,
 }
 
+/// `409` to `POST /reload`.
+#[derive(Debug, Serialize)]
+pub struct ReloadRefused {
+    pub error: &'static str,
+    pub detail: &'static str,
+    pub changes: Vec<Change>,
+}
+
 /// One setting that a reload changes.
 #[derive(Debug, Serialize)]
 pub struct Change {
@@ -166,7 +174,7 @@ pub struct Change {
     pub detail: String,
     /// `false`: it needs a restart, or failed.
     pub applied: bool,
-    /// It disconnects somebody.
+    /// It disconnects whoever is connected there; `detail` says how many that is.
     pub drops: bool,
 }
 

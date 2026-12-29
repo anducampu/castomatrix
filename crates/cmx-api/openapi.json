@@ -1366,11 +1366,11 @@
           },
           "applied": {
             "type": "boolean",
-            "description": "false: it needs a restart, or failed."
+            "description": "false: it needs a restart, or failed. In a dry run or a refusal: what would happen."
           },
           "drops": {
             "type": "boolean",
-            "description": "It disconnects somebody."
+            "description": "It disconnects whoever is connected there; detail says how many that is."
           }
         }
       },

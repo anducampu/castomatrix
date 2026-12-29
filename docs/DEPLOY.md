@@ -152,7 +152,9 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 | --- | --- |
 | `source` | publish to the named mounts and set their titles |
 | `metadata` | set the titles of the named mounts, nothing else: for playout software |
-| `operator`, `viewer`, `admin` | today: `operator` sets titles, `admin` also publishes, `viewer` nothing yet. The rest comes with the REST API |
+| `viewer` | see the server and its mounts through the [REST API](API.md) |
+| `operator` | that, and on the named mounts: see and end the source and listeners, set titles |
+| `admin` | everything, on every mount, also publish |
 
 - **Revoked:** a source that uses the token is cut off at once, and listeners move to the fallback.
 - **Expired:** the token starts nothing new. A show that is on air goes on until its encoder disconnects.
@@ -162,8 +164,9 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 - **Where they are:** in `/var/lib/castomatrix/state.redb` (`state_dir`), only as hashes. If that file can't be used, the
   server stays on air with the passwords, answers tokens with `503`, and `/readyz` fails; the journal says why. Solve
   it, then reload.
-- **Backup:** copy the file while the server is stopped. A copy made while it runs may turn out damaged; the
-  server would refuse it, never start with only a part. An upgrade that changes the file keeps a copy beside it
+- **Backup:** `sudo castomatrix token backup /root/castomatrix-tokens.redb` writes a copy while the server runs. To use one, stop
+  the server and put it in place of `state.redb`, with the same owner. Don't copy the file itself while the server runs: that copy may be
+  damaged, and the server would refuse it. An upgrade that changes the file keeps a copy beside it
   (`state.redb.v1`). An older version of the server refuses the changed file, and needs that copy.
 - **The command** talks to the running server through `/run/castomatrix/control.sock` (`control_socket`), which answers
   only root and the service's own user. Two servers on one machine each need a `state_dir` and a `control_socket`.

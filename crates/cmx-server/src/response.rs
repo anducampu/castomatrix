@@ -174,12 +174,39 @@ pub(crate) fn with_type(
     extra_headers: &[(&str, &str)],
     body: &str,
 ) -> Vec<u8> {
+    let mut out = head(
+        version,
+        status,
+        reason,
+        content_type,
+        extra_headers,
+        body.len(),
+    );
+    out.push_str(body);
+    out.into_bytes()
+}
+
+/// `200` with a body that is no text.
+pub(crate) fn with_bytes(version: Version, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = head(version, 200, "OK", content_type, &[], body.len()).into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn head(
+    version: Version,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    length: usize,
+) -> String {
     let mut out = format!(
         "{} {status} {reason}\r\nServer: {SERVER}\r\nContent-Type: {content_type}\r\n\
          Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\
          X-Content-Type-Options: nosniff\r\n",
         version.as_str(),
-        body.len()
+        length
     );
     for (name, value) in extra_headers {
         out.push_str(name);
@@ -188,8 +215,7 @@ pub(crate) fn with_type(
         out.push_str("\r\n");
     }
     out.push_str("\r\n");
-    out.push_str(body);
-    out.into_bytes()
+    out
 }
 
 /// `204`, which has no body.

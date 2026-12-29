@@ -295,7 +295,7 @@ The defaults are safe. An operator has to opt out of security, never opt in.
 
 **Identity and access**
 
-- **Roles (RBAC):** `admin` (everything), `operator` (mounts, metadata, kick listeners), `source` (publish to named mounts and set their titles), `metadata` (only set the titles of named mounts), `viewer` (read stats). A role is bound to a user or to an API token.
+- **Roles (RBAC):** `admin` (everything), `operator` (see and end sources and listeners, set titles), `source` (publish to named mounts and set their titles), `metadata` (only set the titles of named mounts), `viewer` (read stats). A role is bound to a user or to an API token.
 - **Per-mount, per-DJ source tokens.** Each can be revoked and given an expiry. One leaked token no longer exposes every mount. Revoking one ends its source at once; an expired one starts nothing new, but a show on air goes on. Each has a priority for takeovers, which can be changed at any time.
 - **Form:** `cmxt_<ID>_<secret>`, 160 random bits, stored as SHA-256 (there is nothing to guess, so no slow hash). The ID is public and appears in logs.
 - **Control socket.** `castomatrix token` manages them on the server's own machine, through a Unix socket that answers only root and the server's user. So there is no default admin password.
@@ -611,7 +611,9 @@ Everything an operator does in the UI is also possible through the API and confi
   - The description is `crates/cmx-api/openapi.json`, served at `/api/v1/openapi.json`.
   - Everything but the metadata endpoints needs an access token as a `Bearer` token, and HTTPS (`[api] require_tls`; not from the machine itself, or through a trusted proxy that says its client used HTTPS). Config passwords are not good for it.
   - The config file stays the only place where mounts and settings are made: the API shows mounts, and reloads the file.
-  - Listener addresses are personal data: only operators and admins get them.
+  - Listener addresses are personal data: only operators and admins get them, and they are not in the log.
+  - A reload through the API refuses to disconnect anybody unless told to (`allow_drops`), and can only show the changes (`dry_run`).
+  - How to use it: [`API.md`](API.md).
 - **Metrics:** Prometheus at `/metrics`, covering listeners per mount and rendition, relays, egress bytes, source bitrate and drops, buffer lag, slow-client skips, TLS handshakes, certificate expiry and auth failures. A Grafana dashboard ships in the repo.
 - **Logs:** structured JSON via `tracing`, with access logs in combined format optional for existing log tooling. OpenTelemetry tracing is optional.
 - **Health:** `/healthz` (liveness) and `/readyz` (mounts loaded, certificates valid, origin reachable for edges).

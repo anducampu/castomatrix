@@ -6,17 +6,21 @@
 //! URL and the SSE URL, and the SSE channel then sends a `sync` event with that session's start
 //! time. IDs are random, short-lived and give access to nothing.
 //!
+//! The same table is the list of listeners that the API shows, and through it one can be told to
+//! leave ([`Sessions::disconnect`]).
+//!
 //! The table is bounded: entries live while their listener is connected and [`KEEP`] after.
 //! Above `max` entries, those that left longest ago go first; connected ones never do (the
 //! listener limit bounds them).
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 /// How long a session stays known after its listener disconnects.
 pub(crate) const KEEP: Duration = Duration::from_secs(600);
@@ -45,7 +49,7 @@ pub(crate) fn new_id() -> String {
 /// A session ID as the table keeps it, several times per listener. The server's own IDs are 32
 /// hex digits, kept as the number they are; any other valid ID as its text. One ID always gives
 /// the same key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Key {
     Number([u8; 16]),
     Text(Box<str>),
@@ -60,18 +64,143 @@ impl Key {
             _ => Self::Text(id.into()),
         }
     }
+
+    fn id(&self) -> String {
+        match self {
+            Self::Number(n) => format!("{:032x}", u128::from_be_bytes(*n)),
+            Self::Text(t) => t.to_string(),
+        }
+    }
 }
 
+/// Longest name of a player that is kept, in characters.
+const MAX_PLAYER: usize = 128;
+/// Most different names of players at once. There are far fewer, unless somebody makes them up.
+const MAX_PLAYERS: usize = 4096;
+/// Instead of a name when there are [`MAX_PLAYERS`].
+const OTHER: &str = "other";
+
+/// The names that players give themselves, each kept once, however many use it.
+#[derive(Debug, Default)]
+struct Players {
+    by_name: HashMap<Arc<str>, u16>,
+    /// Name and how many entries have it. Free places have no name.
+    list: Vec<(Option<Arc<str>>, u32)>,
+    free: Vec<u16>,
+}
+
+impl Players {
+    const NONE: u16 = u16::MAX;
+    const OTHER: u16 = u16::MAX - 1;
+
+    fn take(&mut self, name: Option<&str>) -> u16 {
+        let clean = |c: char| if c.is_control() { ' ' } else { c };
+        let name: String = name
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(MAX_PLAYER)
+            .map(clean)
+            .collect();
+        if name.is_empty() {
+            return Self::NONE;
+        }
+        if let Some(&at) = self.by_name.get(name.as_str()) {
+            self.list[usize::from(at)].1 += 1;
+            return at;
+        }
+        if self.by_name.len() >= MAX_PLAYERS {
+            return Self::OTHER;
+        }
+        let name: Arc<str> = name.into();
+        let new = (Some(Arc::clone(&name)), 1);
+        let at = if let Some(at) = self.free.pop() {
+            self.list[usize::from(at)] = new;
+            at
+        } else {
+            self.list.push(new);
+            u16::try_from(self.list.len() - 1).unwrap_or(Self::OTHER)
+        };
+        self.by_name.insert(name, at);
+        at
+    }
+
+    fn give_back(&mut self, at: u16) {
+        let Some((name, count)) = self.list.get_mut(usize::from(at)) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            if let Some(name) = name.take() {
+                self.by_name.remove(&name);
+            }
+            self.free.push(at);
+        }
+    }
+
+    fn name(&self, at: u16) -> Option<&str> {
+        if at == Self::OTHER {
+            return Some(OTHER);
+        }
+        self.list.get(usize::from(at))?.0.as_deref()
+    }
+}
+
+/// No start time: the listener started on a fallback, which has another clock.
+const NO_START: u64 = u64::MAX;
+/// In [`Entry::left`]: somebody is connected.
+const CONNECTED: u32 = u32::MAX;
+
+/// Every listener has one, so its size is memory per listener. `left` and
+/// `departed` count seconds since the table was made.
 #[derive(Debug)]
 struct Entry {
+    /// The mount it asked for.
     mount: Arc<str>,
     start_ms: u64,
+    /// `::`: through a Unix socket.
+    address: Ipv6Addr,
+    /// When it joined, a Unix time.
+    since: u32,
+    /// When the last one left, or [`CONNECTED`].
+    left: u32,
     /// Listeners connected with this ID.
-    connected: usize,
-    /// When the last one left.
-    left: Option<Instant>,
+    connected: u32,
     /// Changes whenever a listener joins or leaves, to match `departed` entries.
-    generation: u64,
+    generation: u32,
+    /// In [`Players`].
+    player: u16,
+    https: bool,
+}
+
+/// What the table keeps about a new listener.
+#[derive(Debug, Default)]
+pub(crate) struct Joined<'a> {
+    /// The stream position of its first byte; `None`: it started on a fallback.
+    pub(crate) start_ms: Option<u64>,
+    /// `None`: through a Unix socket.
+    pub(crate) address: Option<IpAddr>,
+    /// `User-Agent`.
+    pub(crate) player: Option<&'a str>,
+    pub(crate) https: bool,
+}
+
+/// A listener as the API shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub(crate) id: String,
+    pub(crate) address: Option<IpAddr>,
+    pub(crate) player: Option<String>,
+    pub(crate) since: SystemTime,
+    pub(crate) https: bool,
+}
+
+/// Listeners that were told to leave and have not done so yet.
+#[derive(Debug)]
+struct Cut {
+    /// Those with a higher number joined later, with the same ID: they stay.
+    up_to: u64,
+    left: u32,
 }
 
 #[derive(Debug, Default)]
@@ -79,8 +208,12 @@ struct Inner {
     map: HashMap<Key, Entry>,
     /// Sessions without a listener, in the order they were left: `(id, generation, when)`.
     /// Outdated once the entry's generation moved on (the ID was used again).
-    departed: VecDeque<(Key, u64, Instant)>,
-    generation: u64,
+    departed: VecDeque<(Key, u32, u32)>,
+    generation: u32,
+    /// Listeners so far.
+    joined: u64,
+    players: Players,
+    cuts: HashMap<Key, Cut>,
 }
 
 impl Inner {
@@ -89,22 +222,28 @@ impl Inner {
         if let Some((id, generation, _)) = self.departed.pop_front()
             && self.is_departed(&id, generation)
         {
-            self.map.remove(&id);
+            self.remove(&id);
         }
     }
 
-    fn is_departed(&self, id: &Key, generation: u64) -> bool {
+    fn remove(&mut self, id: &Key) {
+        if let Some(e) = self.map.remove(id) {
+            self.players.give_back(e.player);
+        }
+    }
+
+    fn is_departed(&self, id: &Key, generation: u32) -> bool {
         self.map
             .get(id)
             .is_some_and(|e| e.generation == generation && e.connected == 0)
     }
 
     /// Drops what left more than [`KEEP`] ago, and the oldest of the rest above `max` entries.
-    fn trim(&mut self, max: usize) {
+    fn trim(&mut self, max: usize, now: u32) {
         while self
             .departed
             .front()
-            .is_some_and(|(_, _, t)| t.elapsed() >= KEEP)
+            .is_some_and(|(_, _, left)| is_over(*left, now))
         {
             self.drop_oldest_departed();
         }
@@ -122,30 +261,55 @@ impl Inner {
     }
 }
 
-/// The session table.
+/// Whether a session that was left then is forgotten now.
+fn is_over(left: u32, now: u32) -> bool {
+    left != CONNECTED && u64::from(now.saturating_sub(left)) >= KEEP.as_secs()
+}
+
+/// The sessions of one server.
 #[derive(Debug)]
 pub(crate) struct Sessions {
     /// Most entries (`limits.max_listeners`); replaced on reload.
-    max: std::sync::atomic::AtomicUsize,
+    max: AtomicUsize,
+    /// `cuts` in [`Inner`], so that listeners take the lock only if there are any. Hardly ever
+    /// written, and every listener reads it for every chunk: not next to the lock, which is.
+    cuts: Apart<AtomicUsize>,
     inner: Mutex<Inner>,
     /// Woken on every registration (an SSE client may be waiting for its session).
     registered: Notify,
+    began: Instant,
+    /// Long lists are put together one at a time: listeners that come and go wait for that.
+    listing: Arc<Semaphore>,
 }
+
+/// On cache lines of its own.
+#[derive(Debug)]
+#[repr(align(128))]
+struct Apart<T>(T);
 
 /// A listener's place in the table; marks the session as left when dropped.
 #[derive(Debug)]
 pub(crate) struct SessionGuard {
     sessions: Arc<Sessions>,
     id: Key,
+    /// Counted up with every listener.
+    number: u64,
 }
 
 impl Sessions {
     /// A table of at most `max` sessions.
     pub(crate) fn new(max: usize) -> Arc<Self> {
+        Self::since(max, Instant::now())
+    }
+
+    fn since(max: usize, began: Instant) -> Arc<Self> {
         Arc::new(Self {
-            max: std::sync::atomic::AtomicUsize::new(max.max(1)),
+            max: AtomicUsize::new(max.max(1)),
+            cuts: Apart(AtomicUsize::new(0)),
             inner: Mutex::default(),
             registered: Notify::new(),
+            began,
+            listing: Arc::new(Semaphore::new(1)),
         })
     }
 
@@ -153,34 +317,49 @@ impl Sessions {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records that a listener with `id` started on `mount` at `start_ms`.
+    fn now(&self) -> u32 {
+        u32::try_from(self.began.elapsed().as_secs()).unwrap_or(CONNECTED - 1)
+    }
+
+    /// Records a listener with `id` that asked for `mount`.
     pub(crate) fn register(
         self: &Arc<Self>,
         id: &str,
         mount: &Arc<str>,
-        start_ms: u64,
+        joined: &Joined<'_>,
     ) -> SessionGuard {
         let id = Key::of(id);
-        let mut inner = self.lock();
-        inner.generation += 1;
-        let generation = inner.generation;
-        let connected = inner.map.get(&id).map_or(0, |e| e.connected);
-        inner.map.insert(
-            id.clone(),
-            Entry {
-                mount: Arc::clone(mount),
-                start_ms,
-                connected: connected + 1,
-                left: None,
-                generation,
+        let now = self.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.joined += 1;
+        let number = inner.joined;
+        let entry = Entry {
+            mount: Arc::clone(mount),
+            start_ms: joined.start_ms.unwrap_or(NO_START),
+            address: match joined.address {
+                Some(IpAddr::V4(a)) => a.to_ipv6_mapped(),
+                Some(IpAddr::V6(a)) => a,
+                None => Ipv6Addr::UNSPECIFIED,
             },
-        );
-        inner.trim(self.max.load(Ordering::Relaxed));
-        drop(inner);
+            since: u32::try_from(cmx_auth::unix_now()).unwrap_or(u32::MAX),
+            left: CONNECTED,
+            connected: 1 + inner.map.get(&id).map_or(0, |e| e.connected),
+            generation: inner.generation,
+            player: inner.players.take(joined.player),
+            https: joined.https,
+        };
+        if let Some(old) = inner.map.insert(id.clone(), entry) {
+            inner.players.give_back(old.player);
+        }
+        inner.trim(self.max.load(Ordering::Relaxed), now);
+        drop(guard);
         self.registered.notify_waiters();
         SessionGuard {
             sessions: Arc::clone(self),
             id,
+            number,
         }
     }
 
@@ -189,16 +368,17 @@ impl Sessions {
         self.max.store(max.max(1), Ordering::Relaxed);
     }
 
-    /// The start time of session `id` on `mount`, if known and not expired.
+    /// The start time of session `id` on `mount`, if it has one, is known and not expired.
     pub(crate) fn start_ms(&self, id: &str, mount: &str) -> Option<u64> {
         let id = Key::of(id);
+        let now = self.now();
         let mut inner = self.lock();
         let e = inner.map.get(&id)?;
-        if e.left.is_some_and(|t| t.elapsed() >= KEEP) {
-            inner.map.remove(&id);
+        if is_over(e.left, now) {
+            inner.remove(&id);
             return None;
         }
-        (&*e.mount == mount).then_some(e.start_ms)
+        (&*e.mount == mount && e.start_ms != NO_START).then_some(e.start_ms)
     }
 
     /// Resolves at the next registration. Created before checking [`Sessions::start_ms`], it
@@ -207,25 +387,126 @@ impl Sessions {
         self.registered.notified()
     }
 
+    /// Up to `limit` connected listeners that asked for `mount`, by ID, from the first one after
+    /// `after`; and whether there are more; made into an answer by `write`. Not on the runtime's
+    /// thread: it looks at every entry, and a long answer takes its time too.
+    pub(crate) async fn list<T: Send + 'static>(
+        self: &Arc<Self>,
+        mount: Arc<str>,
+        after: Option<String>,
+        limit: usize,
+        write: impl FnOnce(Vec<Shown>, bool) -> T + Send + 'static,
+    ) -> Option<T> {
+        let turn = Arc::clone(&self.listing).acquire_owned().await;
+        let sessions = Arc::clone(self);
+        let list = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let (found, more) = sessions.page(&mount, after.as_deref(), limit);
+            write(found, more)
+        });
+        list.await.ok()
+    }
+
+    fn page(&self, mount: &str, after: Option<&str>, limit: usize) -> (Vec<Shown>, bool) {
+        let after = after.map(Key::of);
+        let inner = self.lock();
+        let mut found: Vec<(&Key, &Entry)> = inner
+            .map
+            .iter()
+            .filter(|(id, e)| {
+                e.connected > 0 && *e.mount == *mount && after.as_ref().is_none_or(|a| *id > a)
+            })
+            .collect();
+        let more = found.len() > limit;
+        if more {
+            found.select_nth_unstable_by(limit, |a, b| a.0.cmp(b.0));
+            found.truncate(limit);
+        }
+        found.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let shown = |(id, e): (&Key, &Entry)| Shown {
+            id: id.id(),
+            address: Some(e.address)
+                .filter(|a| !a.is_unspecified())
+                .map(|a| IpAddr::V6(a).to_canonical()),
+            player: inner.players.name(e.player).map(str::to_owned),
+            since: SystemTime::UNIX_EPOCH + Duration::from_secs(e.since.into()),
+            https: e.https,
+        };
+        (found.into_iter().map(shown).collect(), more)
+    }
+
+    /// The mount that the listeners connected with this ID asked for.
+    pub(crate) fn mount_of(&self, id: &str) -> Option<Arc<str>> {
+        let inner = self.lock();
+        let e = inner.map.get(&Key::of(id)).filter(|e| e.connected > 0)?;
+        Some(Arc::clone(&e.mount))
+    }
+
+    /// Tells the listeners connected with this ID to leave, and how many that are. They see it
+    /// ([`SessionGuard::is_cut`]) when their ring is nudged after this.
+    pub(crate) fn disconnect(&self, id: &str) -> u32 {
+        let id = Key::of(id);
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let Some(e) = inner.map.get(&id).filter(|e| e.connected > 0) else {
+            return 0;
+        };
+        let cut = Cut {
+            up_to: inner.joined,
+            left: e.connected,
+        };
+        if inner.cuts.insert(id, cut).is_none() {
+            self.cuts.0.fetch_add(1, Ordering::Release);
+        }
+        e.connected
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().map.len()
     }
 }
 
+impl SessionGuard {
+    /// True if any listener was told to leave.
+    pub(crate) fn any_cut(&self) -> bool {
+        self.sessions.cuts.0.load(Ordering::Acquire) != 0
+    }
+
+    /// True if this one was told to leave.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.any_cut() && {
+            let inner = self.sessions.lock();
+            inner
+                .cuts
+                .get(&self.id)
+                .is_some_and(|c| self.number <= c.up_to)
+        }
+    }
+}
+
 impl Drop for SessionGuard {
     fn drop(&mut self) {
+        let now = self.sessions.now();
         let mut guard = self.sessions.lock();
         let inner = &mut *guard;
-        inner.generation += 1;
+        inner.generation = inner.generation.wrapping_add(1);
         if let Some(e) = inner.map.get_mut(&self.id) {
             e.connected = e.connected.saturating_sub(1);
             if e.connected == 0 {
-                let now = Instant::now();
-                e.left = Some(now);
+                e.left = now;
                 e.generation = inner.generation;
                 let id = self.id.clone();
                 inner.departed.push_back((id, inner.generation, now));
+            }
+        }
+        if let Some(cut) = inner.cuts.get_mut(&self.id)
+            && self.number <= cut.up_to
+        {
+            cut.left = cut.left.saturating_sub(1);
+            if cut.left == 0 {
+                inner.cuts.remove(&self.id);
+                self.sessions.cuts.0.fetch_sub(1, Ordering::Release);
             }
         }
     }
@@ -234,6 +515,19 @@ impl Drop for SessionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(start_ms: u64) -> Joined<'static> {
+        Joined {
+            start_ms: Some(start_ms),
+            ..Joined::default()
+        }
+    }
+
+    /// A table made an hour ago, so that 0 is long gone.
+    fn old(max: usize) -> Arc<Sessions> {
+        let hour = Duration::from_secs(3600);
+        Sessions::since(max, Instant::now().checked_sub(hour).unwrap())
+    }
 
     #[test]
     fn ids() {
@@ -272,8 +566,8 @@ mod tests {
 
     #[test]
     fn lookup_is_per_mount_and_survives_the_listener_for_a_while() {
-        let s = Sessions::new(10);
-        let g = s.register("session-1", &"/live".into(), 1234);
+        let s = old(10);
+        let g = s.register("session-1", &"/live".into(), &at(1234));
         assert_eq!(s.start_ms("session-1", "/live"), Some(1234));
         assert_eq!(s.start_ms("session-1", "/other"), None);
         assert_eq!(s.start_ms("unknown-1", "/live"), None);
@@ -284,8 +578,7 @@ mod tests {
             "kept after leaving"
         );
         // Expiry, by backdating the time it was left.
-        s.lock().map.get_mut(&Key::of("session-1")).unwrap().left =
-            Instant::now().checked_sub(KEEP + Duration::from_secs(1));
+        s.lock().map.get_mut(&Key::of("session-1")).unwrap().left = 0;
         assert_eq!(s.start_ms("session-1", "/live"), None);
         assert_eq!(s.len(), 0, "removed when found expired");
     }
@@ -293,24 +586,22 @@ mod tests {
     #[test]
     fn reconnecting_updates_the_start_time() {
         let s = Sessions::new(10);
-        let a = s.register("session-1", &"/live".into(), 100);
-        let b = s.register("session-1", &"/live".into(), 900);
+        let a = s.register("session-1", &"/live".into(), &at(100));
+        let b = s.register("session-1", &"/live".into(), &at(900));
         assert_eq!(s.start_ms("session-1", "/live"), Some(900));
         drop(a);
-        assert!(
-            s.lock().map[&Key::of("session-1")].left.is_none(),
-            "one still connected"
-        );
+        let left = || s.lock().map[&Key::of("session-1")].left;
+        assert_eq!(left(), CONNECTED, "one still connected");
         drop(b);
-        assert!(s.lock().map[&Key::of("session-1")].left.is_some());
+        assert_ne!(left(), CONNECTED);
     }
 
     #[test]
     fn departed_sessions_go_first_and_connected_ones_never() {
         let s = Sessions::new(3);
-        let kept = s.register("session-kept", &"/live".into(), 1);
+        let kept = s.register("session-kept", &"/live".into(), &at(1));
         for i in 0..100 {
-            drop(s.register(&format!("session-{i:03}"), &"/live".into(), i));
+            drop(s.register(&format!("session-{i:03}"), &"/live".into(), &at(i)));
             assert!(s.len() <= 4);
         }
         assert_eq!(
@@ -326,18 +617,15 @@ mod tests {
 
     #[test]
     fn sessions_long_gone_are_purged() {
-        let s = Sessions::new(1000);
+        let s = old(1000);
         for i in 0..50 {
-            drop(s.register(&format!("session-{i:03}"), &"/live".into(), i));
+            drop(s.register(&format!("session-{i:03}"), &"/live".into(), &at(i)));
         }
         assert_eq!(s.len(), 50);
-        let old = Instant::now()
-            .checked_sub(KEEP + Duration::from_secs(1))
-            .unwrap();
         for d in &mut s.lock().departed {
-            d.2 = old;
+            d.2 = 0;
         }
-        let _g = s.register("session-new", &"/live".into(), 7);
+        let _g = s.register("session-new", &"/live".into(), &at(7));
         assert_eq!(s.len(), 1, "nobody had to look them up");
         assert!(s.lock().departed.is_empty());
     }
@@ -346,15 +634,128 @@ mod tests {
     fn one_id_coming_and_going_stays_bounded() {
         let s = Sessions::new(3);
         for i in 0..200 {
-            drop(s.register("session-same", &"/live".into(), i));
+            drop(s.register("session-same", &"/live".into(), &at(i)));
         }
         assert_eq!(s.len(), 1);
         assert!(s.lock().departed.len() <= 2 * 3 + 17);
         // Back again: its old departures don't remove it.
-        let _g = s.register("session-same", &"/live".into(), 5);
+        let _g = s.register("session-same", &"/live".into(), &at(5));
         for i in 0..20 {
-            drop(s.register(&format!("session-{i:03}"), &"/live".into(), i));
+            drop(s.register(&format!("session-{i:03}"), &"/live".into(), &at(i)));
         }
         assert_eq!(s.start_ms("session-same", "/live"), Some(5));
+    }
+
+    #[test]
+    fn an_entry_stays_small() {
+        let size = std::mem::size_of::<(Key, Entry)>();
+        assert!(size <= 88, "{size}");
+    }
+
+    #[test]
+    fn a_listener_on_a_fallback_has_no_start_time() {
+        let s = Sessions::new(10);
+        let _g = s.register("session-1", &"/live".into(), &Joined::default());
+        assert_eq!(s.start_ms("session-1", "/live"), None);
+        assert_eq!(s.page("/live", None, 10).0.len(), 1);
+    }
+
+    #[test]
+    fn pages_go_through_every_listener_of_the_mount_once() {
+        let s = Sessions::new(1000);
+        let mut guards = Vec::new();
+        for i in 0..250 {
+            let id = if i % 3 == 0 {
+                format!("session-{i:03}")
+            } else {
+                new_id()
+            };
+            guards.push(s.register(&id, &"/live".into(), &at(1)));
+            guards.push(s.register(&new_id(), &"/other".into(), &at(1)));
+        }
+        drop(s.register("session-gone", &"/live".into(), &at(1)));
+        let (all, more) = s.page("/live", None, 1000);
+        assert_eq!((all.len(), more), (250, false));
+        let (mut seen, mut after) = (Vec::new(), None);
+        loop {
+            let (page, more) = s.page("/live", after.as_deref(), 100);
+            after = page.last().map(|l| l.id.clone());
+            seen.extend(page);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(seen, all, "in order, none twice");
+    }
+
+    #[test]
+    fn a_listener_is_shown_as_it_came() {
+        let s = Sessions::new(10);
+        let ips = ["192.0.2.7", "2001:db8::7"].map(|a| a.parse().unwrap());
+        for (i, address) in ips.into_iter().map(Some).chain([None]).enumerate() {
+            let joined = Joined {
+                address,
+                player: Some("  VLC\t3.0 "),
+                https: i == 0,
+                ..Joined::default()
+            };
+            let _g = s.register("session-1", &"/live".into(), &joined);
+            let l = s.page("/live", None, 10).0.remove(0);
+            assert_eq!((l.id.as_str(), l.address), ("session-1", address));
+            assert_eq!((l.player.as_deref(), l.https), (Some("VLC 3.0"), i == 0));
+            assert!(l.since.elapsed().unwrap() < Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn players_are_kept_once_and_forgotten_with_their_last_listener() {
+        let mut p = Players::default();
+        let (a, b) = (p.take(Some("VLC")), p.take(Some("VLC")));
+        assert_eq!((a, p.name(a)), (b, Some("VLC")));
+        let long = p.take(Some(&"ü".repeat(500)));
+        assert_eq!(p.name(long).unwrap().chars().count(), MAX_PLAYER);
+        for nothing in [None, Some(""), Some("  ")] {
+            assert_eq!(p.take(nothing), Players::NONE);
+        }
+        assert_eq!(p.name(Players::NONE), None);
+        p.give_back(Players::NONE);
+        let made_up: Vec<_> = (0..5000)
+            .map(|i| p.take(Some(&format!("bot {i}"))))
+            .collect();
+        assert_eq!(p.by_name.len(), MAX_PLAYERS);
+        assert_eq!(p.name(made_up[4999]), Some("other"));
+        for at in made_up {
+            p.give_back(at);
+        }
+        p.give_back(a);
+        assert_eq!(p.name(b), Some("VLC"), "one still has it");
+        p.give_back(b);
+        p.give_back(long);
+        assert!(p.by_name.is_empty() && p.list.iter().all(|(n, _)| n.is_none()));
+        let again = p.take(Some("mpv"));
+        assert!(p.list.len() <= MAX_PLAYERS);
+        assert_eq!(p.name(again), Some("mpv"));
+    }
+
+    #[test]
+    fn only_those_connected_by_then_are_told_to_leave() {
+        let s = Sessions::new(10);
+        assert_eq!(s.disconnect("session-1"), 0);
+        let join = || s.register("session-1", &"/live".into(), &at(1));
+        let (a, b) = (join(), join());
+        let other = s.register("session-2", &"/live".into(), &at(1));
+        assert_eq!(s.disconnect("session-1"), 2);
+        let back = join();
+        assert!(a.is_cut() && b.is_cut() && !back.is_cut() && !other.is_cut());
+        // Again, before they have left.
+        assert_eq!(s.disconnect("session-1"), 3);
+        assert!(back.is_cut());
+        drop((a, b));
+        assert!(back.is_cut());
+        drop(back);
+        assert!(!other.any_cut(), "nobody left to wait for");
+        assert!(!join().is_cut());
+        assert_eq!(s.disconnect("session-1"), 0, "it has left");
+        assert!(s.lock().cuts.is_empty());
     }
 }

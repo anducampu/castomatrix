@@ -108,8 +108,10 @@ async fn run(path: PathBuf, cfg: Config) -> Result<()> {
     tracing::info!(mounts = cfg.mounts.len(), "config loaded");
     // Before anything else: an unhandled SIGHUP would end the process.
     let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(reload_on_sighup(path, reload_tx)?);
-    let server = cmx_server::Server::bind(cfg).await?;
+    tokio::spawn(reload_on_sighup(path.clone(), reload_tx)?);
+    let server = cmx_server::Server::bind(cfg)
+        .await?
+        .with_loader(move || load_checked(&path).map_err(|e| format!("{e:#}")));
     let shutdown = shutdown_signal()?;
     server.run_with_reload(shutdown, reload_rx).await;
     Ok(())
@@ -128,6 +130,14 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn load(path: &Path) -> Result<Config> {
     Config::load(path).with_context(|| format!("loading {}", path.display()))
+}
+
+/// The config for a reload: it has to be as good as one to start with.
+fn load_checked(path: &Path) -> Result<Config> {
+    let cfg = load(path)?;
+    let warnings = report_warnings(&cfg)?;
+    refuse_weak_passwords(&cfg, &warnings)?;
+    Ok(cfg)
 }
 
 /// Resolves on Ctrl+C (SIGINT) or SIGTERM (systemd stop, `docker stop`).
@@ -154,18 +164,13 @@ fn reload_on_sighup(
     Ok(async move {
         while hup.recv().await.is_some() {
             tracing::info!(config = %path.display(), "SIGHUP: reloading the config");
-            let cfg = match load(&path) {
+            let cfg = match load_checked(&path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
                     tracing::error!("reload refused, the running config stays: {e:#}");
                     continue;
                 }
             };
-            let checked = report_warnings(&cfg).and_then(|w| refuse_weak_passwords(&cfg, &w));
-            if let Err(e) = checked {
-                tracing::error!("reload refused, the running config stays: {e:#}");
-                continue;
-            }
             let (reply, answer) = tokio::sync::oneshot::channel();
             if tx
                 .send(cmx_server::ReloadRequest { config: cfg, reply })

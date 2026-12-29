@@ -26,6 +26,8 @@ use crate::mounts::MountRuntime;
 use crate::response;
 
 mod metadata;
+mod people;
+mod reload;
 mod show;
 mod tokens;
 
@@ -161,6 +163,9 @@ where
     answer(stream, head, body, &endpoint, &who, ctx).await
 }
 
+/// On the control socket, a copy of the state file.
+pub(crate) const BACKUP: &str = "/state";
+
 /// Answers a request that came through the control socket.
 pub(crate) async fn local<S>(
     stream: &mut S,
@@ -171,6 +176,10 @@ pub(crate) async fn local<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Only here, so it is no part of the API: whoever has the copy has the hash of every token.
+    if head.path == BACKUP && head.method == Method::Get {
+        return tokens::backup(head, ctx).await;
+    }
     let Some(endpoint) = Endpoint::find(&head.path) else {
         return error(head, 404, "Not Found", "not_found", "no such endpoint");
     };
@@ -271,6 +280,9 @@ where
         (Endpoint::Mounts, ..) => json(head, 200, "OK", &show::mounts(ctx)),
         (Endpoint::Mount(_), _, Some(m)) => json(head, 200, "OK", &show::mount(&m, ctx)),
         (Endpoint::Source(_), Method::Get | Method::Head, Some(m)) => show::source(head, &m),
+        (Endpoint::Source(_), _, Some(m)) => people::end_source(head, &m, who),
+        (Endpoint::Listeners(_), _, Some(m)) => people::list(head, &m, who, ctx).await,
+        (Endpoint::Listener(id), ..) => people::disconnect(head, id, who, ctx),
         (Endpoint::Metadata(_), _, Some(m)) => {
             metadata::apply_metadata(stream, head, body, &m, who.token().as_deref(), ctx).await
         }
@@ -281,13 +293,9 @@ where
             tokens::change(stream, head, body, id, who, ctx).await
         }
         (Endpoint::Token(id), ..) => tokens::revoke(head, id, who, ctx).await,
-        _ => error(
-            head,
-            501,
-            "Not Implemented",
-            "not_implemented",
-            "not in this version yet",
-        ),
+        (Endpoint::Reload, ..) => reload::reload(stream, head, body, who, ctx).await,
+        // Answered before this, or the endpoint has a mount and `mount` is there.
+        _ => error(head, 404, "Not Found", "not_found", "no such endpoint"),
     }
 }
 
@@ -489,4 +497,12 @@ fn challenge(head: &RequestHead, schemes: &str, detail: &str) -> Vec<u8> {
         &[("WWW-Authenticate", schemes)],
         &error_body("unauthorized", detail),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn check_config_knows_the_endpoints() {
+        assert_eq!(cmx_core::config::ENDPOINT_NAMES, cmx_api::NO_MOUNT_SUFFIX);
+    }
 }

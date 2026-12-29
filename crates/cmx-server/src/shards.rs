@@ -347,6 +347,7 @@ pub(crate) mod tests {
             head,
             mount: ctx.mounts.get(path).unwrap(),
             hsts: None,
+            https: false,
             ctx: Arc::clone(ctx),
         })
         .await

@@ -6,7 +6,7 @@
 //! [`group`], which does the same for many at once.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -25,6 +25,7 @@ use crate::metrics::Lane;
 use crate::mounts::{Announced, ListenerSlot, LiveInfo, MountRuntime};
 use crate::relays::{Relay, Relays};
 use crate::response::{self, IcyHeaders};
+use crate::sessions::{Joined, SessionGuard};
 use crate::sockopt::{ListenerTuning, Tune};
 use crate::wire::{Wire, write_all, write_all_vectored};
 
@@ -32,9 +33,7 @@ use crate::wire::{Wire, write_all, write_all_vectored};
 const MAX_BATCH: usize = 64;
 /// How long a listener may take to read what is left when its source has gone.
 const TAIL_WAIT: Duration = Duration::from_secs(5);
-/// A write that makes no progress for this long means the peer is gone.
-const WRITE_STALL: Duration = Duration::from_secs(15);
-/// `TCP_USER_TIMEOUT`: the kernel drops a peer that hasn't acknowledged data for this long.
+// `TCP_USER_TIMEOUT`: the kernel drops a peer that hasn't acknowledged data for this long.
 const USER_TIMEOUT: Duration = Duration::from_secs(20);
 /// Slow-client skips count towards `max_lag_skips` while each comes within this long of the
 /// previous one: a listener that "lags repeatedly" (spec) is cut, one with a rare hiccup is not.
@@ -56,6 +55,8 @@ pub(crate) enum End {
     WriteStalled,
     WriteError,
     MountRemoved,
+    /// Through the API.
+    Disconnected,
 }
 
 impl End {
@@ -71,6 +72,7 @@ impl End {
             Self::WriteStalled => "write stalled (peer gone?)",
             Self::WriteError => "write error",
             Self::MountRemoved => "mount removed",
+            Self::Disconnected => "disconnected by an operator",
         }
     }
 }
@@ -96,14 +98,16 @@ pub(crate) struct Playing<S> {
     max_lag_skips: u32,
     /// Slow-client skips within `LAG_WINDOW` of each other; a calm spell starts the count again.
     skips: u32,
-    last_skip: Option<Instant>,
+    /// [`seconds`], whole ones: this is memory per listener.
+    last_skip: u32,
     /// Distance from live is sampled at most once per second (`/metrics`).
     next_sample: Instant,
     /// Taken from the ring (before `cursor`) but not written yet, ready for the wire: goes out
     /// before anything else. Nearly always empty.
     unwritten: Vec<Bytes>,
     _slot: ListenerSlot,
-    _session: Option<crate::sessions::SessionGuard>,
+    /// Its place in the list of listeners, through which it can be told to leave.
+    session: SessionGuard,
 }
 
 impl<S> Playing<S> {
@@ -130,7 +134,7 @@ impl<S> Playing<S> {
             next_sample: self.next_sample,
             unwritten: self.unwritten,
             _slot: self._slot,
-            _session: self._session,
+            session: self.session,
         })
     }
 }
@@ -148,6 +152,7 @@ where
         head,
         mount,
         hsts,
+        https,
         ctx,
     } = request;
     let version = head.version;
@@ -273,23 +278,28 @@ where
         &response::http_date(std::time::SystemTime::now()),
         &extra,
     );
-    drop((head, start, cfg, config, hsts));
-    if write_all(&mut stream, head_bytes.as_bytes(), WRITE_STALL)
+    if head_only {
+        reply(&mut stream, head_bytes.as_bytes()).await;
+        return None;
+    }
+    let joined = Joined {
+        start_ms: on_requested.then_some(start_ms),
+        address: peer.address(),
+        player: head.header_str("user-agent"),
+        https,
+    };
+    let guard = ctx.sessions.register(&session, path, &joined);
+    drop((head, start, cfg, config, hsts, session));
+    if write_all(&mut stream, head_bytes.as_bytes(), &guard)
         .await
         .is_err()
     {
         return None;
     }
     drop(head_bytes);
-    if head_only {
-        reply(&mut stream, &[]).await;
-        return None;
-    }
-    let session_guard = on_requested.then(|| ctx.sessions.register(&session, path, start_ms));
-    drop(session);
     let mut sent: u64 = 0;
     if let Some(h) = &info.header {
-        if write_all(&mut stream, &h.bytes, WRITE_STALL).await.is_err() {
+        if write_all(&mut stream, &h.bytes, &guard).await.is_err() {
             return None;
         }
         sent += h.bytes.len() as u64;
@@ -312,7 +322,7 @@ where
         let mut wire = Vec::new();
         let to_write = on_the_wire(&mut out, &mut wire, icy.as_mut(), &playing_mount);
         let before = sent;
-        let written = write_all_vectored(&mut stream, to_write, WRITE_STALL, &mut sent).await;
+        let written = write_all_vectored(&mut stream, to_write, &guard, &mut sent).await;
         mount.metrics().add_egress(Lane::CONTROL, sent - before);
         if written.is_err() {
             return None;
@@ -332,11 +342,11 @@ where
         fallback_override,
         max_lag_skips,
         skips: 0,
-        last_skip: None,
+        last_skip: 0,
         next_sample: Instant::now() + SAMPLE_EVERY,
         unwritten: Vec::new(),
         _slot: slot,
-        _session: session_guard,
+        session: guard,
         mount,
     })
 }
@@ -393,7 +403,12 @@ where
 
 async fn close<S: Wire>(l: &mut Playing<S>, end: End) {
     log_end(l, end);
-    let _ = timeout(Duration::from_secs(1), l.stream.shutdown()).await;
+    let wait = match end {
+        // It may be one that takes nothing.
+        End::Disconnected => Duration::from_millis(300),
+        _ => Duration::from_secs(1),
+    };
+    let _ = timeout(wait, l.stream.shutdown()).await;
 }
 
 /// Until it ends, or is in step and can go on in a group.
@@ -409,7 +424,7 @@ where
         let before = l.sent;
         // Boxed: rare, and in place it would make every listener's future bigger.
         let written = Box::pin(async {
-            write_all_vectored(&mut l.stream, &mut rest, WRITE_STALL, &mut l.sent).await
+            write_all_vectored(&mut l.stream, &mut rest, &l.session, &mut l.sent).await
         })
         .await;
         drop(rest);
@@ -419,6 +434,9 @@ where
     }
 
     loop {
+        if l.session.is_cut() {
+            return End::Disconnected.into();
+        }
         // Up to date, nothing to look into, and the mount is there: nothing left to do alone.
         if reader.lag() == 0
             && reader.is_open()
@@ -440,7 +458,7 @@ where
         // a registration under a lock every listener shares, on every chunk (`BENCHMARKS.md`
         // 2026-11-23).
         let next = reader.next_with(|reader, open| {
-            if open && l.chain_changed.has_changed().unwrap_or(true) {
+            if open && (l.chain_changed.has_changed().unwrap_or(true) || l.session.is_cut()) {
                 return Some((Batch::Interrupted, Vec::new()));
             }
             if open && reader.lag() == 0 {
@@ -457,6 +475,9 @@ where
         let (batch, mut out) = next.await.unwrap_or((Batch::Closed, Vec::new()));
         match batch {
             Batch::Interrupted => {
+                if l.session.is_cut() {
+                    return End::Disconnected.into();
+                }
                 if l.chain_changed.has_changed().is_err() {
                     return End::MountRemoved.into();
                 }
@@ -483,6 +504,7 @@ where
                         &mut reader,
                         end,
                         l.icy.as_mut(),
+                        &l.session,
                         &mut l.sent,
                     ))
                     .await;
@@ -510,6 +532,7 @@ where
                             &mut reader,
                             u64::MAX,
                             l.icy.as_mut(),
+                            &l.session,
                             &mut l.sent,
                         ),
                     ))
@@ -550,8 +573,7 @@ where
                     let before = l.sent;
                     // Boxed: rare, and in place it would make every listener's future bigger.
                     let written = Box::pin(async {
-                        write_all_vectored(&mut l.stream, &mut first, WRITE_STALL, &mut l.sent)
-                            .await
+                        write_all_vectored(&mut l.stream, &mut first, &l.session, &mut l.sent).await
                     })
                     .await;
                     if let Err(end) = after_write(l, before, written, relays) {
@@ -579,7 +601,7 @@ where
                 let to_write = on_the_wire(&mut out, &mut wire, l.icy.as_mut(), &l.playing_mount);
                 let before = l.sent;
                 let written =
-                    write_all_vectored(&mut l.stream, to_write, WRITE_STALL, &mut l.sent).await;
+                    write_all_vectored(&mut l.stream, to_write, &l.session, &mut l.sent).await;
                 relays.put_buffer(out);
                 relays.put_buffer(wire);
                 if let Err(end) = after_write(l, before, written, relays) {
@@ -587,9 +609,9 @@ where
                 }
             }
             Batch::Lagged { skipped, resume_at } => {
-                let now = Instant::now();
+                let now = seconds();
                 l.skips = skip_count(l.skips, l.last_skip, now);
-                l.last_skip = Some(now);
+                l.last_skip = now;
                 l.mount.metrics().add_skip(relays.lane);
                 tracing::debug!(mount = %l.mount.path, peer = %l.peer, skipped, skips = l.skips, "slow listener skipped forward");
                 if l.skips > l.max_lag_skips {
@@ -602,7 +624,7 @@ where
                     && before < h.audio_start
                     && resume_at >= h.audio_start
                 {
-                    if write_all(&mut l.stream, &h.bytes, WRITE_STALL)
+                    if write_all(&mut l.stream, &h.bytes, &l.session)
                         .await
                         .is_err()
                     {
@@ -635,6 +657,8 @@ fn after_write<S>(
 fn write_error(e: &io::Error) -> End {
     match e.kind() {
         io::ErrorKind::TimedOut => End::WriteStalled,
+        // From `Patience`.
+        io::ErrorKind::ConnectionAborted => End::Disconnected,
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => End::ClientClosed,
         _ => End::WriteError,
     }
@@ -718,6 +742,7 @@ async fn send_tail<S: Wire>(
     reader: &mut RingReader,
     end: u64,
     mut icy: Option<&mut IcyCursor>,
+    session: &SessionGuard,
     sent: &mut u64,
 ) -> io::Result<()> {
     loop {
@@ -737,13 +762,20 @@ async fn send_tail<S: Wire>(
             }
             out = wire;
         }
-        write_all_vectored(stream, &mut out, WRITE_STALL, sent).await?;
+        write_all_vectored(stream, &mut out, session, sent).await?;
     }
 }
 
-/// The skip count after a skip at `now`, the previous one having been at `last`.
-fn skip_count(skips: u32, last: Option<Instant>, now: Instant) -> u32 {
-    let calm = last.is_some_and(|t| now.duration_since(t) > LAG_WINDOW);
+/// The time in seconds, from the first time this is asked.
+fn seconds() -> u32 {
+    static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let passed = Instant::now().saturating_duration_since(*BEGAN);
+    u32::try_from(passed.as_secs()).unwrap_or(u32::MAX)
+}
+
+/// The skip count after a skip at `now`, the previous one having been at `last` ([`seconds`]).
+fn skip_count(skips: u32, last: u32, now: u32) -> u32 {
+    let calm = u64::from(now.saturating_sub(last)) > LAG_WINDOW.as_secs();
     if calm { 1 } else { skips.saturating_add(1) }
 }
 
@@ -761,7 +793,7 @@ impl<S> Playing<S> {
     pub(crate) fn coming_with(mut self, unwritten: Vec<Bytes>, skips: u32) -> Self {
         self.unwritten = unwritten;
         self.skips = skips;
-        self.last_skip = Some(Instant::now());
+        self.last_skip = seconds();
         self
     }
 }
@@ -773,6 +805,7 @@ mod tests {
     use std::task::{Context, Poll};
 
     use super::*;
+    use crate::wire::LISTENER_STALL;
 
     /// A writer that accepts at most `max` bytes per call, to exercise partial writes.
     struct Trickle {
@@ -833,7 +866,7 @@ mod tests {
                 got: Vec::new(),
                 max,
             };
-            write_all_vectored(&mut w, &mut bufs, WRITE_STALL, &mut 0)
+            write_all_vectored(&mut w, &mut bufs, LISTENER_STALL, &mut 0)
                 .await
                 .unwrap();
             assert_eq!(w.got, expected, "max {max}");
@@ -842,15 +875,13 @@ mod tests {
 
     #[test]
     fn skips_count_only_close_together() {
-        let t0 = Instant::now();
-        let min = Duration::from_secs(60);
-        assert_eq!(skip_count(0, None, t0), 1);
-        assert_eq!(skip_count(1, Some(t0), t0 + min), 2);
-        assert_eq!(skip_count(2, Some(t0 + min), t0 + 2 * min), 3);
+        assert_eq!(skip_count(0, 0, 5000), 1);
+        assert_eq!(skip_count(1, 5000, 5060), 2);
+        assert_eq!(skip_count(2, 5060, 5120), 3);
         // A calm spell longer than the window starts again.
-        assert_eq!(skip_count(3, Some(t0), t0 + LAG_WINDOW + min), 1);
+        assert_eq!(skip_count(3, 5000, 5660), 1);
         assert_eq!(
-            skip_count(3, Some(t0), t0 + LAG_WINDOW),
+            skip_count(3, 5000, 5600),
             4,
             "the window's edge still counts"
         );
@@ -881,7 +912,7 @@ mod tests {
                     got: Vec::new(),
                     max,
                 };
-                write_all_vectored(&mut w, &mut bufs, WRITE_STALL, &mut 0)
+                write_all_vectored(&mut w, &mut bufs, LISTENER_STALL, &mut 0)
                     .await
                     .unwrap();
                 assert_eq!(w.got, want, "max {max}");

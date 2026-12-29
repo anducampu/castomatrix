@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cmx_auth::{NewToken, Role, Store, Tokens};
@@ -160,4 +161,46 @@ fn rounds(set: u64) -> usize {
     }
     let _ = std::fs::remove_dir_all(&dir);
     answered
+}
+
+/// Copies taken while tokens come and go are whole, and have every change answered before.
+#[test]
+fn a_backup_during_changes_has_every_answered_one() {
+    let dir = std::env::temp_dir().join(format!("cmx-auth-backup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tokens = Tokens::load(Store::open(&dir).unwrap()).unwrap();
+    let copies = dir.join("copy");
+    std::fs::create_dir(&copies).unwrap();
+    let (made, done) = (std::sync::Mutex::new(Vec::new()), AtomicBool::new(false));
+    let taken = std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..500 {
+                let (t, _) = tokens.create(new(), 1).unwrap();
+                made.lock().unwrap().push(t.id.clone());
+                if i % 3 == 0 {
+                    let id = made.lock().unwrap().remove(0);
+                    tokens.revoke(&id).unwrap();
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut taken = 0;
+        while !done.load(Ordering::Acquire) {
+            let before = made.lock().unwrap().clone();
+            let copy = tokens.backup().unwrap();
+            let after = made.lock().unwrap().clone();
+            let file = copies.join("state.redb");
+            std::fs::write(&file, copy).unwrap();
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
+            let copied = Tokens::load(Store::open(&copies).unwrap()).unwrap();
+            // Those that were there all the time.
+            for id in before.iter().filter(|id| after.contains(id)) {
+                assert!(copied.get(id).is_some(), "{id} is missing in copy {taken}");
+            }
+            taken += 1;
+        }
+        taken
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(taken >= 5, "too few copies to mean anything: {taken}");
 }

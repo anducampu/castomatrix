@@ -62,6 +62,7 @@ pub(crate) enum End {
     /// A reload removed the mount.
     MountRemoved,
     TokenRevoked,
+    ByOperator,
 }
 
 impl End {
@@ -85,6 +86,7 @@ impl End {
             Self::TakenOver => "replaced by a new source (takeover)",
             Self::MountRemoved => "the mount was removed by a config reload",
             Self::TokenRevoked => "its access token was revoked",
+            Self::ByOperator => "ended by an operator",
         }
     }
 }
@@ -440,6 +442,7 @@ impl Session {
                         Kicked::MountRemoved => End::MountRemoved,
                         Kicked::TakenOver => End::TakenOver,
                         Kicked::TokenRevoked => End::TokenRevoked,
+                        Kicked::ByOperator => End::ByOperator,
                     };
                 }
                 read = timeout(idle, stream.read_buf(pending)) => read,
