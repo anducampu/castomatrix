@@ -212,8 +212,7 @@ async fn errors_are_json() {
     let srv = start().await;
     for (path, code) in [
         ("/api/v1/mounts/nope/history", "unknown_mount"),
-        ("/api/v1/mounts/history", "not_found"),
-        ("/api/v1/mounts/live", "not_found"),
+        ("/api/v1/mount/live/history", "not_found"),
         ("/api/v2/mounts/live/history", "not_found"),
     ] {
         let (status, head, body) = get(srv.api, path).await;

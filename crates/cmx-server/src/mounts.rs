@@ -25,6 +25,7 @@ use cmx_core::ring::{self, RingHandle, RingLimits, RingStats, RingWriter};
 use cmx_meta::{Metadata, Origin};
 use tokio::sync::{Notify, watch};
 
+use crate::conn::Peer;
 use crate::logins::Secret;
 use crate::turn::Holder;
 
@@ -139,6 +140,8 @@ struct SourceState {
     taking: Option<Holder>,
     /// Who is connected (or was).
     holder: Holder,
+    /// Where it connected from.
+    from: Option<Peer>,
     /// When something last arrived from it.
     heard: tokio::time::Instant,
     /// The mount has a relay ([`RelayClaim`]). It takes over when an encoder leaves, so the mount
@@ -359,6 +362,13 @@ pub(crate) struct SourceSlot {
     replaced: Option<Holder>,
 }
 
+/// A connected source, for the API.
+pub(crate) struct OnAir {
+    pub(crate) holder: Holder,
+    pub(crate) from: Option<Peer>,
+    pub(crate) since: Option<SystemTime>,
+}
+
 /// Why a source did not get the mount.
 #[derive(Debug)]
 pub(crate) enum Busy {
@@ -421,6 +431,11 @@ impl SourceSlot {
     /// Whom this source replaced.
     pub(crate) fn replaced(&self) -> Option<&Holder> {
         self.replaced.as_ref()
+    }
+
+    /// Notes where the source connected from.
+    pub(crate) fn set_from(&self, peer: Peer) {
+        self.mount.lock_source().from = Some(peer);
     }
 
     /// Notes that something arrived from the source.
@@ -537,6 +552,7 @@ impl MountRuntime {
                 kick: None,
                 taking: None,
                 holder: Holder::Password,
+                from: None,
                 heard: tokio::time::Instant::now(),
                 has_relay: false,
                 titles_from: None,
@@ -581,6 +597,16 @@ impl MountRuntime {
         // The reload nudges every ring its listeners may be reading after this.
         self.chain_changed.send_modify(|n| *n = n.wrapping_add(1));
         tracing::info!(mount = %self.path, listeners = self.listeners(), "mount removed");
+    }
+
+    /// The connected source.
+    pub(crate) fn on_air(&self) -> Option<OnAir> {
+        let state = self.lock_source();
+        state.writer.is_none().then(|| OnAir {
+            holder: state.holder.clone(),
+            from: state.from,
+            since: state.started,
+        })
     }
 
     /// True if the connected source logged in with this access token.
@@ -684,6 +710,7 @@ impl MountRuntime {
         state.kick = Some(Arc::clone(&kick));
         let by_relay = matches!(holder, Holder::Relay);
         state.holder = holder;
+        state.from = None;
         state.heard = tokio::time::Instant::now();
         state.revoked = false;
         state.taking = None;

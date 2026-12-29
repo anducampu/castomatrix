@@ -449,13 +449,13 @@ async fn the_control_socket_says_what_is_wrong() {
         assert_eq!((status, answer["error"].as_str().unwrap()), expected);
     }
     assert_eq!(srv.control("GET", "/status-json.xsl", "").await.0, 404);
-    // Not on the network.
+    // Over the network, not without a token.
     let r = srv.http("GET /api/v1/tokens HTTP/1.1\r\n\r\n".into()).await;
-    assert_eq!(status(&r), 404);
+    assert_eq!(status(&r), 401);
     let r = srv
         .http("DELETE /api/v1/tokens/7KQ2M9XA HTTP/1.1\r\n\r\n".into())
         .await;
-    assert!(matches!(status(&r), 404 | 405), "{r}");
+    assert_eq!(status(&r), 401, "{r}");
 }
 
 /// A damaged state file: on air with the passwords, not ready, and well again after a reload.

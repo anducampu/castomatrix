@@ -136,6 +136,7 @@ pub(crate) async fn serve<S>(
             return reply(&mut stream, &r).await;
         }
     };
+    slot.set_from(peer);
     if let Some(replaced) = slot.replaced() {
         tracing::info!(mount = %path, %peer, source = %new, %replaced, "source took over from the connected one");
     }

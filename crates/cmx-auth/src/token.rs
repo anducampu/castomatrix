@@ -277,7 +277,19 @@ impl Token {
     /// Whether the role and the mounts allow this.
     pub fn allows(&self, permission: Permission<'_>) -> bool {
         use Permission::{Administer, Operate, Publish, SetMetadata, View};
-        let role = match permission {
+        let mount = match permission {
+            Publish(m) | SetMetadata(m) | Operate(m) => {
+                self.mounts.is_empty() || self.mounts.iter().any(|own| own == m)
+            }
+            View | Administer => true,
+        };
+        mount && self.role_allows(permission)
+    }
+
+    /// Whether the role allows this, on whatever mount.
+    pub fn role_allows(&self, permission: Permission<'_>) -> bool {
+        use Permission::{Administer, Operate, Publish, SetMetadata, View};
+        match permission {
             Publish(_) => matches!(self.role, Role::Admin | Role::Source),
             SetMetadata(_) => matches!(
                 self.role,
@@ -286,14 +298,7 @@ impl Token {
             Operate(_) => matches!(self.role, Role::Admin | Role::Operator),
             View => matches!(self.role, Role::Admin | Role::Operator | Role::Viewer),
             Administer => self.role == Role::Admin,
-        };
-        let mount = match permission {
-            Publish(m) | SetMetadata(m) | Operate(m) => {
-                self.mounts.is_empty() || self.mounts.iter().any(|own| own == m)
-            }
-            View | Administer => true,
-        };
-        role && mount
+        }
     }
 
     /// Which sources one with this token may replace.

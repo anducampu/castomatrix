@@ -78,6 +78,22 @@ impl Tokens {
         permission: Permission<'_>,
         now: u64,
     ) -> Result<Arc<Token>, Refused> {
+        let token = self.find(candidate, now)?;
+        if !token.allows(permission) {
+            return Err(Refused::NotAllowed);
+        }
+        token.set_used(now);
+        Ok(token)
+    }
+
+    /// The token that a client sent, if it is valid now, whatever it allows.
+    pub fn identify(&self, candidate: &[u8], now: u64) -> Result<Arc<Token>, Refused> {
+        let token = self.find(candidate, now)?;
+        token.set_used(now);
+        Ok(token)
+    }
+
+    fn find(&self, candidate: &[u8], now: u64) -> Result<Arc<Token>, Refused> {
         let presented = Presented::parse(candidate).ok_or(Refused::Unknown)?;
         let token = self.get(presented.id()).ok_or(Refused::Unknown)?;
         // First of all: only its holder may learn anything about it, even in the log.
@@ -87,10 +103,6 @@ impl Tokens {
         if token.is_expired(now) {
             return Err(Refused::Expired);
         }
-        if !token.allows(permission) {
-            return Err(Refused::NotAllowed);
-        }
-        token.set_used(now);
         Ok(token)
     }
 

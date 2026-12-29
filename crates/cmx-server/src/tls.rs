@@ -203,6 +203,12 @@ impl Tls {
         *known = now;
     }
 
+    /// Why the files of this certificate are not in use, if there is something wrong with them.
+    pub(crate) fn fault(&self, cert: &std::path::Path) -> Option<String> {
+        let faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
+        faults.get(cert).cloned()
+    }
+
     /// Times that changed files could not be used, for `/metrics`.
     pub(crate) fn failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)

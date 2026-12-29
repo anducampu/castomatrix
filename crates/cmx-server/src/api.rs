@@ -1,133 +1,296 @@
-//! `/api/v1/...` (spec "Metadata"): JSON answers in metadata format v1.
+//! `/api/v1/...` (spec "Operations and observability"): who may ask, and which answer it is.
 //!
-//! - `GET /api/v1/mounts/{mount}/history`: the mount's last 50 events, oldest first
-//!   (`{"v":1,"mount":"/live","events":[...]}`, schema `docs/schema/metadata-v1.json`
-//!   `$defs/history`). `{mount}` is the mount path without its leading `/`.
-//! - `POST /api/v1/mounts/{mount}/metadata` (spec "Sending metadata"): a JSON update
-//!   (`docs/schema/metadata-post-v1.json`) with an access token for the
-//!   mount, or its source or metadata password, as a Bearer token or Basic auth. Answers `200 {"seq": N}`, `202` for a `delay_ms` update, or a
-//!   JSON error.
+//! The endpoints and what each needs are in [`cmx_api::Endpoint`]. Two ways lead here:
+//! - [`serve`], over the network: with an access token as a `Bearer` token, and over HTTPS only
+//!   ([`is_private`]). Titles are the exception ([`metadata`]).
+//! - [`local`], through the control socket: whoever may use that may do everything.
 //!
-//! No mount is private in v0.1; once listener auth lands (v0.2) private mounts need the
-//! stream's credential here too.
+//! `Bearer` only: a browser would send a `Basic` login by itself, also for another web site.
+
+use std::sync::Arc;
 
 use bytes::BytesMut;
-use cmx_auth::Permission;
+use cmx_api::{Endpoint, Need};
+use cmx_auth::{Permission, Token};
 use cmx_icy::auth::parse_basic;
 use cmx_icy::request::{Method, RequestHead};
-use cmx_meta::json::{PostError, PostV1};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
+use crate::access::Identity;
 use crate::conn::{Ctx, Peer};
-use crate::logins::{Login, Logins};
 use crate::metrics::AuthKind;
 use crate::mounts::MountRuntime;
 use crate::response;
 
-#[derive(Serialize)]
-struct History<'a> {
-    v: u32,
-    mount: &'a str,
-    events: Vec<cmx_meta::json::EventV1<'a>>,
+mod metadata;
+mod show;
+mod tokens;
+
+/// Who asks.
+#[derive(Debug, Clone)]
+enum Who {
+    /// Root or the server's user, through the control socket.
+    Local,
+    Token(Arc<Token>),
 }
 
-/// Answers a request routed to `/api/...`.
-pub(crate) fn serve(head: &RequestHead, path: &str, ctx: &Ctx) -> Vec<u8> {
-    let answer = answer(head, path, ctx);
+impl Who {
+    fn may(&self, permission: Permission<'_>) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Token(t) => t.allows(permission),
+        }
+    }
+}
+
+/// For the log.
+impl std::fmt::Display for Who {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Local => "local",
+            Self::Token(t) => &t.id,
+        })
+    }
+}
+
+/// True if nobody on the way can read what this client sends: HTTPS, or the client is on this
+/// machine. A proxy on this machine that isn't in `trusted_proxies` gives itself away by the
+/// headers it adds: its client may be anywhere.
+pub(crate) fn is_private(https: bool, from: Peer, head: &RequestHead) -> bool {
+    const PROXIED: [&str; 5] = [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "cf-connecting-ip",
+    ];
+    let here = match from {
+        Peer::Tcp(a) => a.ip().to_canonical().is_loopback(),
+        Peer::Unix => true,
+        Peer::Forwarded { .. } => false,
+    };
+    https || here && PROXIED.iter().all(|h| head.header(h).is_none())
+}
+
+/// Answers a request that came over the network. `private`: see [`is_private`].
+pub(crate) async fn serve<S>(
+    stream: &mut S,
+    peer: Peer,
+    head: &RequestHead,
+    body: BytesMut,
+    private: bool,
+    ctx: &Arc<Ctx>,
+) -> Vec<u8>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let answer = network(stream, peer, head, body, private, ctx).await;
     if head.method == Method::Head {
         return response::head_of(answer);
     }
     answer
 }
 
-fn answer(head: &RequestHead, path: &str, ctx: &Ctx) -> Vec<u8> {
-    let version = head.version;
-    let rest = path.strip_prefix("/api/v1/mounts/");
-    if let Some(id) = rest.and_then(|r| r.strip_suffix("/history")) {
-        let Some(mount) = find(id, ctx) else {
-            return error(head, 404, "Not Found", "unknown_mount", "no such mount");
-        };
-        let origins = &mount.config().settings.cors_origins;
-        if head.method == Method::Options {
-            return crate::cors::preflight(version, head, origins);
+async fn network<S>(
+    stream: &mut S,
+    peer: Peer,
+    head: &RequestHead,
+    body: BytesMut,
+    private: bool,
+    ctx: &Arc<Ctx>,
+) -> Vec<u8>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(endpoint) = Endpoint::find(&head.path) else {
+        return error(head, 404, "Not Found", "not_found", "no such endpoint");
+    };
+    let need = match endpoint.need(head.method) {
+        Some(need) => need,
+        None if matches!(endpoint, Endpoint::History(_)) && head.method == Method::Options => {
+            Need::Nothing
         }
-        if !matches!(head.method, Method::Get | Method::Head) {
-            return response::with_type(
-                version,
-                405,
-                "Method Not Allowed",
-                JSON,
-                &[("Allow", "GET, HEAD, OPTIONS")],
-                &error_body("method_not_allowed", "use GET"),
-            );
+        None => return wrong_method(head, &endpoint),
+    };
+    let who = match need {
+        Need::Nothing => return public(head, &endpoint, ctx),
+        Need::Titles => {
+            return match endpoint.mount().and_then(|m| ctx.mounts.get(m)) {
+                Some(m) => metadata::post_metadata(stream, peer, head, body, &m, ctx).await,
+                None => unknown_mount(head),
+            };
         }
-        let cors = crate::cors::Cors::of(head, origins);
-        let mut extra = Vec::new();
-        if let Some(a) = cors.allow {
-            extra.push(("Access-Control-Allow-Origin", a));
+        Need::View | Need::Operate | Need::Administer => {
+            match login(head, peer, need, &endpoint, private, ctx) {
+                Ok(token) => Who::Token(token),
+                Err(answer) => return answer,
+            }
         }
-        if cors.vary {
-            extra.push(("Vary", "Origin"));
-        }
-        return response::with_type(version, 200, "OK", JSON, &extra, &history(&mount));
-    }
-    if let Some(id) = rest.and_then(|r| r.strip_suffix("/metadata")) {
-        if find(id, ctx).is_none() {
-            return error(head, 404, "Not Found", "unknown_mount", "no such mount");
-        }
-        // POST is handled by `post_metadata`; OPTIONS has no CORS here (not for browsers).
-        return response::with_type(
-            version,
-            405,
-            "Method Not Allowed",
-            JSON,
-            &[("Allow", "POST")],
-            &error_body("method_not_allowed", "use POST"),
-        );
-    }
-    error(head, 404, "Not Found", "not_found", "no such endpoint")
+    };
+    answer(stream, head, body, &endpoint, &who, ctx).await
 }
 
+/// Answers a request that came through the control socket.
+pub(crate) async fn local<S>(
+    stream: &mut S,
+    head: &RequestHead,
+    body: BytesMut,
+    ctx: &Arc<Ctx>,
+) -> Vec<u8>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(endpoint) = Endpoint::find(&head.path) else {
+        return error(head, 404, "Not Found", "not_found", "no such endpoint");
+    };
+    let answer = match endpoint.need(head.method) {
+        Some(Need::Nothing) => public(head, &endpoint, ctx),
+        Some(_) => answer(stream, head, body, &endpoint, &Who::Local, ctx).await,
+        None => wrong_method(head, &endpoint),
+    };
+    if head.method == Method::Head {
+        return response::head_of(answer);
+    }
+    answer
+}
+
+/// The token of a request, if it is valid and allows `need`.
+fn login(
+    head: &RequestHead,
+    peer: Peer,
+    need: Need,
+    endpoint: &Endpoint<'_>,
+    private: bool,
+    ctx: &Ctx,
+) -> Result<Arc<Token>, Vec<u8>> {
+    if ctx.cfg().api.require_tls && !private {
+        let detail = "access tokens must not travel unencrypted: use https://, or see [api] require_tls. If a token was sent just now, revoke it";
+        return Err(error(head, 403, "Forbidden", "https_required", detail));
+    }
+    if let Err(left) = ctx.lockout.check(peer) {
+        tracing::debug!(%peer, "API refused: address locked out");
+        return Err(crate::lockout::too_many(head.version, left));
+    }
+    let Some(candidate) = bearer(head) else {
+        let detail = "send an access token: Authorization: Bearer cmxt_...";
+        return Err(challenge(head, BEARER, detail));
+    };
+    let token = match crate::access::identify(ctx, candidate) {
+        Identity::Known(token) => token,
+        Identity::Unusable => return Err(crate::logins::busy(head.version)),
+        Identity::Refused => {
+            ctx.lockout.failed(peer);
+            ctx.metrics.auth_failed(AuthKind::Api);
+            return Err(challenge(head, BEARER, "not a valid access token"));
+        }
+    };
+    // A valid token is no guess, so what it may not do doesn't count towards the lockout.
+    let permission = need.permission(endpoint.mount().unwrap_or_default());
+    if permission.is_some_and(|p| token.role_allows(p)) {
+        return Ok(token);
+    }
+    tracing::info!(token = %token.id, role = %token.role, %peer, "API refused: the role does not allow it");
+    let detail = format!(
+        "this needs the role {}; the token has the role {}",
+        need.role(),
+        token.role
+    );
+    Err(error(head, 403, "Forbidden", "forbidden", &detail))
+}
+
+/// What nobody needs a login for.
+fn public(head: &RequestHead, endpoint: &Endpoint<'_>, ctx: &Ctx) -> Vec<u8> {
+    match endpoint {
+        Endpoint::Description => json(head, 200, "OK", cmx_api::OPENAPI),
+        Endpoint::History(m) => match ctx.mounts.get(m) {
+            Some(m) => metadata::history_answer(head, &m),
+            None => unknown_mount(head),
+        },
+        _ => error(head, 404, "Not Found", "not_found", "no such endpoint"),
+    }
+}
+
+/// What a client gets that has the role for it. Whether its token is also good for the mount is
+/// checked here.
+async fn answer<S>(
+    stream: &mut S,
+    head: &RequestHead,
+    body: BytesMut,
+    endpoint: &Endpoint<'_>,
+    who: &Who,
+    ctx: &Arc<Ctx>,
+) -> Vec<u8>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mount = match endpoint.mount() {
+        None => None,
+        Some(path) => {
+            let permission = endpoint.need(head.method).and_then(|n| n.permission(path));
+            let allowed = permission.is_some_and(|p| who.may(p));
+            // Not told apart: a token doesn't learn what else there is.
+            match ctx.mounts.get(path).filter(|_| allowed) {
+                Some(m) => Some(m),
+                None => return unknown_mount(head),
+            }
+        }
+    };
+    match (endpoint, head.method, mount) {
+        (Endpoint::Server, ..) => ok(head, &show::server(&ctx.cfg(), ctx)),
+        (Endpoint::Mounts, ..) => json(head, 200, "OK", &show::mounts(ctx)),
+        (Endpoint::Mount(_), _, Some(m)) => json(head, 200, "OK", &show::mount(&m, ctx)),
+        (Endpoint::Source(_), Method::Get | Method::Head, Some(m)) => show::source(head, &m),
+        (Endpoint::Metadata(_), _, Some(m)) => {
+            metadata::apply_metadata(stream, head, body, &m, ctx).await
+        }
+        (Endpoint::Certificates, ..) => ok(head, &show::certificates(ctx)),
+        (Endpoint::Tokens, Method::Post, _) => tokens::create(stream, head, body, who, ctx).await,
+        (Endpoint::Tokens, ..) => tokens::list(head, ctx),
+        (Endpoint::Token(id), Method::Patch, _) => {
+            tokens::change(stream, head, body, id, who, ctx).await
+        }
+        (Endpoint::Token(id), ..) => tokens::revoke(head, id, who, ctx).await,
+        _ => error(
+            head,
+            501,
+            "Not Implemented",
+            "not_implemented",
+            "not in this version yet",
+        ),
+    }
+}
+
+const BEARER: &str = "Bearer realm=\"Castomatrix\"";
 const JSON: &str = "application/json; charset=utf-8";
 
 /// The mount whose history `path` is.
-pub(crate) fn history_mount(path: &str, ctx: &Ctx) -> Option<std::sync::Arc<MountRuntime>> {
-    let id = path
-        .strip_prefix("/api/v1/mounts/")?
-        .strip_suffix("/history")?;
-    find(id, ctx)
-}
-
-/// The mount whose path is `/` + `id`.
-fn find(id: &str, ctx: &Ctx) -> Option<std::sync::Arc<MountRuntime>> {
-    if id.is_empty() {
-        return None;
+pub(crate) fn history_mount(path: &str, ctx: &Ctx) -> Option<Arc<MountRuntime>> {
+    match Endpoint::find(path)? {
+        Endpoint::History(m) => ctx.mounts.get(m),
+        _ => None,
     }
-    ctx.mounts.get(&format!("/{id}"))
 }
 
-fn history(mount: &MountRuntime) -> String {
-    let events = mount.history();
-    let at: Vec<String> = events.iter().map(|e| e.at_rfc3339()).collect();
-    let path = &*mount.path;
-    let doc = History {
-        v: cmx_meta::json::VERSION,
-        mount: path,
-        events: events
-            .iter()
-            .zip(&at)
-            .map(|(e, at)| e.event_v1(path, at))
-            .collect(),
-    };
-    // Strings and integers only: can't fail. An empty list rather than a panic if it did.
-    serde_json::to_string(&doc).unwrap_or_else(|_| {
-        format!(
-            "{{\"v\":1,\"mount\":{},\"events\":[]}}",
-            serde_json::Value::from(path)
-        )
-    })
+fn unknown_mount(head: &RequestHead) -> Vec<u8> {
+    error(head, 404, "Not Found", "unknown_mount", "no such mount")
+}
+
+fn wrong_method(head: &RequestHead, endpoint: &Endpoint<'_>) -> Vec<u8> {
+    let mut allow = endpoint.allow();
+    if matches!(endpoint, Endpoint::History(_)) {
+        allow += ", OPTIONS";
+    }
+    response::with_type(
+        head.version,
+        405,
+        "Method Not Allowed",
+        JSON,
+        &[("Allow", &allow)],
+        &error_body("method_not_allowed", &format!("use {allow}")),
+    )
 }
 
 pub(crate) fn json(head: &RequestHead, status: u16, reason: &str, body: &str) -> Vec<u8> {
@@ -159,130 +322,60 @@ pub(crate) fn error(
     json(head, status, reason, &error_body(code, detail))
 }
 
-/// Largest accepted body (spec "Sending metadata": 16 KiB).
-pub(crate) const MAX_BODY: usize = 16 * 1024;
-
-/// The mount of `/api/v1/mounts/{mount}/metadata`, if `path` has that form.
-pub(crate) fn metadata_post_mount(path: &str) -> Option<&str> {
-    path.strip_prefix("/api/v1/mounts/")
-        .and_then(|r| r.strip_suffix("/metadata"))
+/// `200` with `body` as JSON.
+fn ok(head: &RequestHead, body: &impl Serialize) -> Vec<u8> {
+    done(head, 200, "OK", body)
 }
 
-/// The password a request carries: `Authorization: Bearer <token>` or Basic (any user name).
-/// Never logged.
-fn credential(head: &RequestHead) -> Option<Vec<u8>> {
-    let value = head.header("authorization")?;
-    if let Some(basic) = parse_basic(value) {
-        return Some(basic.password);
+fn done(head: &RequestHead, status: u16, reason: &str, body: &impl Serialize) -> Vec<u8> {
+    match serde_json::to_string(body) {
+        Ok(body) => json(head, status, reason, &body),
+        Err(_) => error(head, 500, "Internal Server Error", "failed", "failed"),
     }
-    let value = value.trim_ascii();
-    let space = value.iter().position(|&b| b == b' ')?;
-    let (scheme, token) = value.split_at(space);
-    let token = token.trim_ascii();
-    (scheme.eq_ignore_ascii_case(b"bearer") && !token.is_empty()).then(|| token.to_vec())
 }
 
-#[derive(Serialize)]
-struct Applied {
-    seq: u64,
-    media_time_ms: u64,
-}
+/// Largest accepted body (spec "Sending metadata": 16 KiB).
+const MAX_BODY: usize = 16 * 1024;
 
-#[derive(Serialize)]
-struct Scheduled {
-    scheduled: bool,
-    delay_ms: u64,
-    /// Where the change should land: the mount clock now plus `delay_ms` (it is applied on a
-    /// wall-clock timer, the same for a live source).
-    media_time_ms: u64,
-}
-
-fn millis(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Handles `POST /api/v1/mounts/{mount}/metadata`. `buf` holds body bytes read with the head.
-pub(crate) async fn post_metadata<S>(
+/// Reads the body. `None`: the request has none. The error is the answer.
+async fn read_body<S>(
     stream: &mut S,
-    peer: Peer,
     head: &RequestHead,
     mut buf: BytesMut,
-    id: &str,
     ctx: &Ctx,
-) -> Vec<u8>
+) -> Result<Option<BytesMut>, Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Err(left) = ctx.lockout.check(peer) {
-        tracing::debug!(%peer, "metadata API refused: address locked out");
-        return crate::lockout::too_many(head.version, left);
-    }
-    let Some(mount) = find(id, ctx) else {
-        return error(head, 404, "Not Found", "unknown_mount", "no such mount");
-    };
-    let path = &*mount.path;
-    let Some(password) = credential(head) else {
-        return unauthorized(head, "credentials required");
-    };
-    let secrets: Vec<_> = [mount.source_password(), mount.metadata_password()]
-        .into_iter()
-        .flatten()
-        .collect();
-    let may = Permission::SetMetadata(path);
-    let (login, _) = Logins::check(ctx, peer, AuthKind::Api, &secrets, &password, may).await;
-    match login {
-        Login::LockedOut(left) => return crate::lockout::too_many(head.version, left),
-        Login::Busy => return crate::logins::busy(head.version),
-        Login::Ok | Login::Wrong => {}
-    }
-    if login != Login::Ok {
-        tracing::info!(mount = %path, %peer, "metadata API refused: bad credentials");
-        return unauthorized(head, "wrong credentials");
-    }
-
-    let json_type = head.header_str("content-type").is_some_and(|t| {
-        t.split(';')
-            .next()
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
-    });
-    if !json_type {
-        return error(
-            head,
-            415,
-            "Unsupported Media Type",
-            "unsupported_media_type",
-            "send Content-Type: application/json",
-        );
-    }
     if head.header("transfer-encoding").is_some() {
-        return error(
+        return Err(error(
             head,
             411,
             "Length Required",
             "length_required",
             "send Content-Length, not chunked",
-        );
+        ));
     }
-    let Some(len) = head
-        .header_str("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-    else {
-        return error(
+    let Some(len) = head.header_str("content-length") else {
+        return Ok(None);
+    };
+    let Ok(len) = len.parse::<usize>() else {
+        return Err(error(
             head,
             411,
             "Length Required",
             "length_required",
             "send Content-Length",
-        );
+        ));
     };
     if len > MAX_BODY {
-        return error(
+        return Err(error(
             head,
             413,
             "Content Too Large",
             "too_large",
             "the body is limited to 16 KiB",
-        );
+        ));
     }
     if head
         .header_str("expect")
@@ -290,7 +383,7 @@ where
     {
         let cont = format!("{} 100 Continue\r\n\r\n", head.version.as_str());
         if stream.write_all(cont.as_bytes()).await.is_err() || stream.flush().await.is_err() {
-            return Vec::new();
+            return Err(Vec::new());
         }
     }
     let limit = ctx.cfg().limits.header_timeout.as_std();
@@ -304,77 +397,68 @@ where
     })
     .await;
     if !matches!(read, Ok(Ok(()))) {
-        return error(
+        return Err(error(
             head,
             400,
             "Bad Request",
             "incomplete_body",
             "the body ended early or took too long",
-        );
+        ));
     }
-    // Bytes after the body (pipelining) are ignored: the connection closes after the answer.
-    let (metadata, delay_ms) = match PostV1::parse(&buf[..len]) {
-        Ok(v) => v,
-        Err(PostError::Json(d)) => return error(head, 400, "Bad Request", "invalid_json", &d),
-        Err(PostError::Field(d)) => return error(head, 400, "Bad Request", "invalid_field", &d),
-    };
-    // A connected source is enough, even before its codec is known (see admin.rs).
-    if !mount.is_source_connected() {
-        return error(
-            head,
-            409,
-            "Conflict",
-            "no_source",
-            "the mount has no source connected",
-        );
-    }
-    let title = metadata.display_title();
-    if delay_ms > 0 {
-        mount.schedule_metadata(metadata, std::time::Duration::from_millis(delay_ms));
-        tracing::info!(mount = %path, delay_ms, %title, "metadata scheduled (api)");
-        let body = serde_json::to_string(&Scheduled {
-            scheduled: true,
-            delay_ms,
-            media_time_ms: millis(mount.ring().stats().media_time).saturating_add(delay_ms),
-        })
-        .unwrap_or_default();
-        return json(head, 202, "Accepted", &body);
-    }
-    match mount.try_update_metadata(metadata) {
-        Ok((seq, media_time)) => {
-            tracing::info!(mount = %path, seq, %title, "metadata updated (api)");
-            let media_time_ms = millis(media_time);
-            let body = serde_json::to_string(&Applied { seq, media_time_ms }).unwrap_or_default();
-            json(head, 200, "OK", &body)
-        }
-        Err(wait) => {
-            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-            let detail = format!(
-                "metadata_rate_limit allows one update per {}; retry after {secs} s",
-                mount.config().settings.metadata_rate_limit
-            );
-            response::with_type(
-                head.version,
-                429,
-                "Too Many Requests",
-                JSON,
-                &[("Retry-After", &secs.to_string())],
-                &error_body("rate_limited", &detail),
-            )
-        }
-    }
+    buf.truncate(len);
+    Ok(Some(buf))
 }
 
+/// Reads the body as JSON; an empty one is `None`.
+async fn read_json<S, T>(
+    stream: &mut S,
+    head: &RequestHead,
+    buf: BytesMut,
+    ctx: &Ctx,
+) -> Result<Option<T>, Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: DeserializeOwned,
+{
+    let body = read_body(stream, head, buf, ctx).await?;
+    let Some(body) = body.filter(|b| !b.is_empty()) else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|e| error(head, 400, "Bad Request", "invalid_json", &e.to_string()))
+}
+
+/// `Authorization: Bearer <token>`. Never logged.
+fn bearer(head: &RequestHead) -> Option<&[u8]> {
+    let value = head.header("authorization")?.trim_ascii();
+    let space = value.iter().position(|&b| b == b' ')?;
+    let (scheme, token) = value.split_at(space);
+    let token = token.trim_ascii();
+    (scheme.eq_ignore_ascii_case(b"bearer") && !token.is_empty()).then_some(token)
+}
+
+/// The password for a mount's titles: a `Bearer` token or Basic (any user name). Never logged.
+fn credential(head: &RequestHead) -> Option<Vec<u8>> {
+    if let Some(basic) = head.header("authorization").and_then(parse_basic) {
+        return Some(basic.password);
+    }
+    bearer(head).map(<[u8]>::to_vec)
+}
+
+/// For the endpoints that also take a password.
 fn unauthorized(head: &RequestHead, detail: &str) -> Vec<u8> {
+    let schemes = "Bearer realm=\"Castomatrix\", Basic realm=\"Castomatrix\"";
+    challenge(head, schemes, detail)
+}
+
+fn challenge(head: &RequestHead, schemes: &str, detail: &str) -> Vec<u8> {
     response::with_type(
         head.version,
         401,
         "Unauthorized",
         JSON,
-        &[(
-            "WWW-Authenticate",
-            "Bearer realm=\"Castomatrix\", Basic realm=\"Castomatrix\"",
-        )],
+        &[("WWW-Authenticate", schemes)],
         &error_body("unauthorized", detail),
     )
 }

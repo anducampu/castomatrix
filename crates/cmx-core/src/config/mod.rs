@@ -115,6 +115,9 @@ pub struct Config {
     pub server: ServerConfig,
     /// `[limits]`: connection counts, timeouts, auth lockout.
     pub limits: Limits,
+    /// `[api]`: the REST API.
+    #[serde(skip_serializing_if = "ApiConfig::is_default")]
+    pub api: ApiConfig,
     /// `[tls]`: certificates, for the listeners with `tls`.
     #[serde(skip_serializing_if = "TlsConfig::is_default")]
     pub tls: TlsConfig,
@@ -168,6 +171,32 @@ pub struct ServerConfig {
     /// only. Unset: [`default_workers`]. One more thread does everything else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<usize>,
+}
+
+/// `[api]`: the REST API (docs/SPEC.md "Operations and observability").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiConfig {
+    /// Refuse access tokens that come over plain HTTP, except from this machine or through a trusted
+    /// proxy whose client used HTTPS. Not for the metadata endpoints.
+    #[serde(default = "yes")]
+    pub require_tls: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self { require_tls: true }
+    }
+}
+
+impl ApiConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// `[limits]`: global limits and timeouts.
@@ -556,6 +585,8 @@ struct RawConfig {
     #[serde(default)]
     limits: Limits,
     #[serde(default)]
+    api: ApiConfig,
+    #[serde(default)]
     tls: TlsConfig,
     #[serde(default)]
     listen: Vec<ListenConfig>,
@@ -732,6 +763,7 @@ impl Config {
         let config = Self {
             server: raw.server,
             limits,
+            api: raw.api,
             tls,
             listen,
             mounts,

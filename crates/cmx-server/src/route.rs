@@ -51,7 +51,6 @@ fn allow_header(methods: &[Method]) -> &'static str {
         [Method::Get, Method::Head] => "GET, HEAD",
         [Method::Get, Method::Head, Method::Options] => "GET, HEAD, OPTIONS",
         [Method::Get, Method::Post] => "GET, POST",
-        [Method::Get, Method::Head, Method::Post, Method::Options] => "GET, HEAD, POST, OPTIONS",
         [Method::Get] => "GET",
         [Method::Put, Method::Source] => "PUT, SOURCE",
         [Method::Put, Method::Source, Method::Options] => "PUT, SOURCE, OPTIONS",
@@ -103,13 +102,13 @@ pub fn route(
         let metadata_post = method == Method::Post
             && path.starts_with("/api/v1/mounts/")
             && path.ends_with("/metadata");
-        return check(
-            has(Role::Api) || (has(Role::Sources) && metadata_post),
-            &[Method::Get, Method::Head, Method::Post, Method::Options],
-            Route::Api {
-                path: path.to_owned(),
-            },
-        );
+        if !(has(Role::Api) || has(Role::Sources) && metadata_post) {
+            return Err(RouteError::NotFound);
+        }
+        // Which methods an endpoint has is in `cmx-api`.
+        return Ok(Route::Api {
+            path: path.to_owned(),
+        });
     }
     if let Some(mount) = cfg.mount(path) {
         let mount = mount.path.clone();

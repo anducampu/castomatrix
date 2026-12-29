@@ -447,6 +447,7 @@ dependencies = [
  "aws-lc-rs",
  "boon",
  "bytes",
+ "cmx-api",
  "cmx-auth",
  "cmx-codec",
  "cmx-core",

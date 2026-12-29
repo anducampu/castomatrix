@@ -117,6 +117,32 @@ fn is_missing(file: &Path) -> bool {
     std::fs::symlink_metadata(file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Whose token it is.
+pub(crate) enum Identity {
+    Known(Arc<Token>),
+    Refused,
+    /// The state file can't be used, so nobody can say.
+    Unusable,
+}
+
+/// Finds out whose token `candidate` is, whatever it allows.
+pub(crate) fn identify(ctx: &Ctx, candidate: &[u8]) -> Identity {
+    let tokens = match ctx.access.state() {
+        State::On(tokens) => tokens,
+        State::Off(_) => return Identity::Refused,
+        State::Unusable(_) => return Identity::Unusable,
+    };
+    match tokens.identify(candidate, unix_now()) {
+        Ok(token) => Identity::Known(token),
+        Err(why) => {
+            // Without the ID only if it hasn't one: it could be a password.
+            let id = Presented::parse(candidate).map_or("-", |p| p.id());
+            tracing::info!(token = id, reason = %why, "token refused");
+            Identity::Refused
+        }
+    }
+}
+
 /// Checks `candidate` if it has the form of a token. `None`: it is a password.
 pub(crate) fn check(ctx: &Ctx, candidate: &[u8], permission: Permission<'_>) -> Option<Answer> {
     let id = Presented::parse(candidate)?.id();
@@ -151,6 +177,7 @@ pub(crate) async fn revoke(
     ctx: &Ctx,
     tokens: Arc<Tokens>,
     id: &str,
+    by: &(dyn std::fmt::Display + Sync),
 ) -> Result<Vec<String>, ChangeError> {
     let owned = id.to_owned();
     let result = tokio::task::spawn_blocking(move || tokens.revoke(&owned))
@@ -166,6 +193,6 @@ pub(crate) async fn revoke(
             ended.push(mount.path.to_string());
         }
     }
-    tracing::info!(token = id, sources = ended.len(), "token revoked");
+    tracing::info!(token = id, sources = ended.len(), %by, "token revoked");
     result.map(|_| ended)
 }

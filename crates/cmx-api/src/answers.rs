@@ -24,13 +24,7 @@ pub struct Server<'a> {
     pub egress_bytes: u64,
 }
 
-/// `GET /mounts`
-#[derive(Debug, Serialize)]
-pub struct Mounts<'a, E> {
-    pub mounts: Vec<Mount<'a, E>>,
-}
-
-/// `GET /mounts/{mount}`. `E`: a metadata event.
+/// `GET /mounts/{mount}`, and each of `GET /mounts`. `E`: a metadata event.
 #[derive(Debug, Serialize)]
 pub struct Mount<'a, E> {
     pub mount: &'a str,

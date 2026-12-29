@@ -83,6 +83,17 @@ pub(crate) enum Peer {
     },
 }
 
+impl Peer {
+    /// The client's address; `None`: a Unix socket.
+    pub(crate) fn address(self) -> Option<std::net::IpAddr> {
+        match self {
+            Self::Tcp(a) => Some(a.ip().to_canonical()),
+            Self::Unix => None,
+            Self::Forwarded { client, .. } => Some(client.to_canonical()),
+        }
+    }
+}
+
 impl std::fmt::Display for Peer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -524,28 +535,21 @@ where
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }
-        Ok(Route::Api { path }) if head.method == Method::Post => {
-            let r = match crate::api::metadata_post_mount(&path) {
-                Some(id) => {
-                    Box::pin(crate::api::post_metadata(
-                        &mut stream,
-                        peer,
-                        &head,
-                        buf,
-                        id,
-                        &ctx,
-                    ))
-                    .await
-                }
-                None => crate::api::serve(&head, &path, &ctx),
-            };
+        Ok(Route::Api { .. }) => {
+            let private = crate::api::is_private(https, proxy_peer, &head);
+            let r = Box::pin(crate::api::serve(
+                &mut stream,
+                peer,
+                &head,
+                buf,
+                private,
+                &ctx,
+            ))
+            .await;
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
-            crate::wire::drain(&mut stream).await;
-            return None;
-        }
-        Ok(Route::Api { path }) => {
-            let r = crate::api::serve(&head, &path, &ctx);
-            reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
+            if !matches!(head.method, Method::Get | Method::Head | Method::Options) {
+                crate::wire::drain(&mut stream).await;
+            }
             return None;
         }
         Ok(Route::Metrics) => {

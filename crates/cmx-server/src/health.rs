@@ -38,6 +38,11 @@ impl Readiness {
         self.0.store(STOPPING, Ordering::Release);
     }
 
+    /// Serving, neither starting nor stopping.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.get() == READY
+    }
+
     fn get(&self) -> u8 {
         self.0.load(Ordering::Acquire)
     }
