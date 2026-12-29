@@ -174,7 +174,7 @@ fn a_backup_during_changes_has_every_answered_one() {
     let (made, done) = (std::sync::Mutex::new(Vec::new()), AtomicBool::new(false));
     let taken = std::thread::scope(|s| {
         s.spawn(|| {
-            for i in 0..500 {
+            for i in 0..750 {
                 let (t, _) = tokens.create(new(), 1).unwrap();
                 made.lock().unwrap().push(t.id.clone());
                 if i % 3 == 0 {
