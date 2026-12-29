@@ -952,3 +952,38 @@ async fn a_backup_has_every_token_and_only_the_control_socket_gives_one() {
         .unwrap();
     assert_eq!(t.id, id);
 }
+
+/// A client may use one ID on two mounts. Whoever runs one of them sees and ends only that one.
+#[tokio::test]
+async fn an_id_on_two_mounts_is_ended_only_where_it_is_allowed() {
+    let srv = start("two-mounts", "").await;
+    let tokens = srv.one_of_each().await;
+    let (live, auto) = (&tokens["operator-live"], &tokens["operator-auto"]);
+    srv.source("/live", BASIC).await;
+    srv.source("/auto", BASIC).await;
+    let connect = async |mount: &str| {
+        let mut s = TcpStream::connect(srv.addr).await.unwrap();
+        let request = format!("GET {mount}?session=session-both HTTP/1.1\r\nHost: x\r\n\r\n");
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut some = [0; 64];
+        assert!(s.read(&mut some).await.unwrap() > 0);
+        s
+    };
+    let mut on_live = connect("/live").await;
+    let mut on_auto = connect("/auto").await;
+    let auto_list = "/api/v1/mounts/auto/listeners";
+    for (path, token) in [(LISTENERS, live), (auto_list, auto)] {
+        let list = srv.ask("GET", path, token, "").await.json();
+        assert_eq!(list["listeners"].as_array().unwrap().len(), 1, "{path}");
+    }
+    let path = "/api/v1/listeners/session-both";
+    let a = srv.ask("DELETE", path, live, "").await;
+    assert_eq!((a.status, &a.json()["mounts"]), (200, &json!(["/live"])));
+    let left = ends_within(&mut on_live, Duration::from_secs(3)).await;
+    assert!(left.is_some());
+    let stays = ends_within(&mut on_auto, Duration::from_secs(1)).await;
+    assert_eq!(stays, None);
+    assert_eq!(srv.ask("DELETE", path, live, "").await.status, 404);
+    let list = srv.ask("GET", auto_list, auto, "").await.json();
+    assert_eq!(list["listeners"].as_array().unwrap().len(), 1);
+}

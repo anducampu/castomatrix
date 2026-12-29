@@ -111,15 +111,18 @@ pub struct Listener {
     pub player: Option<String>,
     pub since: String,
     pub https: bool,
+    /// Connected with this ID. The rest is about the newest of them.
+    pub connections: u32,
 }
 
 /// `DELETE /listeners/{id}`
 #[derive(Debug, Serialize)]
 pub struct ListenerEnded<'a> {
     pub id: &'a str,
-    pub mount: &'a str,
+    /// Where it listened.
+    pub mounts: Vec<&'a str>,
     /// Connections with this ID.
-    pub disconnected: usize,
+    pub disconnected: u32,
 }
 
 /// `GET /certificates`

@@ -227,8 +227,15 @@ impl Tokens {
 
     /// The bytes of a state file with everything as it is now, also when each token was last used
     /// if the disk takes that. Waits for the disk.
+    ///
+    /// Fails if the file still has a token that was revoked: it would work again in the copy.
     pub fn backup(&self) -> Result<Vec<u8>, StoreError> {
-        if let Err(e) = self.save_use() {
+        let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(e) = self.save_use_now() {
+            let left = self.not_removed.lock();
+            if !left.unwrap_or_else(PoisonError::into_inner).is_empty() {
+                return Err(e);
+            }
             tracing::warn!(error = %e, "backup: when tokens were last used may be missing");
         }
         self.store.copy()
@@ -238,6 +245,11 @@ impl Tokens {
     /// file what [`Self::revoke`] could not. Waits for the disk.
     pub fn save_use(&self) -> Result<(), StoreError> {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.save_use_now()
+    }
+
+    /// [`Self::save_use`] for a caller that holds `changing`.
+    fn save_use_now(&self) -> Result<(), StoreError> {
         let mut left = self
             .not_removed
             .lock()
@@ -376,6 +388,10 @@ mod tests {
         assert!(matches!(e, ChangeError::RevokedInMemoryOnly(_)), "{e}");
         assert!(tokens.check(secret.reveal().as_bytes(), LIVE, 5).is_err());
         assert!(tokens.save_use().is_err());
+        assert!(
+            tokens.backup().is_err(),
+            "the revoked token is still in the file"
+        );
         assert!(matches!(
             tokens.set_priority(&b.id, 80),
             Err(ChangeError::Store(_))
@@ -384,7 +400,7 @@ mod tests {
 
         // Room again: no restart needed, and the revocation reaches the file by itself.
         full.set(false);
-        tokens.save_use().unwrap();
+        tokens.backup().unwrap();
         let (c, _) = tokens.create(new("c"), 1).unwrap();
         drop(tokens);
         let left = Tokens::load(Store::open(&dir.0).unwrap()).unwrap().list();

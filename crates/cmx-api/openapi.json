@@ -1187,7 +1187,8 @@
           "address",
           "player",
           "since",
-          "https"
+          "https",
+          "connections"
         ],
         "properties": {
           "id": {
@@ -1216,6 +1217,11 @@
           },
           "https": {
             "type": "boolean"
+          },
+          "connections": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How many are connected with this ID. The rest is about the newest of them."
           }
         }
       },
@@ -1259,17 +1265,19 @@
         "description": "A listener that was disconnected.",
         "required": [
           "id",
-          "mount",
+          "mounts",
           "disconnected"
         ],
         "properties": {
           "id": {
             "type": "string"
           },
-          "mount": {
-            "type": "string",
-            "description": "The mount, such as /live.",
-            "pattern": "^/"
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where it listened, of the mounts that the token is for."
           },
           "disconnected": {
             "type": "integer",

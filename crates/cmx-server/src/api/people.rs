@@ -56,6 +56,7 @@ pub(super) async fn list(
             player: l.player,
             since: rfc3339_date(l.since),
             https: l.https,
+            connections: l.connections,
         };
         let answer = Listeners {
             mount: &mount,
@@ -73,30 +74,26 @@ pub(super) async fn list(
 }
 
 pub(super) fn disconnect(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -> Vec<u8> {
-    let unknown = || {
+    let may = |mount: &str| who.may(Permission::Operate(mount));
+    let told = ctx.sessions.disconnect(id, may);
+    if told.is_empty() {
+        // Also if it is on a mount that isn't this token's: it doesn't learn what else there is.
         let detail = "no listener has this ID now";
-        error(head, 404, "Not Found", "unknown_listener", detail)
-    };
-    let Some(mount) = ctx.sessions.mount_of(id) else {
-        return unknown();
-    };
-    // Not told apart: a token doesn't learn what else there is.
-    if !who.may(Permission::Operate(&mount)) {
-        return unknown();
+        return error(head, 404, "Not Found", "unknown_listener", detail);
     }
-    let disconnected = ctx.sessions.disconnect(id);
-    if disconnected == 0 {
-        return unknown();
+    let mut disconnected = 0;
+    for (mount, connections) in &told {
+        // Whichever mount of the chain they hear.
+        for m in ctx.mounts.chain(mount) {
+            m.ring().nudge();
+        }
+        tracing::info!(%mount, listener = id, connections, by = %who, "listener disconnected");
+        disconnected += connections;
     }
-    // Whichever mount of the chain they hear.
-    for m in ctx.mounts.chain(&mount) {
-        m.ring().nudge();
-    }
-    tracing::info!(%mount, listener = id, connections = disconnected, by = %who, "listener disconnected");
     let answer = ListenerEnded {
         id,
-        mount: &mount,
-        disconnected: usize::try_from(disconnected).unwrap_or(usize::MAX),
+        mounts: told.iter().map(|(m, _)| &**m).collect(),
+        disconnected,
     };
     ok(head, &answer)
 }
