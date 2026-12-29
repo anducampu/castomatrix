@@ -30,14 +30,18 @@ fn child() {
         return;
     };
     let tokens = Tokens::load(Store::open(&PathBuf::from(dir)).unwrap()).unwrap();
-    let mut out = std::io::stderr();
+    // Each line in one write: killed between two, it would say half an ID.
+    let say = |what: char, id: &str| {
+        let line = format!("{what}{id}\n");
+        std::io::stderr().write_all(line.as_bytes()).unwrap();
+    };
     for i in 1.. {
         let (t, _) = tokens.create(new(), 1).unwrap();
-        writeln!(out, "+{}", t.id).unwrap();
+        say('+', &t.id);
         if i % 3 == 0 {
-            writeln!(out, "?{}", t.id).unwrap();
+            say('?', &t.id);
             tokens.revoke(&t.id).unwrap();
-            writeln!(out, "-{}", t.id).unwrap();
+            say('-', &t.id);
         }
     }
 }
