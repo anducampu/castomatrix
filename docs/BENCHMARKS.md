@@ -1,0 +1,78 @@
+# Benchmarks
+
+What Castomatrix costs, measured during the development of v0.1 and v0.2. These are results of our own, on our own machines: use them to compare,
+not as a promise for yours. The targets for 1.0 are in [`SPEC.md`](SPEC.md) ("Scaling and performance").
+
+## Against Icecast 2.4.4
+
+2026-12-24, loopback on one desktop PC, one MP3 mount at 128 kbit/s, default settings, 5,000 listeners. Icecast was observed over the network and
+through `/proc` only. The CPU figures are from a run of their own, with both servers side by side.
+
+| | Castomatrix | Icecast | Castomatrix, ICY titles | Icecast, ICY titles |
+| --- | --- | --- | --- | --- |
+| Server CPU, % of a core at a fixed 4.0 GHz | 13.2 | 16.3 | 13.5 | 18.0 |
+| Memory (RSS) | 9.9 MiB | 25.0 MiB | 9.8 MiB | 25.5 MiB |
+| Memory (PSS) | 7.7 MiB | 12.5 MiB | 7.7 MiB | 13.2 MiB |
+| Memory per listener | 854 B | 1,674 B | 871 B | 1,803 B |
+| Longest gap between two reads, p99 | 138 ms | 127 ms | 137 ms | 125 ms |
+
+- **Icecast is ahead in the longest gap,** by about 5 ms at a fixed clock and 11 ms in this run.
+- **The first audio** reached 99% of the listeners within 14 to 17 ms, against about 2 s from Icecast.
+- **With the clock free** our CPU % at 5,000 listeners read higher than Icecast's (32.9 against 29.2), because the PC ran our server at a lower
+  clock. In cycles it was 23% less.
+- The static musl binaries, which the packages ship, take 1,036 B per listener.
+
+## More cores
+
+2026-12-24, loopback, 15,000 listeners on one mount (1.9 Gbit/s). Each listener thread has a core of its own; the clock was free, so compare these
+only with each other.
+
+| `server.workers` | Server CPU, % of a core | First audio, p99 | Longest gap, p99 |
+| --- | --- | --- | --- |
+| 1 | 62 | 3 ms | 180 ms |
+| 2 | 66–71 | 4 ms | 182 ms |
+| 4 | 108–112 | 5–6 ms | 167 ms |
+| 8 | 111–115 | 9 ms | 188–203 ms |
+
+The default is one per core, at most two. More pay off only when two are full.
+
+## HTTPS
+
+2026-12-27, loopback, 5,000 listeners, TLS 1.3 with an ECDSA P-256 certificate.
+
+| | HTTP | HTTPS |
+| --- | --- | --- |
+| Server CPU, % of a core | 13.1 | 18.5 |
+| Memory per listener | 865 B | 8,802 B |
+
+- 5,000 HTTPS listeners connecting within 5 s made the longest gap of 1,000 others 2.6 ms longer.
+- 2,000 connections that stalled in the TLS handshake were closed within 5 s and delayed nobody.
+
+## Over a real network
+
+2026-11-22, a server with 1 vCPU and 1 GiB, 37 ms away, older code than above. 400 MP3 listeners (53 Mbit/s) took 5.2% of its vCPU, all at full
+rate. The link was the limit, not the server. Chunks of 200 or 400 ms saved CPU but made the gaps 280 ms to 1.4 s longer, so 100 ms stayed the default.
+
+## Wrong logins
+
+2026-12-28. Passwords are checked with Argon2id, which is slow on purpose. 2,000 listeners on one core, with 60 clients guessing passwords: the core
+was full, and no listener was dropped, slow or skipped. The longest gap stayed at 121 ms.
+
+## Endurance
+
+Every release runs for at least 24 hours on a 1 vCPU server with about 235 listeners. Some of them come and go; the source flaps, titles change,
+encoders take over, the config is reloaded, and for some hours the network loses 1% of its packets.
+
+| Run | Result |
+| --- | --- |
+| 72 h, before v0.1 | No restart. Heap level at 6.9 MiB after 32 h; CPU 2.4%; 1 TB sent |
+| 24 h, v0.1.0 and v0.1.1 | Passed. Heap about 4.2 MiB; CPU 2.3–2.4% |
+| 48 h, listener threads (v0.2) | Passed with one exception: listeners that stall on purpose were cut 4 times while packets were lost, as in v0.1.1 |
+| 24 h, HTTPS (v0.2) | No restart, CPU 3.5%. **One limit missed:** the heap grew by 8.5 KiB an hour in the last six hours (limit 5), at 5.2 MiB. A longer run has to show whether it levels off |
+
+## Run them yourself
+
+- `scripts/bench-listeners.sh 5000`: listeners on one mount (needs ffmpeg and `ss`).
+- `scripts/bench-icecast-compare.sh`: the comparison with Icecast.
+- `scripts/bench-cpu-fixed-clock.sh`: servers side by side at a fixed clock.
+- `scripts/bench-tls-surge.sh`, `scripts/bench-tls-stalled.sh`: TLS handshakes. `scripts/bench-login-flood.sh`: wrong logins.

@@ -1,0 +1,14 @@
+[package]
+name = "cmx-ogg"
+description = "Castomatrix Ogg: page parsing, codec header capture, chaining"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+
+[lints]
+workspace = true

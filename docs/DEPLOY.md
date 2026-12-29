@@ -1,0 +1,498 @@
+# Deploying Castomatrix
+
+How to run Castomatrix on a Linux server, from a 1-vCPU server to a large multi-core machine.
+Everything here was measured or observed, unless it is marked otherwise. The numbers are in
+`docs/BENCHMARKS.md`.
+
+## 1. Install
+
+**Debian, Ubuntu (amd64, arm64):** the `.deb` from a release contains the static binary, the
+hardened systemd units and an example config:
+
+```sh
+sudo apt install ./castomatrix_<version>_amd64.deb
+```
+
+It installs:
+
+- `/usr/bin/castomatrix`
+- `/etc/castomatrix/castomatrix.toml`, the example config. It's a conffile, so upgrades keep
+  your edits.
+- `/etc/castomatrix/secrets.env`, empty, mode 0600.
+- `castomatrix.service` and `castomatrix.socket`, under `/usr/lib/systemd/system/`.
+- `/usr/lib/castomatrix/update-cloudflare-ips.sh`.
+
+Nothing starts on install.
+
+**Any other distribution:** each release has a tarball per architecture
+(`castomatrix-<version>-x86_64-unknown-linux-musl.tar.gz` and the `aarch64` one). It holds one
+static binary that needs no libraries, plus the units and the example config. Then follow
+`systemd/README.md` from the tarball. Check the download against `SHA256SUMS`.
+
+**From source:** `cargo build --release` gives the binary at `target/release/castomatrix`.
+`scripts/build-release.sh` builds the release files.
+
+Kernel 5.10 or newer, x86_64 or aarch64. Other platforms are not supported.
+
+## 2. A first configuration
+
+Start from `/etc/castomatrix/castomatrix.toml`. A minimal station needs these parts:
+
+```toml
+[server]
+name = "My Station"
+admin_password_env = "CMX_ADMIN_PASSWORD"
+
+[[listen]]                      # listeners: audio, status page, now-playing JSON
+address = "0.0.0.0:8080"
+roles = ["listeners", "api"]
+
+[[listen]]                      # encoders and admin, on Icecast's usual port
+address = "0.0.0.0:8000"
+roles = ["sources", "admin"]
+
+[[mount]]
+path = "/live"
+source_password_env = "CMX_SOURCE_LIVE"
+```
+
+**Passwords never go in the config.** The config names environment variables, and the values go
+in `/etc/castomatrix/secrets.env`:
+
+```sh
+CMX_ADMIN_PASSWORD=a-long-random-password
+CMX_SOURCE_LIVE=another-long-random-password
+```
+
+The server refuses to start with a weak password (shorter than 12 characters, or a well-known
+default such as `hackme`) unless `allow_weak_passwords = true`. Use 16 or more random characters,
+for example `openssl rand -base64 18`.
+
+Check the config, then start:
+
+```sh
+sudo castomatrix check-config --config /etc/castomatrix/castomatrix.toml
+sudo systemctl enable --now castomatrix
+```
+
+`check-config --print-effective` shows every setting with its default filled in. Encoders connect
+as usual: `icecast://source:<password>@host:8000/live` (ffmpeg), or Icecast 2 in BUTT, Mixxx or
+Liquidsoap. Listeners use `http://host:8080/live`.
+
+**Changes:** `sudo systemctl reload castomatrix` applies a changed config without dropping
+listeners. The journal lists each change, and anything that needs a restart (`server.workers`). A
+config that doesn't load is refused, and the running one stays.
+
+**A changed password in `secrets.env` needs a restart:** `sudo systemctl restart castomatrix`.
+systemd reads that file only when the service starts, so after a reload the old password still
+works, and the journal doesn't say so. A file of hashes doesn't have this problem:
+
+### Passwords as hashes
+
+With `secrets_file` the server keeps only Argon2id hashes, so a copy of the file doesn't give the
+passwords away, and a changed one applies on reload.
+
+The service runs as a throw-away user, so give the file a group of its own (not named
+`castomatrix`, which is the name of that user):
+
+```sh
+sudo groupadd --system castomatrix-secrets
+sudo install -g castomatrix-secrets -m 0640 /dev/null /etc/castomatrix/secrets.toml
+sudo systemctl edit castomatrix     # add the two lines below
+```
+
+```ini
+[Service]
+SupplementaryGroups=castomatrix-secrets
+```
+
+(One `SupplementaryGroups=` line can name several groups, if you also use one for certificates.)
+
+Name the file in the config. The `*_password_env` settings stay as they are:
+
+```toml
+[server]
+secrets_file = "/etc/castomatrix/secrets.toml"
+```
+
+Then add each password. The command asks for it twice; `--generate` makes one and shows it once:
+
+```sh
+castomatrix hash-password CMX_SOURCE_LIVE | sudo tee -a /etc/castomatrix/secrets.toml
+castomatrix hash-password --generate CMX_ADMIN_PASSWORD | sudo tee -a /etc/castomatrix/secrets.toml
+```
+
+Delete the same names from `secrets.env` (a name in both places is an error) and restart once, for the
+group. From then on `sudo systemctl reload castomatrix` is enough. The server refuses a file that every user
+can read, and one with a password that isn't hashed.
+
+Checking a hash takes 19 MiB and some CPU time, one login at a time. Under a flood of guesses, logins
+beyond the 16 waiting get `503`; an encoder that has logged in since the last reload isn't held up.
+`castomatrix_password_hashes_total` and `castomatrix_logins_refused_busy_total` count both.
+
+## 3. Sizing: from 1 vCPU to many cores
+
+The defaults follow the machine. Nothing needs tuning to start.
+
+- **CPU:** one listener thread per core, at most two (`[server] workers` changes it), plus one
+  thread for everything else (accepting, sources, the API).
+  - **Measured over a real network:** a server with 1 vCPU served 400 MP3 listeners (53 Mbit/s) for 5.2% of its vCPU. Network bandwidth runs out long before CPU does.
+  - **Measured on loopback:** one listener thread carried 15,000 listeners at 62% of a fast core.
+  - **On small machines,** `workers = 1` costs the least.
+  - **Raise `workers`** only if the server's CPU sits near the number of workers × 100%. Two
+    threads cost about a tenth more CPU than one for the same listeners, four or eight about 1.8
+    times as much.
+- **Memory:** about 6 MB at start, plus about 1 KB per listener, plus each mount's buffer
+  (`buffer` × bitrate, for example 10 s × 128 kbit/s = 160 KB). On top of that, the kernel's send
+  buffers hold at most `send_buffer` (64 KiB) per listener, and only while a listener falls
+  behind. 10,000 listeners fit in well under 1 GB.
+- **Connections:** each one is a file descriptor. The unit sets `LimitNOFILE=65536`; keep it above
+  `limits.max_connections` (the server warns if it isn't).
+- **Bandwidth:** listeners × bitrate. 1,000 listeners at 128 kbit/s are 128 Mbit/s. Check your
+  provider's transfer allowance.
+
+## 4. Kernel and network
+
+The server sets what it needs per socket: send buffer size, `TCP_NOTSENT_LOWAT`, `TCP_NODELAY` and
+`TCP_USER_TIMEOUT`. Don't raise `net.ipv4.tcp_wmem` for it.
+
+- **Connection bursts:** it asks for a listen backlog of 4096, the kernel's default
+  `net.core.somaxconn` since 5.4, for when many listeners reconnect at once. Check that
+  `sysctl net.core.somaxconn` isn't lower.
+- **Open files:** `LimitNOFILE` in the unit can't go above `fs.nr_open` (1,048,576 by default).
+
+**BBR is optional.** On a clean 37 ms link, BBR with `fq` showed no clear gain over the default
+`cubic` and `fq_codel` (network benchmark, 2026-11-22). It may help listeners on lossy mobile
+networks, but that has not been measured. If you try it:
+
+```sh
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+```
+
+## 5. Monitoring
+
+- **Health:** `/healthz` (the process is alive) and `/readyz` (`503` while starting and from the
+  start of shutdown) on every listener. Use them for load balancers and probes.
+- **Prometheus:** `/metrics` on a `[[listen]]` block with `roles = ["metrics"]`, ideally bound to
+  `127.0.0.1` (the example config does this). It covers listeners, egress, distance from live,
+  slow-client skips, source state, relays, auth failures, TLS handshakes and when each certificate expires.
+- **Status:** `/status-json.xsl` in Icecast's JSON shape for existing dashboards, plus the status
+  page at `/`.
+- **Logs:** to the journal (`journalctl -u castomatrix`). `--log-format json` gives one JSON object
+  per line, and `RUST_LOG=debug` adds detail. Passwords and `Authorization` headers are never
+  logged.
+
+## 6. Behind Cloudflare
+
+Observed with a Free plan on 2026-11-20 (`tests/fixtures/observed/cloudflare/`).
+
+- **Listeners work through a proxied record.** ICY titles and SSE pass intact, and the server sees
+  the real client IPs once `trusted_proxies` includes `"cloudflare"`.
+- **Sources must not go through Cloudflare.** Bodies without framing (ffmpeg's `icecast://`,
+  legacy `SOURCE` encoders) arrive empty. Chunked ones start after about 1 MiB, about 65 s at
+  128 kbit/s. Every source is cut at 100 MiB (about 1 h 49 min at 128 kbit/s).
+- **Ports:** Cloudflare proxies 80, 443, 8080, 8443, 2052, 2053, 2082, 2083, 2086, 2087, 2095,
+  2096 and 8880, but not Icecast's 8000.
+- **Idle connections:** Cloudflare closes one that sends nothing for 125 s. The server never lets
+  a listener go silent; with no source and no fallback, it closes the connection itself.
+- **Terms of service:** Cloudflare's terms let it limit sites that serve a "disproportionate"
+  amount of audio on Free, Pro and Business plans. A busy ICY stream through Cloudflare is a risk
+  to your account. For a large audience, serve ICY directly. The status page, now-playing JSON and
+  SSE are the natural Cloudflare traffic.
+
+**Topology:**
+
+- `stream.example.com`, proxied: listeners on 8080 (or 80 with the Flexible rule below).
+- `ingest.example.com`, DNS-only: sources and admin on 8000, limited to your encoders' addresses if
+  you can (`allow_cidrs`).
+
+**SSL mode:** without TLS on the origin, use a Configuration Rule that
+sets **Flexible** for the stream host name. HTTPS on 443 then reaches the origin's port 80 as plain
+HTTP. Other HTTPS ports reach the origin over TLS even with Flexible.
+
+**Config:**
+
+```toml
+[server]
+trusted_proxies = ["cloudflare"]
+cloudflare_ips_file = "/etc/castomatrix/cloudflare-ips.txt"
+
+[[listen]]
+address = "0.0.0.0:8080"
+roles = ["listeners", "api"]
+require_trusted_proxy = true    # refuse direct connections around Cloudflare
+```
+
+Fetch the ranges with `/usr/lib/castomatrix/update-cloudflare-ips.sh /etc/castomatrix/cloudflare-ips.txt`
+and refresh them weekly from a timer, followed by `systemctl reload castomatrix`. The script refuses
+to replace a good file with an empty or odd one.
+
+## 7. Behind nginx or Caddy
+
+Both examples were tried with nginx 1.24 and Caddy 2.6 (`docs/COMPATIBILITY.md`), Caddy on a plain HTTP port. What matters: no response
+buffering, HTTP/1.1 to the origin, the real `Host`, the forwarding headers, and long timeouts.
+Castomatrix reads `X-Forwarded-For` from right to left and skips trusted hops, so the usual
+"append" form is safe. Set `trusted_proxies = ["127.0.0.1"]`, or `["unix"]` for a Unix socket.
+
+nginx:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;            # stream and SSE bytes go out as they arrive
+    proxy_read_timeout 1h;
+}
+```
+
+Caddy:
+
+```caddy
+stream.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
+}
+```
+
+Keep sources off the proxy, as with Cloudflare: send them straight to the `sources` listener.
+
+### Behind a layer-4 load balancer (HAProxy, cloud)
+
+A load balancer that passes TCP through can't add `X-Forwarded-For`. It names the client in a PROXY
+protocol header instead, before the first byte of the request:
+
+```toml
+[[listen]]
+address = "0.0.0.0:8080"
+proxy_protocol = "v2"                 # or "v1": what the balancer sends
+trusted_proxies = ["192.0.2.10"]      # the balancer; others are refused
+```
+
+```haproxy
+listen radio
+    mode tcp
+    bind :80
+    timeout client 1h
+    timeout server 1h
+    server cmx 192.0.2.20:8080 send-proxy-v2 check
+```
+
+nginx's `stream` module sends version 1 (`proxy_protocol on;`). Sources can use such a listener too.
+
+- **Every connection needs the header,** the balancer's health checks included. HAProxy adds it to its checks; where
+  a balancer can't, let it check another `[[listen]]` block. A check that only connects and leaves is fine.
+- **`allow_cidrs` checks the client,** not the balancer. With version 2 the balancer's own checks are always let in;
+  a client that the balancer can't name counts as the balancer's address.
+- **Nothing answers?** The log says so if the header is missing or of the other version, and
+  `castomatrix_proxy_header_errors_total` counts it. A peer missing from `trusted_proxies` shows only with
+  `RUST_LOG=debug`.
+- A `proxy_protocol` listener should not be reachable around the balancer; `trusted_proxies` refuses others, but a
+  firewall is better still.
+
+## 8. Upgrades and restarts
+
+- **A reload never drops listeners.**
+- **A restart does,** for now: players reconnect, and most do so on their own.
+- **With `castomatrix.socket`,** systemd keeps the listening sockets open across the restart, so
+  new connections wait instead of being refused.
+- **The `.deb` restarts a running service** when it is upgraded.
+
+## 9. HTTPS
+
+Castomatrix serves HTTPS itself, with a certificate it gets and renews on its own or with your files. An HTTPS page can't play an
+HTTP stream, and old radios can't do HTTPS, so most stations want both: one `[[listen]]` block each.
+
+### Automatic certificates (Let's Encrypt)
+
+```toml
+[[listen]]
+address = "0.0.0.0:80"
+roles = ["listeners"]
+
+[[listen]]
+address = "0.0.0.0:443"
+roles = ["listeners", "api"]
+tls = "on"
+
+[tls.acme]
+domains = ["stream.example.com"]
+accept_terms = true               # Let's Encrypt's terms of service: letsencrypt.org/repository
+directory = "https://acme-staging-v02.api.letsencrypt.org/directory"   # to try it
+```
+
+1. Point the names at this server in DNS (IPv6 too, if they have an `AAAA` record) and open ports 80
+   and 443. Let's Encrypt connects to port 80 of each name to check that it is yours.
+2. Start with the `directory` line above: the staging service, whose certificates no client trusts.
+   The journal says `certificate received`, or why not.
+3. Remove the line and reload. The real certificate follows within a minute. (Let's Encrypt limits how
+   often you can ask, so find mistakes on staging.)
+
+- It is renewed in time, without a restart, and nobody is dropped (so far seen with a test authority; Let's Encrypt has issued
+  certificates to this server, but none has been due for renewal yet). If that fails, the old one stays and the next
+  try comes after 5 minutes, then 10, up to a day. Set an alert on
+  `castomatrix_tls_acme_orders_total{result="failed"}` and on the expiry time below.
+- Port 80 can't be used? `challenge = "tls-alpn-01"` checks on port 443 instead, on a listener with TLS.
+- Listeners with `allow_cidrs` or `require_trusted_proxy` don't let the check in. Behind a CDN that ends TLS
+  use its origin certificates as files. Wildcard names need DNS checks (v0.3).
+- The account and the key are kept in `/var/lib/castomatrix/acme`, readable by the service only. With your own
+  unit file, add `StateDirectory=castomatrix`, or set `storage`.
+- Another authority: `directory`, and `ca_file` if its own HTTPS uses a private root.
+
+### Your own files
+
+```toml
+[[listen]]
+address = "0.0.0.0:443"
+roles = ["listeners", "api"]
+tls = "on"
+
+[[tls.certificate]]
+cert = "/etc/castomatrix/tls/stream.example.com.pem"
+key = "/etc/castomatrix/tls/stream.example.com.key"
+```
+
+- `cert` holds the certificate and then its chain (certbot's `fullchain.pem`). ECDSA keys are much
+  cheaper than RSA when many listeners connect at once.
+- Several `[[tls.certificate]]` blocks: the client's name chooses; an unknown name gets the first.
+- **One port for both:** with `tls = "auto"` a port takes HTTP and HTTPS, so `http://host:8000` and
+  `https://host:8000` both work and old links keep working.
+- Sources can use HTTPS too: add `tls = "on"` to a block with the `sources` role.
+- **Per mount** (or in `[defaults.mount]`): `transport = "https_only"` or `"http_only"` limits how it is
+  served, and `redirect_to_https = "always"` sends clients from HTTP to HTTPS. Old radios can't follow
+  that and fall silent; `"browsers"` leaves them on HTTP and redirects only clients that look like a
+  web browser. If HTTPS is reached on another port than the listener's own (a router, a
+  proxy), set `public_port` in `[tls]`.
+- `castomatrix check-config` reads the files and says what is wrong or about to expire.
+- **VLC shows no MP3 and AAC titles over HTTPS:** it doesn't ask for them there. Give VLC listeners the HTTP link if titles matter.
+
+**Renewed files are picked up within 30 seconds,** without a restart or reload, and nobody is
+dropped. If they can't be used, the old certificate stays, the journal has a warning and
+`castomatrix_tls_certificate_failures_total` goes up. Set an alert on
+`castomatrix_tls_certificate_expiry_timestamp_seconds`.
+
+### HSTS: only if everything on the host name has HTTPS
+
+```toml
+[tls.hsts]
+"stream.example.com" = "1d"     # raise it when all works; "0s" takes it back
+```
+
+A browser that has seen this over HTTPS uses HTTPS only for that host name, **on every port**, until
+the time is over: `http://stream.example.com:8000/live` becomes `https://stream.example.com:8000/live`
+and fails if port 8000 has only plain HTTP. Use `tls = "auto"` there, or give the old HTTP streams a host
+name of their own. Radios and most players ignore HSTS.
+
+### Files that the service can read
+
+The service runs as a throw-away user (`DynamicUser`) and can't read `/etc/letsencrypt`. Give the
+keys a group of their own, not named `castomatrix`, which is the name of that user
+(tried on Ubuntu with a certificate made by hand, not with certbot itself):
+
+```sh
+sudo groupadd --system castomatrix-tls
+sudo install -d -g castomatrix-tls -m 0750 /etc/castomatrix/tls
+sudo systemctl edit castomatrix     # add the two lines below, then restart the service
+```
+
+```ini
+[Service]
+SupplementaryGroups=castomatrix-tls
+```
+
+With certbot, this deploy hook copies each renewed certificate. Save it as
+`/etc/letsencrypt/renewal-hooks/deploy/castomatrix`, owned by root, mode 0755:
+
+```sh
+#!/bin/sh
+# certbot sets RENEWED_LINEAGE to /etc/letsencrypt/live/<name>.
+set -eu
+name=${RENEWED_LINEAGE##*/}
+[ "$name" = stream.example.com ] || exit 0
+cd /etc/castomatrix/tls
+install -g castomatrix-tls -m 0640 "$RENEWED_LINEAGE/privkey.pem" "$name.key.new"
+install -g castomatrix-tls -m 0640 "$RENEWED_LINEAGE/fullchain.pem" "$name.pem.new"
+mv "$name.key.new" "$name.key"
+mv "$name.pem.new" "$name.pem"
+```
+
+For the certificate that exists already, run it once by hand:
+
+```sh
+sudo RENEWED_LINEAGE=/etc/letsencrypt/live/stream.example.com \
+  /etc/letsencrypt/renewal-hooks/deploy/castomatrix
+```
+
+## 10. Relays: a stream from another server
+
+A mount can take its stream from another Icecast, Castomatrix or ICY server, as if that were its encoder:
+
+```toml
+[[mount]]
+path = "/live"
+fallback = "/autodj"
+source_password_env = "CMX_SOURCE_LIVE"     # optional: lets an encoder take over
+
+[mount.relay]
+url = "https://old.example.com:8443/live"
+```
+
+Codec detection, titles, history, fallback, HTTPS and the status page work as for any mount. Station name, genre and so on come from the
+other server, unless the mount sets `icy_name` and the others.
+
+- **When the connection breaks,** listeners stay for `reconnect_grace` (10 s), and hear nothing meanwhile. Then the mount goes off air and they get
+  the fallback. The relay never gives up: it tries after 1 s, and more and more rarely, up to every 30 s. After a reconnect a few seconds may repeat,
+  as servers start each listener with a bit of older audio.
+- **An encoder always wins.** If one publishes to the mount, the relay makes room and comes back when the encoder leaves. Listeners notice neither, if
+  both send the same codec. Moving a whole station this way: `docs/MIGRATION.md`.
+- **`on_demand = true`** connects when the first listener comes, who waits a moment, and disconnects 30 s after the last one left. Such a mount can't be
+  the `fallback` of another.
+- **A login** needs `username` and `password_env`, and the password goes into the service's environment (`secrets.env`), not into `secrets_file`: it has
+  to be sent, so a hash is no use. Over `http://` anyone on the way can read it; `check-config` warns.
+- **`https://`** servers are checked against the system's certificate authorities (package `ca-certificates`). A self-signed certificate is refused.
+- **Don't point a relay at itself,** or two servers' relays at each other: they would play their own echo.
+- **Relay only from servers you trust not to flood you.** One that sends valid audio as fast as it can uses up to a CPU core, as an encoder
+  doing that would. Memory stays bounded, and other mounts go on.
+- **A title** set here through the API or `updinfo` holds until the relay reconnects. The upstream's `StreamUrl` is not passed on.
+
+**If there is no stream,** the journal says why once (`relay has no stream`), and again when it is back. With `RUST_LOG=debug` it shows every try. In
+`/metrics`: `castomatrix_relay_on_air`, `castomatrix_relay_streams_total` and `castomatrix_relay_failures_total`, by reason. An alert on
+`castomatrix_relay_on_air == 0` makes no sense for mounts with `on_demand`.
+
+## 11. Coming from Icecast
+
+`castomatrix import` turns an `icecast.xml` into a config, with the passwords as hashes, and lists what needs a look. It only reads the file, starts
+nothing, and never overwrites:
+
+```sh
+curl -s http://localhost:8000/status-json.xsl |
+  sudo castomatrix import /etc/icecast2/icecast.xml --out ./new --status -
+```
+
+- **Mounts must be named here.** Icecast opens any mount an encoder asks for, so many files list none. `--status` adds those on air at the moment,
+  `--mount /live` (as often as needed) any other.
+- **Mounts with a listener login are left out,** as this version can't ask for it: they would be open to everybody.
+- **Encoders keep their settings** (user `source`, same password), unless the report names them. A well-known default such as `hackme` isn't
+  kept: a new password is made and shown once.
+- **`--relay-from http://127.0.0.1:8000`** lets every mount play what the old server has (section 10), to try both side by side.
+
+`docs/MIGRATION.md` goes through the whole move, step by step, with the way back.
+
+## 12. Security checklist
+
+- Long random passwords, as hashes in `secrets_file` (section 2). If you use `secrets.env` instead
+  (root-owned, 0600), restart the service after changing a leaked one: a reload keeps the old one.
+- HTTPS for encoders and admin too (`tls = "on"`, section 9): over plain HTTP anyone on the way can read their passwords.
+- Sources and admin on their own `[[listen]]` block, limited to known addresses (`allow_cidrs`) if
+  you can, and never through a CDN.
+- `/metrics` bound to `127.0.0.1`.
+- Every mount is open to all listeners until v0.3. Don't put a private stream on a public address.
+- Relays with a login: `https://` only (section 10).
+- Wrong logins lock the client IP out: 5 within 10 minutes, by default (`[limits]`).
+- `systemd-analyze security castomatrix.service` shows what the hardened unit restricts.
+- Install new releases: only the latest gets security fixes. Found a hole? See `SECURITY.md`.

@@ -1,0 +1,285 @@
+//! Credentials never reach the log (spec "Security model"): every log line at TRACE
+//! level, from right and wrong logins on every endpoint and from error paths, is searched for
+//! the secrets in raw, Basic (base64) and URL-encoded form.
+
+// Test-only crate: helpers may panic (clippy's allow-unwrap-in-tests covers only #[test] fns).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cmx_core::config::{Config, ListenAddress};
+use cmx_server::Server;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+
+const SOURCE_PW: &str = "src-secret-4711";
+const ADMIN_PW: &str = "adm-secret-4712";
+const META_PW: &str = "meta-secret-4713";
+/// Wrong guesses are secrets too: they may be a real password for something else.
+const WRONG_PW: &str = "wrong-secret-4714";
+/// Query values shaped like v0.2 listener tokens and signatures.
+const TOKEN: &str = "tok-secret-4715";
+const KEY: &str = "key-secret-4716";
+const SIG: &str = "sig-secret-4717";
+/// Needs percent-encoding in a query.
+const ODD: &str = "odd/sec+ret=4718";
+const ODD_ENCODED: &str = "odd%2Fsec%2Bret%3D4718";
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn base64(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in input.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn basic(user: &str, pw: &str) -> String {
+    format!("Basic {}", base64(format!("{user}:{pw}").as_bytes()))
+}
+
+/// Sends `request`, reads whatever comes back within a short time, then closes.
+async fn send(addr: SocketAddr, request: &[u8]) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let _ = s.write_all(request).await;
+    let mut buf = vec![0u8; 64 * 1024];
+    let _ = tokio::time::timeout(Duration::from_millis(150), async {
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn credentials_never_reach_the_log() {
+    let capture = Capture::default();
+    let writer = capture.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .init();
+
+    // Relays: one that is refused, one that is sent on.
+    let mut relays = String::new();
+    for answer in [
+        "HTTP/1.1 401 No\r\n\r\n".to_owned(),
+        format!("HTTP/1.1 302 Found\r\nLocation: /x?token={TOKEN}\r\n\r\n"),
+    ] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        relays += &format!(
+            "[[mount]]\npath = \"/relay{port}\"\n[mount.relay]\nurl = \"http://127.0.0.1:{port}/a?key={KEY}\"\n\
+             username = \"source\"\npassword_env = \"PW\"\n"
+        );
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b).await;
+                let _ = s.write_all(answer.as_bytes()).await;
+            }
+        });
+    }
+    let cfg = Config::parse(
+        &(r#"
+[server]
+admin_password_env = "ADMIN"
+[limits]
+auth_max_failures = 3
+[defaults.mount]
+metadata_rate_limit = "0s"
+[[listen]]
+address = "127.0.0.1:0"
+roles = ["listeners", "api", "sources", "admin"]
+[[mount]]
+path = "/live"
+source_password_env = "PW"
+metadata_password_env = "META"
+"#
+        .to_owned()
+            + &relays),
+    )
+    .unwrap();
+    let server = Server::bind_with_env(cfg, |v| match v {
+        "PW" => Some(SOURCE_PW.into()),
+        "ADMIN" => Some(ADMIN_PW.into()),
+        // A hash is not for the log either.
+        "META" => Some(cmx_core::password::hash(META_PW).unwrap()),
+        _ => None,
+    })
+    .await
+    .unwrap();
+    let ListenAddress::Tcp(addr) = server.local_addresses()[0] else {
+        panic!("tcp expected");
+    };
+    let (_stop, rx) = oneshot::channel::<()>();
+    tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+
+    // A live source, so the requests below reach their handlers' success paths.
+    let mut src = TcpStream::connect(addr).await.unwrap();
+    src.write_all(
+        format!(
+            "PUT /live HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+            basic("source", SOURCE_PW)
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut ok = [0u8; 19];
+    src.read_exact(&mut ok).await.unwrap();
+    let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
+    frame.resize(417, 0x55);
+    for _ in 0..20 {
+        src.write_all(&frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let json = r#"{"title": "Logged title"}"#;
+    let post = |auth: String| {
+        format!(
+            "POST /api/v1/mounts/live/metadata HTTP/1.1\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+            json.len()
+        )
+    };
+    let get =
+        |target: &str, extra: &str| format!("GET {target} HTTP/1.1\r\nHost: x\r\n{extra}\r\n");
+    let updinfo = "/admin/metadata?mode=updinfo&mount=/live&song=Logged";
+    let mut requests: Vec<String> = vec![
+        // updinfo: pass= in the query, right and wrong, plain and percent-encoded; Basic.
+        get(&format!("{updinfo}&pass={SOURCE_PW}"), ""),
+        get(&format!("{updinfo}&pass={ODD_ENCODED}"), ""),
+        get(
+            updinfo,
+            &format!("Authorization: {}\r\n", basic("admin", ADMIN_PW)),
+        ),
+        get(
+            updinfo,
+            &format!("Authorization: {}\r\n", basic("source", SOURCE_PW)),
+        ),
+        // The metadata API, Bearer and Basic.
+        post(format!("Bearer {META_PW}")),
+        post(basic("playout", META_PW)),
+        // Listener-facing URLs carrying token-like query values, and a cookie.
+        get(
+            &format!("/live?token={TOKEN}&key={KEY}&sig={SIG}"),
+            &format!("Cookie: session={TOKEN}\r\n"),
+        ),
+        get(
+            &format!("/live/metadata.json?token={TOKEN}&signature={SIG}"),
+            "",
+        ),
+        get(
+            &format!("/live/metadata?token={TOKEN}&key={KEY}"),
+            &format!("Proxy-Authorization: Bearer {TOKEN}\r\n"),
+        ),
+        get(&format!("/status-json.xsl?key={KEY}"), ""),
+        // Error paths: unsafe path, unknown path, wrong method, oversized head, garbage.
+        get(&format!("/../etc/passwd?pass={SOURCE_PW}"), ""),
+        get(
+            &format!("/nope?token={TOKEN}&secret={KEY}"),
+            &format!("Authorization: Bearer {TOKEN}\r\n"),
+        ),
+        format!(
+            "DELETE /live?key={KEY} HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+            basic("source", SOURCE_PW)
+        ),
+        format!(
+            "GET /live?token={TOKEN} HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nX-Pad: {}\r\n\r\n",
+            "p".repeat(20_000)
+        ),
+        format!("NOT-HTTP {SOURCE_PW}\r\n\r\n"),
+        // Wrong credentials everywhere, until the address is locked out; then the right ones.
+        format!(
+            "PUT /live HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+            basic("source", WRONG_PW)
+        ),
+        format!(
+            "SOURCE /live HTTP/1.0\r\nAuthorization: {}\r\n\r\n",
+            basic("source", WRONG_PW)
+        ),
+        get(&format!("{updinfo}&pass={WRONG_PW}"), ""),
+        post(format!("Bearer {WRONG_PW}")),
+        post(format!("Bearer {META_PW}")),
+        get(&format!("{updinfo}&pass={SOURCE_PW}"), ""),
+    ];
+    requests.push(format!(
+        "PUT /live HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+        basic("source", SOURCE_PW)
+    ));
+    for r in &requests {
+        send(addr, r.as_bytes()).await;
+    }
+    drop(src);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    // The run did what it should: things were logged, including refusals and the lockout.
+    for expected in [
+        "source connected",
+        "metadata updated",
+        "bad credentials",
+        "locked out",
+        "the server answered 401",
+        "relay redirected",
+        "the server redirects too many times",
+    ] {
+        assert!(log.contains(expected), "{expected:?} not logged:\n{log}");
+    }
+    let mut forms = Vec::new();
+    for secret in [
+        SOURCE_PW,
+        ADMIN_PW,
+        META_PW,
+        WRONG_PW,
+        TOKEN,
+        KEY,
+        SIG,
+        ODD,
+        ODD_ENCODED,
+    ] {
+        forms.push(secret.to_owned());
+        for user in ["source", "admin", "playout"] {
+            forms.push(base64(format!("{user}:{secret}").as_bytes()));
+        }
+    }
+    for f in &forms {
+        assert!(!log.contains(f.as_str()), "{f:?} in the log:\n{log}");
+    }
+    assert!(!log.contains("$argon2id$"), "{log}");
+    assert!(
+        !log.to_ascii_lowercase().contains("authorization: "),
+        "{log}"
+    );
+}

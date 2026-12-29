@@ -1,0 +1,11 @@
+<icecast>
+  <limits><clients>100</clients><burst-on-connect>0</burst-on-connect></limits>
+  <authentication>
+    <source-password>a-long-source-password</source-password>
+    <admin-user>boss</admin-user>
+    <admin-password>a-long-admin-password</admin-password>
+  </authentication>
+  <hostname>localhost</hostname>
+  <listen-socket><port>8000</port><bind-address>127.0.0.1</bind-address></listen-socket>
+  <paths><logdir>/var/log/icecast2</logdir><webroot>/w</webroot><adminroot>/a</adminroot></paths>
+</icecast>

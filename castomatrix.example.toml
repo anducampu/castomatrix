@@ -1,0 +1,138 @@
+# Castomatrix example configuration.
+# Copy to castomatrix.toml (git-ignored) and adjust. Never put passwords in this file: it names
+# them, and they are looked up in secrets_file (as hashes) and in environment variables.
+#
+# Durations are written with a unit ("500ms", "5s", "2m", "1h"); sizes in bytes or with a
+# unit ("64KiB", "1MiB"). `castomatrix check-config --print-effective` shows every value,
+# including inherited defaults.
+
+[server]
+name = "My Station"
+admin_password_env = "CMX_ADMIN_PASSWORD"
+# Password hashes, one line each, read again on reload (docs/DEPLOY.md). Make a line with
+# `castomatrix hash-password CMX_SOURCE_LIVE`:
+#   secrets_file = "/etc/castomatrix/secrets.toml"
+admin_contact = "radio@example.com"   # public: "admin" in /status-json.xsl
+location = "Earth"                    # public: "location" in /status-json.xsl
+# Behind Cloudflare or a reverse proxy, believe the real client IP from these peers only
+# (CF-Connecting-IP / X-Forwarded-For); every listener inherits this unless it sets its own.
+#   trusted_proxies = ["127.0.0.1", "cloudflare"]
+#   cloudflare_ips_file = "/etc/castomatrix/cloudflare-ips.txt"   # scripts/update-cloudflare-ips.sh
+# Threads that serve listeners, read at start (default: one per core, at most 2). One more does
+# everything else. Raise it only if these are busy.
+#   workers = 2
+
+# Listeners (audio, metadata, status page). 8080 is one of the ports Cloudflare proxies;
+# Icecast's usual 8000 is not.
+[[listen]]
+address = "0.0.0.0:8080"
+roles = ["listeners", "api"]
+# Only reachable through the proxy (refuse direct connections):
+#   require_trusted_proxy = true
+# Behind a layer-4 load balancer (HAProxy, cloud): it names the client in a header of its own.
+#   proxy_protocol = "v2"               # or "v1"; connections without the header are closed
+#   trusted_proxies = ["192.0.2.10"]    # the load balancer
+# A local proxy over a Unix socket instead (with castomatrix.socket, see
+# packaging/systemd/README.md): address = "unix:/run/castomatrix-http.sock" and
+#   trusted_proxies = ["unix"]
+
+# Sources and admin on Icecast's usual port, so encoders keep their settings. Point a
+# DNS-only (not proxied) host name here, and restrict it to your encoders if you can:
+#   allow_cidrs = ["192.0.2.0/24"]
+[[listen]]
+address = "0.0.0.0:8000"
+roles = ["sources", "admin"]
+
+# HTTPS with your own certificate files (docs/DEPLOY.md, "HTTPS"):
+#   [[listen]]
+#   address = "0.0.0.0:443"
+#   roles = ["listeners", "api"]
+#   tls = "on"                          # or "auto": HTTP and HTTPS on this one port
+#
+#   [tls]
+#   min_tls = "1.2"                     # or "1.3"
+#   public_port = 443                   # where clients reach HTTPS, if not on the listener's own port
+#   hsts = { "stream.example.com" = "1d" }   # browsers then use HTTPS only: read docs/DEPLOY.md first
+#
+#   [tls.acme]                          # a certificate from Let's Encrypt, renewed automatically
+#   domains = ["stream.example.com"]    # port 80 of these names must reach a plain HTTP listener here
+#   accept_terms = true                 # of the certificate authority
+#   directory = "https://acme-staging-v02.api.letsencrypt.org/directory"   # to try it; then remove this line
+#
+#   [[tls.certificate]]                 # or your own files, one block per certificate; the client's name chooses
+#   cert = "/etc/castomatrix/tls/stream.example.com.pem"   # with its chain
+#   key = "/etc/castomatrix/tls/stream.example.com.key"
+
+# Prometheus metrics, local only.
+[[listen]]
+address = "127.0.0.1:9100"
+roles = ["metrics"]
+
+[limits]
+max_listeners = 10000
+max_connections = 20000   # all open connections, incl. ones still sending headers; [[listen]]
+                          # blocks without the "listeners" role get 32 more, so a flood of
+                          # listeners can't lock sources and admins out
+header_timeout = "5s"
+source_idle_timeout = "10s"        # a source that sends nothing is disconnected
+source_no_audio_timeout = "60s"    # so is one that sends, but no audio
+auth_max_failures = 5     # wrong source/admin logins per IP (IPv6: per /64); 0 = no lockout
+auth_failure_window = "10m"
+auth_lockout = "10m"      # a locked-out IP gets 429 whatever it sends
+max_push_per_ip = 32      # open metadata push (SSE) streams per IP (IPv6: per /64); 0 = no limit
+
+# Every mount inherits these unless it sets its own value. Leave a line out to use the
+# built-in default (shown in the comment).
+[defaults.mount]
+# transport = "any"            # or "https_only", "http_only"
+# redirect_to_https = "never"  # or "browsers", or "always": old radios can't follow it
+latency_profile = "standard"   # or "low": smaller burst and chunks, under 1 s server delay
+buffer = "10s"                 # audio kept for slow clients and burst
+# burst = "2s"                 # sent at once to a new listener; profile default
+# chunk_duration = "100ms"     # fan-out granularity; profile default (low: 20ms)
+# send_buffer = "64KiB"        # kernel send buffer per listener; profile default
+# notsent_lowat = "16KiB"      # TCP_NOTSENT_LOWAT per listener; profile default
+max_lag_skips = 3              # slow-client skips before disconnecting (each within 10 min of the last)
+metaint = 16000                # ICY metadata interval in bytes (MP3/AAC)
+metadata_rate_limit = "1s"     # minimum time between title updates
+ogg_chain_on_metadata = true   # titles on Opus/Vorbis/FLAC via a new Ogg chain
+inband_metadata = true         # titles from the source stream itself (Ogg comments, ID3), if no API/updinfo title
+icy_latin1 = false             # ICY titles in Latin-1 for old hardware radios (ș→s, ’→')
+allow_updinfo = true           # Icecast-style /admin/metadata?mode=updinfo
+cors_origins = ["*"]           # web sites allowed to read now-playing JSON
+icy_genre = "Various"          # overrides what the encoder sends (ice-genre)
+icy_url = "https://radio.example.com"
+
+[[mount]]
+path = "/live"
+source_password_env = "CMX_SOURCE_LIVE"
+# Lets playout software update titles without being able to publish audio.
+metadata_password_env = "CMX_METADATA_LIVE"
+max_listeners = 5000
+fallback = "/autodj"           # listeners move here when the live source drops
+fallback_override = true       # ...and back to /live when it returns
+icy_name = "My Station — Live"
+takeover = true                # a new DJ can take over the live mount
+
+[[mount]]
+path = "/autodj"
+source_password_env = "CMX_SOURCE_AUTODJ"
+icy_name = "My Station — AutoDJ"
+
+# A talkback/monitoring mount with minimal delay.
+[[mount]]
+path = "/studio-return"
+source_password_env = "CMX_SOURCE_STUDIO"
+latency_profile = "low"
+cors_origins = []
+
+# A mount that takes its stream from another server (Icecast, Castomatrix or another ICY server).
+# An encoder that publishes here replaces the relay, and gives the mount back when it leaves.
+# [[mount]]
+# path = "/partner"
+# [mount.relay]
+# url = "https://stream.example.com:8443/live"
+# username = "relay"               # only if the stream asks for a login, together with
+# password_env = "CMX_RELAY_PARTNER"  # this: from the environment only, not from secrets_file
+# on_demand = false                # true: connect only while somebody listens
+# reconnect_grace = "10s"          # stay on air, silent, while the relay reconnects

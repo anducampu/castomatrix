@@ -1,0 +1,150 @@
+# Fuzz targets for every parser (docs/SPEC.md "Security"). Run them with scripts/fuzz.sh.
+#
+# A workspace of its own: nothing here is part of the server, so its dependencies are neither in
+# the server's Cargo.lock nor in what deny.toml and THIRD-PARTY-LICENSES cover.
+[package]
+name = "cmx-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+cmx-cli = { path = "../crates/cmx-cli" }
+cmx-codec = { path = "../crates/cmx-codec" }
+cmx-core = { path = "../crates/cmx-core" }
+cmx-icy = { path = "../crates/cmx-icy" }
+cmx-meta = { path = "../crates/cmx-meta" }
+cmx-ogg = { path = "../crates/cmx-ogg" }
+cmx-server = { path = "../crates/cmx-server" }
+libfuzzer-sys = "=0.4.13"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio = { version = "1", features = ["io-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Arithmetic that overflows must be found, not wrapped.
+[profile.release]
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "request"
+path = "fuzz_targets/request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunked"
+path = "fuzz_targets/chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_header"
+path = "fuzz_targets/proxy_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forwarded"
+path = "fuzz_targets/forwarded.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icy"
+path = "fuzz_targets/icy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "detect"
+path = "fuzz_targets/detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mp3"
+path = "fuzz_targets/mp3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "adts"
+path = "fuzz_targets/adts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flac"
+path = "fuzz_targets/flac.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ogg"
+path = "fuzz_targets/ogg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metadata"
+path = "fuzz_targets/metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls"
+path = "fuzz_targets/tls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response"
+path = "fuzz_targets/response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deinterleave"
+path = "fuzz_targets/deinterleave.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import"
+path = "fuzz_targets/import.rs"
+test = false
+doc = false
+bench = false

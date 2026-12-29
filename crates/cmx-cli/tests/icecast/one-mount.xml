@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+<!-- A small station: one mount, short passwords. -->
+<icecast>
+  <location>Cluj</location>
+  <admin>studio@example.com</admin>
+  <limits>
+    <clients>150</clients>
+    <sources>2</sources>
+    <queue-size>524288</queue-size>
+    <client-timeout>30</client-timeout>
+    <header-timeout>15</header-timeout>
+    <source-timeout>10</source-timeout>
+    <burst-size>65535</burst-size>
+  </limits>
+  <authentication>
+    <source-password>studio77</source-password>
+    <relay-password>unused-relay-pw</relay-password>
+    <admin-user>admin</admin-user>
+    <admin-password>hackme</admin-password>
+  </authentication>
+  <hostname>stream.example.com</hostname>
+  <listen-socket><port>8000</port></listen-socket>
+  <mount>
+    <mount-name>/live.mp3</mount-name>
+    <max-listeners>100</max-listeners>
+    <stream-name>Radio Exemplu &amp; Prietenii</stream-name>
+    <stream-description>Muzică bună</stream-description>
+    <stream-url>https://radio.example.com</stream-url>
+    <genre>Various</genre>
+    <bitrate>128</bitrate>
+    <public>1</public>
+  </mount>
+  <fileserve>1</fileserve>
+  <paths>
+    <basedir>/usr/share/icecast2</basedir>
+    <logdir>/var/log/icecast2</logdir>
+    <webroot>/usr/share/icecast2/web</webroot>
+    <adminroot>/usr/share/icecast2/admin</adminroot>
+    <alias source="/" destination="/status.xsl"/>
+  </paths>
+  <logging><accesslog>access.log</accesslog><errorlog>error.log</errorlog><loglevel>3</loglevel></logging>
+  <security><chroot>0</chroot></security>
+</icecast>

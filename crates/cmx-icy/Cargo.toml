@@ -1,0 +1,17 @@
+[package]
+name = "cmx-icy"
+description = "Castomatrix ICY / Icecast-compatible wire protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+cmx-meta.workspace = true
+httparse.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

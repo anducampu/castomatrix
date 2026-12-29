@@ -1,0 +1,68 @@
+PUT /unlisted as source:global-pw: HTTP/1.1 100 Continue
+PUT /unlisted as other:global-pw: HTTP/1.0 401 Authentication Required
+PUT /unlisted as boss:boss-pw: HTTP/1.0 401 Authentication Required
+PUT /unlisted as source:boss-pw: HTTP/1.0 401 Authentication Required
+PUT /own as source:own-pw: HTTP/1.1 100 Continue
+PUT /own as source:global-pw: HTTP/1.0 401 Authentication Required
+PUT /own as boss:boss-pw: HTTP/1.0 401 Authentication Required
+PUT /user as dj:dj-pw: HTTP/1.1 100 Continue
+PUT /user as source:dj-pw: HTTP/1.0 401 Authentication Required
+PUT /user as source:global-pw: HTTP/1.0 401 Authentication Required
+PUT /useronly as dj:global-pw: HTTP/1.1 100 Continue
+PUT /useronly as source:global-pw: HTTP/1.0 401 Authentication Required
+PUT /locked as source:global-pw: HTTP/1.1 100 Continue
+fallback /fnone: mount, fallback, fallback; one who came during the fallback: fallback
+fallback /fone: mount, fallback, mount again; one who came during the fallback: mount again
+fallback /fyes: mount, fallback, fallback; one who came during the fallback: fallback
+fallback /ftrue: mount, fallback, fallback; one who came during the fallback: fallback
+fallback /fzero: mount, fallback, fallback; one who came during the fallback: fallback
+fallback shared, only /pulls is back: the listener of /pulls hears /pulls, the listener of /stays hears /pulls, the listener of /shared hears /pulls
+status, server: {'location': 'Here', 'admin': 'me@example.com', 'host': 'localhost'}
+status, mounts: ['maxminus', 'maxzero', 'named', 'noslash', 'spaces', 'tls', 'twice']
+status /named: {'bitrate': 64, 'genre': 'G', 'server_description': 'D', 'server_name': 'From File', 'server_url': 'http://f.example.com/'}
+status /spaces: {'bitrate': 128, 'genre': 'SG', 'server_description': 'Unspecified description', 'server_name': 'From Source'}
+status /noslash: {'bitrate': 128, 'genre': 'SG', 'server_description': 'Unspecified description', 'server_name': 'From Source'}
+status /twice: {'bitrate': 128, 'genre': 'SG', 'server_description': 'Unspecified description', 'server_name': 'First'}
+source over TLS: HTTP/1.1 100 Continue
+listener /hidden: HTTP/1.0 200 OK
+listener /named: HTTP/1.0 200 OK
+listener /spaces: HTTP/1.0 200 OK
+listener /noslash: HTTP/1.0 200 OK
+listener /twice: HTTP/1.0 200 OK
+listener /maxzero: HTTP/1.0 403 Forbidden
+listener /maxminus: HTTP/1.0 200 OK
+listener /tls: HTTP/1.0 200 OK
+listener on socket 1: HTTP/1.0 200 OK
+listener on socket 3: HTTP/1.0 200 OK
+defaults: PUT /new as source:default-pw: HTTP/1.1 100 Continue; name 'Default Name'; listeners 'HTTP/1.0 200 OK', 'HTTP/1.0 403 Forbidden'
+defaults: PUT /new as source:global-pw: HTTP/1.0 401 Authentication Required
+defaults: PUT /listed as source:default-pw: HTTP/1.1 100 Continue; name 'Default Name'; listeners 'HTTP/1.0 200 OK', 'HTTP/1.0 403 Forbidden'
+defaults: PUT /listed as source:global-pw: HTTP/1.0 401 Authentication Required
+defaults: PUT /listedpw as source:listed-pw: HTTP/1.1 100 Continue; name 'Default Name'; listeners 'HTTP/1.0 200 OK', 'HTTP/1.0 403 Forbidden'
+defaults: PUT /listedpw as source:default-pw: HTTP/1.0 401 Authentication Required
+relays, upstream listeners before anybody listens: 4
+relays, mounts: ['always', 'demand', 'disabled', 'unsaid', 'up']
+relays, listener /always: 'HTTP/1.0 200 OK', audio: True
+relays, listener /unsaid: 'HTTP/1.0 200 OK', audio: True
+relays, listener /demand: 'HTTP/1.0 200 OK', audio: True
+relays, listener /up: 'HTTP/1.0 200 OK', audio: True
+relays, listener /disabled: 'HTTP/1.0 200 OK', audio: True
+relays, listener /nested: 'HTTP/1.0 404 File Not Found', audio: False
+relays-on-demand 1, a relay that says nothing connects by itself: False
+twice: location 'Two', password one 'HTTP/1.0 401 Authentication Required', two 'HTTP/1.1 100 Continue', name 'Two'
+password in the file with spaces around it, sent as ' space-pw ': HTTP/1.1 100 Continue
+password in the file with spaces around it, sent as 'space-pw': HTTP/1.0 401 Authentication Required
+<ssl-certificate>, socket with <ssl>1</ssl>: plain False, TLS True
+<ssl-certificate>, socket with <ssl>yes</ssl>: plain True, TLS False
+<ssl-certificate>, socket with <ssl>true</ssl>: plain True, TLS False
+<ssl-certificate>, socket with <tls>1</tls>: plain True, TLS False
+<ssl-certificate>, socket with <tls>yes</tls>: plain True, TLS False
+<ssl-certificate>, socket with <ssl>0</ssl>: plain True, TLS False
+<ssl-certificate>, socket with <ssl>no</ssl>: plain True, TLS False
+<tls-certificate>, socket with <ssl>1</ssl>: plain True, TLS False
+<tls-certificate>, socket with <ssl>yes</ssl>: plain True, TLS False
+<tls-certificate>, socket with <ssl>true</ssl>: plain True, TLS False
+<tls-certificate>, socket with <tls>1</tls>: plain True, TLS False
+<tls-certificate>, socket with <tls>yes</tls>: plain True, TLS False
+<tls-certificate>, socket with <ssl>0</ssl>: plain True, TLS False
+<tls-certificate>, socket with <ssl>no</ssl>: plain True, TLS False

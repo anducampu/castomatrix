@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/anducampu/castomatrix/blob/main/docs/schema/metadata-post-v1.json",
+  "title": "Castomatrix metadata update (POST /api/v1/mounts/{mount}/metadata), v1",
+  "description": "Body of a metadata update. At most 16 KiB. Unknown fields are rejected. The server also strips control characters and surrounding whitespace, and drops empty values; a text that is empty afterwards counts as absent.",
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    { "required": ["title"] },
+    { "required": ["artist"] },
+    { "required": ["stream_title"] }
+  ],
+  "properties": {
+    "title": { "$ref": "#/$defs/text" },
+    "artist": { "$ref": "#/$defs/text" },
+    "album": { "$ref": "#/$defs/text" },
+    "stream_title": {
+      "$ref": "#/$defs/text",
+      "description": "Sets the ICY 'Artist - Title' text directly, for sources that only have one string."
+    },
+    "artwork_url": {
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^$|^https://[^/?#@ ]+([/?#][!-~]*)?$|^/([!-.0-\\[\\]-~][!-\\[\\]-~]*)?$",
+      "description": "An https: URL, or a path on this server. Never fetched by the server."
+    },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "tags": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": { "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+      "additionalProperties": { "$ref": "#/$defs/text" }
+    },
+    "delay_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 60000,
+      "description": "Apply the change this many milliseconds later."
+    }
+  },
+  "$defs": {
+    "text": { "type": ["string", "null"], "maxLength": 512 }
+  }
+}

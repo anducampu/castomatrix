@@ -1,0 +1,27 @@
+<icecast>
+  <limits><clients>5000</clients><sources>20</sources></limits>
+  <authentication>
+    <source-password>global-source-pw</source-password>
+    <admin-user>admin</admin-user><admin-password>global-admin-pw</admin-password>
+  </authentication>
+  <hostname>stream.example.com</hostname>
+  <listen-socket><port>8000</port></listen-socket>
+  <listen-socket><port>8010</port><shoutcast-mount>/live</shoutcast-mount></listen-socket>
+  <mount type="default">
+    <password>defaults-source-pw</password>
+    <max-listeners>1000</max-listeners>
+    <genre>Talk</genre>
+  </mount>
+  <mount><mount-name>/live</mount-name><password>live-source-pw</password><fallback-mount>/studio2</fallback-mount>
+    <fallback-override>1</fallback-override><max-listeners>-1</max-listeners></mount>
+  <mount><mount-name>/studio2</mount-name><fallback-mount>/autodj</fallback-mount><fallback-override>1</fallback-override></mount>
+  <mount><mount-name>/autodj</mount-name><fallback-mount>/silence.mp3</fallback-mount></mount>
+  <mount><mount-name>/news</mount-name><fallback-mount>/sport</fallback-mount><fallback-override>yes</fallback-override></mount>
+  <mount><mount-name>/sport</mount-name><fallback-mount>/news</fallback-mount></mount>
+  <mount><mount-name>/dj</mount-name><username>dj</username><password>dj-source-pw</password><intro>/intro.mp3</intro></mount>
+  <mount><mount-name>/dj</mount-name><stream-name>Listed twice</stream-name></mount>
+  <mount><mount-name>/test-a</mount-name><mp3-metadata-interval>8192</mp3-metadata-interval><max-listener-duration>3600</max-listener-duration></mount>
+  <mount><mount-name>/test_a</mount-name><password>underscore-pw</password><charset>ISO8859-1</charset></mount>
+  <mount><mount-name>noslash</mount-name></mount>
+  <paths><logdir>/var/log/icecast2</logdir><webroot>/w</webroot><adminroot>/a</adminroot></paths>
+</icecast>

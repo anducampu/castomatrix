@@ -1,0 +1,41 @@
+name: Release
+
+# On a version tag: build the release artefacts (scripts/build-release.sh) and attach them to a
+# *draft* GitHub release. The maintainer reviews and publishes it by hand.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.95.0"
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - name: The tag matches the version in Cargo.toml
+        run: |
+          v=$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "cmx-cli"))')
+          test "v$v" = "$GITHUB_REF_NAME"
+      - run: scripts/build-release.sh
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=docs/releases/$GITHUB_REF_NAME.md
+          [[ -f $notes ]] || { notes=notes.md; echo "Static Linux binaries (x86_64, aarch64) and Debian packages. Checksums in SHA256SUMS." > "$notes"; }
+          kind=(); [[ $GITHUB_REF_NAME != *-* ]] || kind=(--prerelease)   # v0.2.0-alpha.1: never "latest"
+          gh release create "$GITHUB_REF_NAME" --draft "${kind[@]}" --verify-tag --title "Castomatrix $GITHUB_REF_NAME" \
+            --notes-file "$notes" \
+            dist/*.tar.gz dist/*.deb dist/SHA256SUMS

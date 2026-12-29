@@ -1,0 +1,20 @@
+HTTP/2 200 
+date: (date)
+content-type: audio/mpeg
+server: cloudflare
+cache-control: no-cache, no-store
+expires: Mon, 26 Jul 1997 05:00:00 GMT
+pragma: no-cache
+x-content-type-options: nosniff
+icy-name: Castomatrix test — AutoDJ
+icy-pub: 0
+icy-br: 128
+icy-metadata: 1
+castomatrix-start-time: 1266480
+castomatrix-session: (per connection)
+cf-cache-status: DYNAMIC
+strict-transport-security: max-age=15552000; includeSubDomains; preload
+report-to: (removed)
+nel: (removed)
+cf-ray: 0123456789abcdef-SOF
+

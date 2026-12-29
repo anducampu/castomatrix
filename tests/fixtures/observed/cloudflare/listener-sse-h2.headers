@@ -1,0 +1,13 @@
+HTTP/2 200 
+date: (date)
+content-type: text/event-stream; charset=utf-8
+server: cloudflare
+cache-control: no-cache, no-transform
+x-content-type-options: nosniff
+access-control-allow-origin: *
+cf-cache-status: DYNAMIC
+strict-transport-security: max-age=15552000; includeSubDomains; preload
+report-to: (removed)
+nel: (removed)
+cf-ray: 0123456789abcdef-SOF
+

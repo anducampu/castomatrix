@@ -1,0 +1,55 @@
+### esp32-style PUT
+>>> PUT /esp.mp3 HTTP/1.1 | Expect: 100-continue
+HTTP/1.1 100 Continue
+Content-Length: 0
+
+
+after body: b'HTTP/1.0 200 OK\r\n\r\n'
+### busy mount
+>>> PUT /esp.mp3 HTTP/1.1 | Expect: 100-continue
+HTTP/1.0 403 Forbidden
+Server: Icecast 2.4.4
+Connection: Close
+Date: Wed, 18 Nov 2026 01:25:33 GMT
+Content-Type: text/plain; charset=utf-8
+Cache-Control: no-cache, no-store
+Expires: Mon, 26 Jul 1997 05:00:00 GMT
+Pragma: no-cache
+
+Mountpoint in use
+### wrong password
+>>> PUT /bad.mp3 HTTP/1.1 | Expect: 100-continue
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Date: Wed, 18 Nov 2026 01:25:33 GMT
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+Cache-Control: no-cache, no-store
+Expires: Mon, 26 Jul 1997 05:00:00 GMT
+Pragma: no-cache
+
+You need to authenticate
+
+### PUT no Expect
+>>> PUT /noexpect.mp3 HTTP/1.1 | -
+HTTP/1.0 200 OK
+
+
+### legacy SOURCE
+>>> SOURCE /src.mp3 HTTP/1.0 | -
+HTTP/1.0 200 OK
+
+
+### chunked PUT
+>>> PUT /chunk.mp3 HTTP/1.1 | Transfer-Encoding: chunked
+Expect: 100-continue
+HTTP/1.1 100 Continue
+Content-Length: 0
+
+
+### bad mount path
+>>> PUT /../etc HTTP/1.1 | Expect: 100-continue
+
+
+<connection closed by server, no response>

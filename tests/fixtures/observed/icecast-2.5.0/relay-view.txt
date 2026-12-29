@@ -1,0 +1,98 @@
+server: Icecast 2.5.0
+
+== burst
+first byte after 351 ms; it starts 60276 bytes before the source's place when asked, on an MP3 frame: False
+
+== fallback
+GET while on the fallback: HTTP/1.1 200 OK | Server: Icecast 2.5.0 | Connection: Close | Accept-Encoding: identity | Allow: GET, DELETE, OPTIONS | Date: ... | Content-Type: audio/mpeg | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | icy-genre:Fallback | icy-name:Observed | icy-metaint:16000
+the listener stayed connected: True
+live audio stops after 124600 bytes (frame boundary: False); fallback audio found: True
+title b"StreamTitle='';" at -3.69 s from the source leaving, -10.69 s from its return
+title b"StreamTitle='On live';" at -3.69 s from the source leaving, -10.69 s from its return
+title b"StreamTitle='On fallback';" at +0.33 s from the source leaving, -6.67 s from its return
+title b"StreamTitle='';" at +7.45 s from the source leaving, +0.45 s from its return
+
+== login
+no login: HTTP/1.1 401 Authentication Required | Server: Icecast 2.5.0 | Connection: Keep-Alive | Accept-Encoding: identity | Allow: GET, DELETE, OPTIONS | Date: ... | Content-Type: text/xml; charset=utf-8 | WWW-Authenticate: Basic realm="Icecast2 Server" | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | Content-Length: 388 || body b'<?xml version="1.0"?>\n<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"'
+wrong login: HTTP/1.1 401 Authentication Required | Server: Icecast 2.5.0 | Connection: Keep-Alive | Accept-Encoding: identity | Allow: GET, DELETE, OPTIONS | Date: ... | Content-Type: text/xml; charset=utf-8 | WWW-Authenticate: Basic realm="Icecast2 Server" | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | Content-Length: 388 || body b'<?xml version="1.0"?>\n<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"'
+right login: HTTP/1.1 200 OK | Server: Icecast 2.5.0 | Connection: Close | Accept-Encoding: identity | Allow: GET, DELETE, OPTIONS | Date: ... | Content-Type: audio/mpeg | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | icy-name:Observed
+same login 0 s after its last connection closed: [(0.0, '200')]
+same login 0.5 s after its last connection closed: [(0.0, '200')]
+same login 2 s after its last connection closed: [(0.0, '200')]
+same login while its last connection is open: HTTP/1.1 200 OK; the open one: HTTP/1.1 200 OK, ended: False
+
+== mount full
+HTTP/1.1 503 Service Unavailable | Server: Icecast 2.5.0 | Connection: Keep-Alive | Accept-Encoding: identity | Allow: GET, DELETE, OPTIONS | Date: ... | Content-Type: text/xml; charset=utf-8 | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | Content-Length: 405 || body b'<?xml version="1.0"?>\n<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"'
+
+== ogg
+o.flac: head ['Content-Type: audio/ogg']; starts with a page: True; first pages (flags, granule, serial, sequence, bytes): [(2, 0, '382235c0', 0, 79), (0, 0, '382235c0', 1, 83), (0, 622080, '382235c0', 28, 62807), (0, 645120, '382235c0', 29, 62791), (0, 668160, '382235c0', 30, 62791)]
+o.flac: serials 1, streams begun after the first: 0, ended: 0; title update: 'Mountpoint will not accept URL updates  1'
+o.opus: head ['Content-Type: audio/ogg']; starts with a page: True; first pages (flags, granule, serial, sequence, bytes): [(2, 0, 'e4afc0d4', 0, 47), (0, 0, 'e4afc0d4', 1, 90), (0, 192000, 'e4afc0d4', 5, 5763), (0, 240000, 'e4afc0d4', 6, 5770), (0, 288000, 'e4afc0d4', 7, 5711)]
+o.opus: serials 1, streams begun after the first: 0, ended: 0; title update: 'Mountpoint will not accept URL updates  1'
+o.ogg: head ['Content-Type: application/ogg']; starts with a page: True; first pages (flags, granule, serial, sequence, bytes): [(2, 0, '6b8b4567', 0, 58), (0, 0, '6b8b4567', 1, 3903), (0, 270016, '6b8b4567', 13, 4313), (0, 292544, '6b8b4567', 14, 4263), (0, 315072, '6b8b4567', 15, 4291)]
+o.ogg: serials 2, streams begun after the first: 1, ended: 1; title update: 'Metadata update successful  1'
+
+== relay reconnects after 1 s
+it starts -43400 bytes from where the last connection ended
+
+== requests
+HTTP/1.0:
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Close
+Accept-Encoding: identity
+Allow: GET, DELETE, OPTIONS
+Date: ...
+Content-Type: audio/mpeg
+Cache-Control: no-cache, no-store
+Expires: Mon, 26 Jul 1997 05:00:00 GMT
+Pragma: no-cache
+icy-br:128
+icy-description:D
+icy-genre:G
+icy-name:Observed
+icy-pub:1
+icy-url:http://example.invalid
+icy-metaint:16000
+HTTP/1.1: same head
+HTTP/1.1, close, agent: same head
+lower case: same head
+Icy-MetaData: 0: HTTP/1.1 200 OK | Server: Icecast 2.5.0 | Connection: Close | Accept-Encoding: identity | Allow: GET, DELETE, OPTIONS | Date: ... | Content-Type: audio/mpeg | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | icy-br:128 | icy-description:D | icy-genre:G | icy-name:Observed | icy-pub:1 | icy-url:http://example.invalid
+query: same head
+Range: HTTP/1.1 200 OK | Server: Icecast 2.5.0 | Connection: Close | Accept-Encoding: identity | Allow: GET, DELETE, OPTIONS | Date: ... | Content-Type: audio/mpeg | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | icy-br:128 | icy-description:D | icy-genre:G | icy-name:Observed | icy-pub:1 | icy-url:http://example.invalid
+playlist: HTTP/1.1 200 OK | Server: Icecast 2.5.0 | Connection: Close | Accept-Encoding: identity | Allow: GET, PUT, OPTIONS, SOURCE | Date: ... | Content-Type: audio/x-mpegurl | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache
+playlist body: b'http://127.0.0.1:8011/v.mp3\r\n'
+playlist xspf: HTTP/1.1 200 OK | Server: Icecast 2.5.0 | Connection: Keep-Alive | Accept-Encoding: identity | Allow: GET, PUT, OPTIONS, SOURCE | Date: ... | Content-Type: application/xspf+xml; charset=UTF-8 | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | Content-Length: 654
+playlist xspf body: b'<?xml version="1.0" encoding="UTF-8"?>\n<playlist xmlns="http://xspf.org/ns/0/" version="1">\n  <title/>\n  <creator/>\n  <trackList>\n    <track>\n      <location>http://127.0.0.1:8011/v.mp3</location>\n   '
+unknown: HTTP/1.1 404 File Not Found | Server: Icecast 2.5.0 | Connection: Keep-Alive | Accept-Encoding: identity | Allow: GET, PUT, OPTIONS, SOURCE | Date: ... | Content-Type: text/xml; charset=utf-8 | Cache-Control: no-cache, no-store | Expires: Mon, 26 Jul 1997 05:00:00 GMT | Pragma: no-cache | Content-Length: 405
+
+== source leaves
+listener: ('EOF', 0.0) (s after the source closed)
+the listener had everything the source sent: False (979 bytes missing)
+GET meanwhile: HTTP/1.1 404 File Not Found
+
+== source returns
+GET answers HTTP/1.1 200 OK after 0.10 s
+first audio 0.36 s after the source came back; it starts +0 bytes from where the old one ended
+
+== source stalls
+listener: ('EOF', 10.7) (s after the last audio)
+
+== titles
+5000 letters: updinfo answered nothing, and closed the connection
+audio without the blocks is the source's, byte for byte: True (672000 bytes)
+blocks: 42, of them not empty: 15; first block: b"StreamTitle='';\x00"
+plain: after 0.08 s, -3 bytes from where the source was: b"StreamTitle='A - One';"
+apostrophes: after 0.55 s, +8130 bytes from where the source was: b"StreamTitle='Guns N' Roses - Don't';"
+quote-semicolon: after 0.06 s, +255 bytes from where the source was: b"StreamTitle='a';b'; c';"
+utf-8: after 0.54 s, +8002 bytes from where the source was: b"StreamTitle='\xc8\x99\xc4\x83 \xe2\x80\x99';"
+utf-8, charset given: after 0.05 s, +111 bytes from where the source was: b"StreamTitle='&#537;&#259;';"
+latin-1 byte: after 0.53 s, +8172 bytes from where the source was: b"StreamTitle='caf\xe9';"
+markup: after 0.04 s, +134 bytes from where the source was: b'StreamTitle=\'a&b<c>"d&#537;\';'
+markup, charset given: after 0.51 s, +8017 bytes from where the source was: b'StreamTitle=\'a&b<c>"d&#537;&#537;\xe9\';'
+newline and NUL: after 0.02 s, -108 bytes from where the source was: b"StreamTitle='a\nb';"
+empty: after 0.51 s, +8108 bytes from where the source was: b"StreamTitle='a\nb';"
+artist and title: after 0.01 s, +19 bytes from where the source was: b"StreamTitle='The Artist - The Title';"
+with url: after 0.58 s, +7958 bytes from where the source was: b"StreamTitle='The Artist - B';StreamUrl='http://example.invalid/x';"
+3000 letters: after 1.05 s, +15808 bytes from where the source was: b"StreamTitle='The Art"... 3072 bytes, ends b'\x00\x00\x00\x00\x00\x00'
+last: after 0.07 s, -153 bytes from where the source was: b"StreamTitle='The Artist - Z';StreamUrl='http://example.invalid/x';"

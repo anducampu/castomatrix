@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/anducampu/castomatrix/blob/main/docs/schema/metadata-v1.json",
+  "title": "Castomatrix metadata event, format v1",
+  "description": "One metadata change on a mount, as carried by every out-of-band channel (SSE, snapshot, history, status). Empty fields are left out, never sent as \"\" or null. New fields may be added within v1, so clients must ignore fields they don't know.",
+  "type": "object",
+  "required": ["v", "mount", "seq", "at", "origin"],
+  "properties": {
+    "v": { "const": 1, "description": "Format version." },
+    "mount": {
+      "type": "string",
+      "pattern": "^/",
+      "description": "Mount path, e.g. /live."
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Increases by one with every change on the mount. A gap means a missed event. Starts from the time the mount was created (Unix milliseconds), so it goes on across restarts."
+    },
+    "media_time_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Stream position (ms of the mount clock) where the change takes effect."
+    },
+    "at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+      "description": "When the server accepted the change, RFC 3339 in UTC."
+    },
+    "stream_title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The text players show and ICY sends: set directly by the source, or 'Artist - Title'."
+    },
+    "title": { "type": "string", "minLength": 1 },
+    "artist": { "type": "string", "minLength": 1 },
+    "album": { "type": "string", "minLength": 1 },
+    "artwork_url": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Cover art URL. Shown as given; the server never fetches it."
+    },
+    "duration_ms": { "type": "integer", "minimum": 0, "description": "Track length." },
+    "tags": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "minLength": 1 },
+      "additionalProperties": { "type": "string", "minLength": 1 },
+      "description": "Free-form tags such as ISRC, DJ or SHOW."
+    },
+    "origin": {
+      "enum": ["api", "updinfo", "inband", "server"],
+      "description": "Where the change came from. \"server\": the source session ended and its title with it (no title fields)."
+    }
+  },
+  "$defs": {
+    "sync": {
+      "title": "SSE event: sync",
+      "description": "Sent first on /<mount>/metadata?session=<id> (spec 'Timing'): the stream position where that listening session started. A player shows each event once start_time_ms + its playback position >= the event's media_time_ms.",
+      "type": "object",
+      "required": ["session", "start_time_ms"],
+      "properties": {
+        "session": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,64}$" },
+        "start_time_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "history": {
+      "title": "GET /api/v1/mounts/{mount}/history",
+      "description": "The mount's recent events (at most 50), oldest first.",
+      "type": "object",
+      "required": ["v", "mount", "events"],
+      "properties": {
+        "v": { "const": 1 },
+        "mount": { "type": "string", "pattern": "^/" },
+        "events": {
+          "type": "array",
+          "maxItems": 50,
+          "items": { "$ref": "#" }
+        }
+      }
+    }
+  }
+}

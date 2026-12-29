@@ -1,0 +1,221 @@
+//! `castomatrix` — command-line entry point.
+
+#![forbid(unsafe_code)]
+
+mod logging;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use cmx_cli::{hash_password, import};
+use cmx_core::config::{Config, Warning};
+use logging::LogFormat;
+
+#[derive(Parser)]
+#[command(
+    name = "castomatrix",
+    version,
+    about = "Modern, Icecast-compatible streaming server"
+)]
+struct Cli {
+    /// Log format. Logs go to stderr; the level filter comes from `RUST_LOG` (default `info`).
+    #[arg(long, value_enum, default_value_t = LogFormat::Text, global = true)]
+    log_format: LogFormat,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the server.
+    Run {
+        #[arg(short, long, default_value = "castomatrix.toml")]
+        config: PathBuf,
+    },
+    /// Validate a config file and exit. Warnings go to stderr; exit code 1 on an invalid file.
+    CheckConfig {
+        #[arg(short, long, default_value = "castomatrix.toml")]
+        config: PathBuf,
+        /// Print the resolved config (defaults filled in) as TOML on stdout.
+        #[arg(long)]
+        print_effective: bool,
+    },
+    /// Hash a password for server.secrets_file. Asks for it, or reads one line from a pipe.
+    HashPassword {
+        /// The name the config uses (e.g. CMX_SOURCE_LIVE): prints the whole line for the file.
+        name: Option<String>,
+        /// Make a random password, printed on stderr.
+        #[arg(long)]
+        generate: bool,
+    },
+    /// Convert an icecast.xml into a config with hashed passwords, and say what to look at.
+    Import(import::Args),
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let _flush = logging::init(cli.log_format);
+
+    match cli.command {
+        Command::CheckConfig {
+            config,
+            print_effective,
+        } => {
+            let cfg = load(&config)?;
+            // Files the config points to are checked too (the Cloudflare preset's ranges).
+            if let Some(ranges) = cfg.cloudflare_ips()? {
+                tracing::info!(ranges = ranges.len(), "Cloudflare IP ranges loaded");
+            }
+            let mut warnings = report_warnings(&cfg)?.len();
+            for c in cmx_server::tls::cert::Certificates::for_config(&cfg)?.iter() {
+                tracing::info!(cert = %c.files().cert.display(), names = %c.names().join(", "), "certificate loaded");
+                for w in c.warnings(std::time::SystemTime::now()) {
+                    tracing::warn!("{w}");
+                    warnings += 1;
+                }
+            }
+            if print_effective {
+                print!("{}", cfg.to_printable_toml()?);
+            } else {
+                println!(
+                    "{}: OK ({} mounts, {} warnings)",
+                    config.display(),
+                    cfg.mounts.len(),
+                    warnings
+                );
+            }
+            Ok(())
+        }
+        Command::Run { config } => {
+            let cfg = load(&config)?;
+            let warnings = report_warnings(&cfg)?;
+            refuse_weak_passwords(&cfg, &warnings)?;
+            let runtime = runtime()?;
+            runtime.block_on(run(config, cfg))
+        }
+        Command::HashPassword { name, generate } => hash_password::run(name.as_deref(), generate),
+        Command::Import(args) => import::run(&args),
+    }
+}
+
+/// Runs the server until SIGINT or SIGTERM.
+async fn run(path: PathBuf, cfg: Config) -> Result<()> {
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "castomatrix starting");
+    tracing::info!(mounts = cfg.mounts.len(), "config loaded");
+    // Before anything else: an unhandled SIGHUP would end the process.
+    let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(reload_on_sighup(path, reload_tx)?);
+    let server = cmx_server::Server::bind(cfg).await?;
+    let shutdown = shutdown_signal()?;
+    server.run_with_reload(shutdown, reload_rx).await;
+    Ok(())
+}
+
+/// The control runtime: accepting, requests, sources, SSE, the API and
+/// reloads. One worker: listeners, the bulk of the work, have threads of their own
+/// (`server.workers`).
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .context("starting the async runtime")
+}
+
+fn load(path: &Path) -> Result<Config> {
+    Config::load(path).with_context(|| format!("loading {}", path.display()))
+}
+
+/// Resolves on Ctrl+C (SIGINT) or SIGTERM (systemd stop, `docker stop`).
+fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
+    Ok(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    })
+}
+
+/// On each `SIGHUP` (`systemctl reload`): re-reads and validates the config file and hands
+/// it to the server, which applies what it can live and reports each change. A file that
+/// doesn't load is reported and the running config stays.
+fn reload_on_sighup(
+    path: PathBuf,
+    tx: tokio::sync::mpsc::Sender<cmx_server::ReloadRequest>,
+) -> Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hup = signal(SignalKind::hangup()).context("installing the SIGHUP handler")?;
+    Ok(async move {
+        while hup.recv().await.is_some() {
+            tracing::info!(config = %path.display(), "SIGHUP: reloading the config");
+            let cfg = match load(&path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    tracing::error!("reload refused, the running config stays: {e:#}");
+                    continue;
+                }
+            };
+            let checked = report_warnings(&cfg).and_then(|w| refuse_weak_passwords(&cfg, &w));
+            if let Err(e) = checked {
+                tracing::error!("reload refused, the running config stays: {e:#}");
+                continue;
+            }
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            if tx
+                .send(cmx_server::ReloadRequest { config: cfg, reply })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            match answer.await {
+                Ok(Ok(changes)) if changes.is_empty() => tracing::info!("reload: nothing changed"),
+                Ok(Ok(changes)) => {
+                    // The server logged the plan before applying it; here, what didn't apply.
+                    for c in changes.iter().filter(|c| !c.applied) {
+                        tracing::warn!(setting = %c.what, change = %c.detail, "reload: not applied");
+                    }
+                    let pending = changes.iter().filter(|c| !c.applied).count();
+                    tracing::info!(
+                        changes = changes.len(),
+                        not_applied = pending,
+                        "reload done"
+                    );
+                }
+                Ok(Err(e)) => tracing::error!("reload refused, the running config stays: {e}"),
+                Err(_) => return,
+            }
+        }
+    })
+}
+
+/// Logs every config warning. Secret values are never part of a warning. Fails if the secrets
+/// file can't be used.
+fn report_warnings(cfg: &Config) -> Result<Vec<Warning>> {
+    let env = |var: &str| std::env::var(var).ok();
+    let secrets = cfg.secrets_file(env)?;
+    let warnings = cfg.warnings(|var| secrets.get(var).map(str::to_owned).or_else(|| env(var)));
+    for warning in &warnings {
+        tracing::warn!("{warning}");
+    }
+    Ok(warnings)
+}
+
+/// Weak passwords stop `run` unless `server.allow_weak_passwords` is set (spec "Security
+/// model"). `check-config` only warns.
+fn refuse_weak_passwords(cfg: &Config, warnings: &[Warning]) -> Result<()> {
+    let weak = warnings
+        .iter()
+        .filter(|w| matches!(w, Warning::WeakPassword { .. }))
+        .count();
+    if weak > 0 && !cfg.server.allow_weak_passwords {
+        anyhow::bail!(
+            "refusing to start: {weak} weak password(s), see the warnings above \
+             (set server.allow_weak_passwords = true to override)"
+        );
+    }
+    Ok(())
+}

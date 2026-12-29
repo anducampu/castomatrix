@@ -1,0 +1,19 @@
+# Optional socket activation (packaging/systemd/README.md): systemd binds these addresses and
+# hands them to castomatrix.service. Each ListenStream must match a [[listen]] address in the
+# config exactly; a [[listen]] block without one binds its own socket as usual.
+[Unit]
+Description=Castomatrix listening sockets
+
+[Socket]
+# Listeners (the example config's 8080) and sources/admin (8000).
+ListenStream=0.0.0.0:8080
+ListenStream=0.0.0.0:8000
+# A Unix socket for a local reverse proxy; give the proxy's group access. Not in
+# /run/castomatrix: that is the service's RuntimeDirectory, removed at every restart.
+#   ListenStream=/run/castomatrix-http.sock
+#   SocketGroup=www-data
+#   SocketMode=0660
+Service=castomatrix.service
+
+[Install]
+WantedBy=sockets.target

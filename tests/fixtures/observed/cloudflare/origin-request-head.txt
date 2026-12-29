@@ -1,0 +1,13 @@
+HEAD /autodj HTTP/1.1
+Connection: Keep-Alive
+accept: */*
+user-agent: curl/8.5.0
+cf-ray: 0123456789abcdef-FRA
+cdn-loop: cloudflare; loops=1
+CF-Connecting-IP: 203.0.113.7
+CF-IPCountry: XX
+CF-Visitor: {"scheme":"https"}
+X-Forwarded-Proto: https
+x-forwarded-for: 203.0.113.7
+Host: stream.example.com
+accept-encoding: gzip, br

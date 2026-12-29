@@ -1,0 +1,7 @@
+//! What the `castomatrix` command does besides running the server; a library so that the parts that
+//! read files from elsewhere can be fuzzed.
+
+#![forbid(unsafe_code)]
+
+pub mod hash_password;
+pub mod import;

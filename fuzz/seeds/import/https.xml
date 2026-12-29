@@ -1,0 +1,14 @@
+<icecast>
+  <limits><clients>500</clients></limits>
+  <authentication>
+    <source-password>global-source-pw</source-password>
+    <admin-user>admin</admin-user><admin-password>global-admin-pw</admin-password>
+  </authentication>
+  <hostname>stream.example.com</hostname>
+  <listen-socket><port>8000</port></listen-socket>
+  <listen-socket><port>8443</port><ssl>1</ssl></listen-socket>
+  <listen-socket><port>8444</port><bind-address>::1</bind-address><ssl>1</ssl></listen-socket>
+  <mount><mount-name>/live</mount-name></mount>
+  <paths><logdir>/var/log/icecast2</logdir><webroot>/w</webroot><adminroot>/a</adminroot>
+    <ssl-certificate>/etc/icecast2/bundle.pem</ssl-certificate><deny-ip>/etc/icecast2/deny</deny-ip></paths>
+</icecast>

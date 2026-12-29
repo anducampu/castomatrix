@@ -1,0 +1,23 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Local config and secrets — only the example config is committed
+/castomatrix.toml
+*.secrets.toml
+.env
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Release artefacts
+/dist/
+
+# Fuzzing: what the runs find and build (the seeds are committed)
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/

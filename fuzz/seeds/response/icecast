@@ -1,0 +1,7 @@
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Content-Type: audio/mpeg
+icy-name:Obs MP3
+icy-metaint:16000
+
+audio

@@ -1,0 +1,19 @@
+[package]
+name = "cmx-meta"
+description = "Castomatrix canonical metadata model and sanitising"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# Validates format v1 output against docs/schema/metadata-v1.json.
+boon = "0.6"
+
+[lints]
+workspace = true

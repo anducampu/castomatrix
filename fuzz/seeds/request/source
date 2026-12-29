@@ -1,0 +1,6 @@
+SOURCE /live ICE/1.0
+Authorization: Basic c291cmNlOmhhY2ttZQ==
+Content-Type: audio/mpeg
+ice-name: Name
+ice-audio-info: samplerate=48000;channels=2
+

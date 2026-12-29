@@ -1,0 +1,45 @@
+[package]
+name = "cmx-server"
+description = "Castomatrix server: listeners, connection handling, routing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+bytes.workspace = true
+cmx-codec.workspace = true
+cmx-core.workspace = true
+cmx-icy.workspace = true
+cmx-meta.workspace = true
+cmx-ogg.workspace = true
+instant-acme.workspace = true
+# Keys and certificate requests for ACME; certificates for the TLS tests.
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# systemd socket activation (the fd adoption it needs is unsafe, kept out of our crates).
+listenfd.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+# Paused clock for timing tests (rate limits) without real waiting.
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util"] }
+# Status JSON tests compare key order with the observed Icecast documents.
+serde_json = { workspace = true, features = ["preserve_order"] }
+# The history endpoint's output is validated against docs/schema/metadata-v1.json.
+boon = "0.6"
+# Captures log output to check that credentials never appear in it.
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

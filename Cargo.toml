@@ -1,0 +1,79 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0-alpha.1"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/anducampu/castomatrix"
+description = "Modern, secure, Icecast-compatible audio streaming server"
+
+[workspace.dependencies]
+cmx-codec = { path = "crates/cmx-codec", version = "0.2.0-alpha.1" }
+cmx-core = { path = "crates/cmx-core", version = "0.2.0-alpha.1" }
+cmx-icy = { path = "crates/cmx-icy", version = "0.2.0-alpha.1" }
+cmx-meta = { path = "crates/cmx-meta", version = "0.2.0-alpha.1" }
+cmx-ogg = { path = "crates/cmx-ogg", version = "0.2.0-alpha.1" }
+cmx-server = { path = "crates/cmx-server", version = "0.2.0-alpha.1" }
+
+anyhow = "1"
+# Password hashes.
+argon2 = "0.6"
+# The cryptography rustls uses anyway: fingerprints of passwords already checked.
+aws-lc-rs = { version = "1", default-features = false }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+httparse = "1"
+# ACME client. `time` and `x509-parser`: when to renew (RFC 9773).
+instant-acme = { version = "0.8", features = ["time", "x509-parser"] }
+# The system's certificate authorities, for relays.
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# TLS: aws-lc-rs is the cryptography. It is C and assembler, so the musl builds
+# need a C compiler: scripts/musl-env.sh.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# Names and expiry of certificates.
+x509-parser = { version = "0.18", default-features = false }
+# Asks for a password without showing it (`castomatrix hash-password`).
+rpassword = "8"
+# Reads icecast.xml (`castomatrix import`): read only, no `unsafe`, knows line numbers.
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `all` enables the Linux options we need (TCP_NOTSENT_LOWAT, TCP_USER_TIMEOUT).
+listenfd = "1"
+socket2 = { version = "0.6", features = ["all"] }
+thiserror = "2"
+# Each crate names the features it uses.
+tokio = "1"
+# Relays that pull over HTTPS, and the other end of the TLS tests: for listeners and sources the
+# server has a stream type of its own.
+tokio-rustls = { version = "0.26", default-features = false }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+# Set by cargo-fuzz (fuzz/).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# Network input must never panic the server (docs/SPEC.md "Stability"). Tests may unwrap:
+# see clippy.toml.
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Unoptimised, one password hash takes seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

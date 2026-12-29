@@ -1,0 +1,4 @@
+GET /admin/metadata?mode=updinfo&mount=%2Flive&song=A+-+B%C3%A9&charset=UTF-8&pass=secret HTTP/1.0
+User-Agent: Mozilla/5.0
+icy-metadata:1
+

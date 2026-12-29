@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned, so that a release is built with the compiler its soak test ran on. Change it here and in
+# .github/workflows/{ci,release}.yml together, before a release soak, not after it.
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]

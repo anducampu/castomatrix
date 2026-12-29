@@ -1,0 +1,17 @@
+PUT /live HTTP/1.1
+x-forwarded-for: 198.51.100.20
+Authorization: Basic (redacted)
+Ice-Public: 0
+Icy-MetaData: 1
+Content-Type: audio/mpeg
+cf-ray: 0123456789abcdef-FRA
+Connection: Keep-Alive
+Accept: */*
+User-Agent: Lavf/60.16.100
+cdn-loop: cloudflare; loops=1
+CF-Connecting-IP: 198.51.100.20
+CF-IPCountry: DE
+CF-Visitor: {"scheme":"https"}
+X-Forwarded-Proto: https
+Host: stream.example.com:443
+accept-encoding: gzip, br
