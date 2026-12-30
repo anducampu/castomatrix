@@ -989,3 +989,44 @@ async fn an_id_on_two_mounts_is_ended_only_where_it_is_allowed() {
     let list = srv.ask("GET", auto_list, auto, "").await.json();
     assert_eq!(list["listeners"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn listeners_are_moved_to_another_mount() {
+    let srv = start("move", "").await;
+    srv.source("/live", BASIC).await;
+    srv.source("/auto", BASIC).await;
+    let tokens = srv.one_of_each().await;
+    let _a = listen(&srv, srv.addr, "", "").await;
+    let ask = async |token: &str, body: &str| {
+        srv.ask(
+            "PATCH",
+            "/api/v1/mounts/live/listeners",
+            &tokens[token],
+            body,
+        )
+        .await
+    };
+    for (body, status, code) in [
+        ("", 400, "invalid_json"),
+        ("{}", 400, "invalid_json"),
+        (r#"{"mount":"/live"}"#, 400, "invalid_field"),
+        (r#"{"mount":"/none"}"#, 404, "unknown_mount"),
+        (r#"{"mount":"/radio/source"}"#, 409, "not_on_air"),
+    ] {
+        let a = ask("admin", body).await;
+        assert_eq!((a.status, &*a.error()), (status, code), "{body}");
+    }
+    // Only between mounts that are both the token's.
+    let a = ask("operator-auto", r#"{"mount":"/auto"}"#).await;
+    assert_eq!((a.status, &*a.error()), (404, "unknown_mount"));
+    let a = ask("admin", r#"{"mount":"/auto"}"#).await;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(
+        a.json(),
+        json!({"mount":"/live","to":"/auto","moved":1,"stayed":0})
+    );
+    let there = srv
+        .ask("GET", "/api/v1/mounts/auto/listeners", &tokens["admin"], "")
+        .await;
+    assert_eq!(there.json()["total"], 1);
+}

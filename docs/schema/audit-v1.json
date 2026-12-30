@@ -40,6 +40,7 @@
         "relay_started",
         "relay_stopped",
         "listener_ended",
+        "listeners_moved",
         "token_created",
         "token_changed",
         "token_revoked",
@@ -225,6 +226,11 @@
       "type": "string",
       "description": "The relayed stream, without its query."
     },
+    "to": {
+      "type": "string",
+      "description": "The mount to which the listeners of mount were moved.",
+      "pattern": "^/"
+    },
     "listener": {
       "type": "string",
       "description": "The ID of a listener that was disconnected."
@@ -232,7 +238,7 @@
     "connections": {
       "type": "integer",
       "minimum": 0,
-      "description": "Connections that had this ID."
+      "description": "Connections that had this ID, or that were moved."
     },
     "changes": {
       "type": "array",

@@ -51,6 +51,8 @@ events! {
     RelayStopped = "relay_stopped",
     /// By an operator.
     ListenerEnded = "listener_ended",
+    /// By an operator, to the mount `to`.
+    ListenersMoved = "listeners_moved",
     TokenCreated = "token_created",
     TokenChanged = "token_changed",
     TokenRevoked = "token_revoked",
@@ -180,6 +182,8 @@ pub struct Record {
     pub codec: Option<String>,
     /// The other server's address, of a relay.
     pub url: Option<String>,
+    /// The mount to which listeners were moved.
+    pub to: Option<String>,
     /// The ID of a listener.
     pub listener: Option<String>,
     pub connections: Option<u32>,
@@ -215,6 +219,7 @@ impl Record {
             bytes: None,
             codec: None,
             url: None,
+            to: None,
             listener: None,
             connections: None,
             changes: Vec::new(),
@@ -291,6 +296,8 @@ struct Line {
     #[serde(skip_serializing_if = "is_none")]
     url: Option<String>,
     #[serde(skip_serializing_if = "is_none")]
+    to: Option<String>,
+    #[serde(skip_serializing_if = "is_none")]
     listener: Option<String>,
     #[serde(skip_serializing_if = "is_none")]
     connections: Option<u32>,
@@ -349,6 +356,7 @@ impl From<Record> for Line {
             bytes: r.bytes,
             codec: r.codec,
             url: r.url.map(cut),
+            to: r.to,
             listener: r.listener,
             connections: r.connections,
             changes,

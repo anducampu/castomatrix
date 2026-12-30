@@ -135,8 +135,8 @@ pub(crate) struct Pass {
     /// Chunks cut around metadata blocks, for one listener at a time.
     wire: Vec<Bytes>,
     egress: Egress,
-    /// Some listener was told to leave. Looked up once, by the first member.
-    any_cut: Option<bool>,
+    /// Some listener was told to leave or to go to another mount. Looked up once, by the first member.
+    any_call: Option<bool>,
 }
 
 /// Adds up what consecutive listeners of the same requested mount were sent.
@@ -210,7 +210,7 @@ async fn run(relay: Arc<Relay>, mut reader: RingReader) {
                 mount: None,
                 bytes: 0,
             },
-            any_cut: None,
+            any_call: None,
             chunks,
         };
         let mut i = 0;
@@ -243,8 +243,8 @@ where
 {
     fn turn(&mut self, pass: &mut Pass) -> Turn {
         let l = &mut self.listener;
-        if *pass.any_cut.get_or_insert_with(|| l.session.any_cut()) && l.session.is_cut() {
-            // Its own task closes it as it should be.
+        if *pass.any_call.get_or_insert_with(|| l.session.any_call()) && l.session.is_called() {
+            // Its own task closes or moves it as it should be.
             return Turn::Leave;
         }
         // Before writing, as on its own task: the change may be about these very chunks.

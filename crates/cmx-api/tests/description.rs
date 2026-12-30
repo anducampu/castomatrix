@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cmx_api::answers::{NewToken, Reload, TokenChange};
+use cmx_api::answers::{ListenerMove, NewToken, Reload, TokenChange};
 use cmx_api::{Endpoint, OPENAPI};
 use serde_json::{Value, json};
 
@@ -110,6 +110,14 @@ fn requests_fit_their_schemas() {
     ] {
         let taken = serde_json::from_value::<NewToken>(body.clone()).is_ok();
         check("NewToken", body, taken, expected);
+    }
+    for (body, expected) in [
+        (json!({ "mount": "/a" }), true),
+        (json!({}), false),
+        (json!({ "mount": "/a", "ids": [] }), false),
+    ] {
+        let taken = serde_json::from_value::<ListenerMove>(body.clone()).is_ok();
+        check("ListenerMove", body, taken, expected);
     }
     for (body, expected) in [
         (json!({ "priority": 50 }), true),

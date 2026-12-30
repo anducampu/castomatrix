@@ -105,7 +105,7 @@ pub(crate) struct Playing<S> {
     /// Taken from the ring (before `cursor`) but not written yet, ready for the wire: goes out
     /// before anything else. Nearly always empty.
     unwritten: Vec<Bytes>,
-    _slot: ListenerSlot,
+    slot: ListenerSlot,
     /// Its place in the list of listeners, through which it can be told to leave.
     session: SessionGuard,
 }
@@ -133,7 +133,7 @@ impl<S> Playing<S> {
             last_skip: self.last_skip,
             next_sample: self.next_sample,
             unwritten: self.unwritten,
-            _slot: self._slot,
+            slot: self.slot,
             session: self.session,
         })
     }
@@ -345,7 +345,7 @@ where
         last_skip: 0,
         next_sample: Instant::now() + SAMPLE_EVERY,
         unwritten: Vec::new(),
-        _slot: slot,
+        slot,
         session: guard,
         mount,
     })
@@ -441,6 +441,7 @@ where
         if reader.lag() == 0
             && reader.is_open()
             && matches!(l.chain_changed.has_changed(), Ok(false))
+            && !l.session.is_called()
         {
             l.cursor = reader.cursor();
             return Done::InStep(relay);
@@ -458,7 +459,7 @@ where
         // a registration under a lock every listener shares, on every chunk (`BENCHMARKS.md`
         // 2026-11-23).
         let next = reader.next_with(|reader, open| {
-            if open && (l.chain_changed.has_changed().unwrap_or(true) || l.session.is_cut()) {
+            if open && (l.chain_changed.has_changed().unwrap_or(true) || l.session.is_called()) {
                 return Some((Batch::Interrupted, Vec::new()));
             }
             if open && reader.lag() == 0 {
@@ -520,7 +521,16 @@ where
                     chain = l.ctx.mounts.chain(&l.mount.path);
                 }
                 // Where the playing mount is in the (possibly rebuilt) chain, if still in it.
-                let at = chain.iter().position(|m| Arc::ptr_eq(m, &l.playing_mount));
+                let mut at = chain.iter().position(|m| Arc::ptr_eq(m, &l.playing_mount));
+                // Not earlier: kept across a wait, this would be memory for every listener.
+                if relocate(l) {
+                    chain = l.ctx.mounts.chain(&l.mount.path);
+                    // The first that is live, not the fallback it may hear. If it hears that one
+                    // already, it goes on where it is.
+                    at = pick(&chain, None, true)
+                        .map(|(i, _)| i)
+                        .filter(|&i| Arc::ptr_eq(&chain[i], &l.playing_mount));
+                }
                 let Some((next_at, next)) = pick(&chain, at, l.fallback_override) else {
                     // The source's last audio is in the ring already: send it first.
                     let before = l.sent;
@@ -682,6 +692,39 @@ fn on_the_wire<'a>(
         cursor.push(chunk, current, wire);
     }
     wire
+}
+
+/// Makes the listener one of another mount, if it was asked to go there and can: that one sends what
+/// this connection can go on with, has room, and is for this client. Else it stays where it is.
+fn relocate<S>(l: &mut Playing<S>) -> bool {
+    let Some((to, https)) = l.session.destination() else {
+        return false;
+    };
+    let old = Arc::clone(&l.mount);
+    let to = l.ctx.mounts.get(&to).filter(|to| {
+        let config = to.config();
+        crate::transport::admits(&config.settings, l.peer.address())
+            && crate::transport::carries(&config.settings, https)
+            && pick(&l.ctx.mounts.chain(&to.path), None, true)
+                .is_some_and(|(_, next)| can_continue(&l.playing, &next))
+            && l.slot.go_to(to)
+    });
+    let Some(to) = to else {
+        l.session.stays();
+        return false;
+    };
+    if !l.session.goes_to(&to.path) {
+        l.slot.go_back(&old);
+        return false;
+    }
+    let config = to.config();
+    l.fallback_override = config.settings.fallback_override;
+    l.max_lag_skips = config.settings.max_lag_skips;
+    l.chain_changed = to.chain_changed();
+    l.chain_changed.borrow_and_update();
+    tracing::debug!(from = %old.path, to = %to.path, peer = %l.peer, "listener moved by an operator");
+    l.mount = to;
+    true
 }
 
 /// The mount of `chain` a listener should play: the first live one. With `fallback_override`

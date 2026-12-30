@@ -104,6 +104,24 @@ pub struct Listeners<'a> {
     pub next: Option<String>,
 }
 
+/// `PATCH /mounts/{mount}/listeners` takes this.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerMove {
+    /// Where they are to go.
+    pub mount: String,
+}
+
+/// `PATCH /mounts/{mount}/listeners`
+#[derive(Debug, Serialize)]
+pub struct ListenersMoved<'a> {
+    pub mount: &'a str,
+    pub to: &'a str,
+    pub moved: usize,
+    /// Still where they were.
+    pub stayed: usize,
+}
+
 /// One listener.
 #[derive(Debug, Serialize)]
 pub struct Listener {

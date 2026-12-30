@@ -36,6 +36,15 @@ pub(crate) fn admits(mount: &MountSettings, client: Option<std::net::IpAddr>) ->
     !on(&mount.deny_cidrs) && (mount.allow_cidrs.is_empty() || on(&mount.allow_cidrs))
 }
 
+/// Whether the mount may be heard over this kind of connection.
+pub(crate) fn carries(mount: &MountSettings, https: bool) -> bool {
+    match mount.transport {
+        Transport::Any => true,
+        Transport::HttpsOnly => https,
+        Transport::HttpOnly => !https,
+    }
+}
+
 impl Way<'_> {
     /// `https://host[:port]` for a request to `host`: only for a name that is ours, by a
     /// certificate or `hostnames`, so that a made-up `Host` sends nobody elsewhere.

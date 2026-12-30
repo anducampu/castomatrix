@@ -547,6 +547,28 @@ pub(crate) struct ListenerSlot {
     global: Arc<AtomicUsize>,
 }
 
+impl ListenerSlot {
+    /// Gives this place up for one on `to`. False if that is full. The global count stays.
+    pub(crate) fn go_to(&mut self, to: &Arc<MountRuntime>) -> bool {
+        if !take(&to.listeners, to.config().settings.max_listeners) {
+            return false;
+        }
+        let now = to.listeners.load(Ordering::Acquire);
+        to.listener_peak.fetch_max(now, Ordering::AcqRel);
+        to.wanted.notify_one();
+        self.mount.listeners.fetch_sub(1, Ordering::AcqRel);
+        self.mount = Arc::clone(to);
+        true
+    }
+
+    /// Back to the mount it came from, full or not.
+    pub(crate) fn go_back(&mut self, to: &Arc<MountRuntime>) {
+        to.listeners.fetch_add(1, Ordering::AcqRel);
+        self.mount.listeners.fetch_sub(1, Ordering::AcqRel);
+        self.mount = Arc::clone(to);
+    }
+}
+
 impl Drop for ListenerSlot {
     fn drop(&mut self) {
         self.mount.listeners.fetch_sub(1, Ordering::AcqRel);

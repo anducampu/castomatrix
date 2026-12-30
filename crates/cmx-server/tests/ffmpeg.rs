@@ -53,7 +53,8 @@ fn have_ffmpeg() -> bool {
 
 async fn start() -> (SocketAddr, Arc<Mounts>, oneshot::Sender<()>) {
     let cfg = Config::parse(
-        "[[listen]]\naddress = \"127.0.0.1:0\"\n[[mount]]\npath = \"/live\"\nsource_password_env = \"PW\"\n",
+        "[[listen]]\naddress = \"127.0.0.1:0\"\n[[mount]]\npath = \"/live\"\nsource_password_env = \"PW\"\n\
+         [[mount]]\npath = \"/other\"\nsource_password_env = \"PW\"\n[server]\nadmin_password_env = \"PW\"\n",
     )
     .unwrap();
     let server = Server::bind_with_env(cfg, |v| (v == "PW").then(|| PASSWORD.to_owned()))
@@ -104,6 +105,10 @@ fn publish(addr: SocketAddr, kind: Kind) -> Child {
 
 /// ffmpeg publishing a tone in real time for `secs` seconds.
 fn publish_for(addr: SocketAddr, kind: Kind, secs: u32) -> Child {
+    publish_tone(addr, kind, secs, "/live", 440)
+}
+
+fn publish_tone(addr: SocketAddr, kind: Kind, secs: u32, mount: &str, hz: u32) -> Child {
     // One string per codec, split on spaces, so formatting can't scatter the arguments.
     let codec = match kind {
         Kind::Mp3 | Kind::Mp3Legacy => "-c:a libmp3lame -b:a 128k -content_type audio/mpeg -f mp3",
@@ -120,14 +125,14 @@ fn publish_for(addr: SocketAddr, kind: Kind, secs: u32) -> Child {
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:sample_rate=44100",
+            &format!("sine=frequency={hz}:sample_rate=44100"),
             "-t",
             // Ogg tests join 3 s in and pages are ~1 s long: give them a longer stream.
             &secs.to_string(),
         ])
         .args(codec.split(' '))
         .args(["-legacy_icecast", legacy])
-        .arg(format!("icecast://source:{PASSWORD}@{addr}/live"))
+        .arg(format!("icecast://source:{PASSWORD}@{addr}{mount}"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -604,4 +609,104 @@ async fn ffmpeg_decodes_what_a_relay_pulls() {
         one(Kind::OggFlac),
         one(Kind::Flac),
     );
+}
+
+/// The tone that is heard in each tenth of a second, from how often it crosses zero.
+fn tones(pcm: &[u8]) -> Vec<u32> {
+    let samples: Vec<i16> = pcm
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    samples
+        .chunks_exact(4410)
+        .map(|part| {
+            let ups = part.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+            u32::try_from(ups).unwrap() * 10
+        })
+        .collect()
+}
+
+/// A listener that is moved to another mount goes on decoding: first one tone, then the other,
+/// with at most a short part in between that is neither.
+async fn moved(kind: Kind) {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (addr, mounts, _stop) = start().await;
+    let _a = publish_tone(addr, kind, 20, "/live", 440);
+    let _b = publish_tone(addr, kind, 20, "/other", 1000);
+    let wait = async {
+        while !["/live", "/other"]
+            .iter()
+            .all(|m| mounts.stats(m).is_some_and(|s| s.content_type.is_some()))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap();
+    let listener = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-xerror"])
+        .args(["-i", &format!("http://{addr}/live"), "-t", "8"])
+        .args(["-ac", "1", "-ar", "44100", "-f", "s16le", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let ask = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        // admin:a-long-source-password
+        let request = "GET /admin/moveclients?mount=/live&destination=/other HTTP/1.0\r\n\
+                       Authorization: Basic YWRtaW46YS1sb25nLXNvdXJjZS1wYXNzd29yZA==\r\n\r\n";
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.contains("/live to /other: 1<"), "{answer}");
+    };
+    let done = tokio::time::timeout(Duration::from_secs(30), listener.wait_with_output());
+    let ((), out) = tokio::join!(ask, done);
+    let out = out.unwrap().unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    // ffmpeg gives the first frame of every new chain of Ogg FLAC the time of the one before, also
+    // when only the title changed (observed, 2026-12-31), and says so. Nothing is lost.
+    let mut errors = errors.lines().filter(|l| {
+        let known = kind == Kind::OggFlac && l.contains("non monotonically increasing dts");
+        !known && !l.trim().is_empty()
+    });
+    assert!(out.status.success());
+    assert_eq!(errors.next(), None);
+    let tones = tones(&out.stdout);
+    let is = |hz: u32, t: &u32| t.abs_diff(hz) <= 20;
+    let first = tones.iter().filter(|t| is(440, t)).count();
+    let then = tones.iter().rev().take_while(|t| is(1000, t)).count();
+    assert!(first >= 10 && then >= 10, "{tones:?}");
+    assert!(tones.len() - first - then <= 4, "{tones:?}");
+}
+
+#[tokio::test]
+async fn ffmpeg_decodes_mp3_when_moved() {
+    moved(Kind::Mp3).await;
+}
+
+#[tokio::test]
+async fn ffmpeg_decodes_aac_when_moved() {
+    moved(Kind::Aac).await;
+}
+
+#[tokio::test]
+async fn ffmpeg_decodes_opus_when_moved() {
+    moved(Kind::Opus).await;
+}
+
+#[tokio::test]
+async fn ffmpeg_decodes_vorbis_when_moved() {
+    moved(Kind::Vorbis).await;
+}
+
+#[tokio::test]
+async fn ffmpeg_decodes_ogg_flac_when_moved() {
+    moved(Kind::OggFlac).await;
 }

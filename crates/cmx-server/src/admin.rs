@@ -20,7 +20,8 @@ use cmx_icy::query;
 use cmx_icy::request::RequestHead;
 use cmx_meta::Metadata;
 
-use crate::api::{Who, people};
+use crate::api::Who;
+use crate::api::people::{self, MoveEnd};
 use crate::conn::{Ctx, Peer};
 use crate::logins::{Login, Logins};
 use crate::metrics::AuthKind;
@@ -214,7 +215,7 @@ pub(crate) async fn answer(r: Request<'_>, ctx: &Ctx) -> Vec<u8> {
     let (head, peer) = (r.head, r.peer);
     let pairs = query::parse(head.query.as_deref().unwrap_or(""));
     let param = |k: &str| query::get(&pairs, k).map(String::from_utf8_lossy);
-    let changes = matches!(r.endpoint, "killclient" | "killsource");
+    let changes = matches!(r.endpoint, "killclient" | "killsource" | "moveclients");
     if !changes && !matches!(r.endpoint, "stats" | "listmounts" | "listclients") {
         let head_only = head.method == cmx_icy::request::Method::Head;
         return response::simple(
@@ -267,6 +268,11 @@ pub(crate) async fn answer(r: Request<'_>, ctx: &Ctx) -> Vec<u8> {
             let (message, ok) = end_listener(m, number, &who, ctx).await;
             return ice_response(head, 200, "OK", &message, ok);
         }
+        ("moveclients", _, Some(m)) => match param("destination") {
+            // Icecast says which mounts there are.
+            None => show::mounts(Some(m), ctx),
+            Some(to) => return move_listeners(head, m, &to, &who, ctx).await,
+        },
         (_, _, Some(m)) => {
             return match people::stop_source(m, &who, ctx) {
                 EndSource::Ended(_) => ice_response(head, 200, "OK", "Source Removed", true),
@@ -344,4 +350,33 @@ async fn end_listener(m: &Arc<MountRuntime>, number: u64, who: &Who, ctx: &Ctx) 
     } else {
         (format!("Client {number} not found"), false)
     }
+}
+
+/// Icecast says that it moved everybody also when it moved nobody (observed, to a mount of another
+/// format). Here the message has the numbers, and success is when nobody stayed.
+async fn move_listeners(
+    head: &RequestHead,
+    from: &Arc<MountRuntime>,
+    to: &str,
+    who: &Who,
+    ctx: &Ctx,
+) -> Vec<u8> {
+    let bad = |why| ice_response(head, 400, "Bad Request", why, false);
+    let allowed = |m: &Arc<MountRuntime>| who.may(Permission::Operate(&m.path));
+    let Some(to) = ctx.mounts.get(to).filter(allowed) else {
+        return bad("No such destination");
+    };
+    let (moved, stayed) = match people::move_listeners(from, &to, who, ctx).await {
+        MoveEnd::Done { moved, stayed } => (moved, stayed),
+        MoveEnd::SameMount => return bad("supplied mountpoints are identical"),
+        MoveEnd::OffAir => return bad("No such destination"),
+        MoveEnd::Busy => return bad("They are being moved just now"),
+    };
+    let mut message = format!("Clients moved from {} to {}: {moved}", from.path, to.path);
+    if stayed > 0 {
+        message += &format!(
+            ". Not moved: {stayed}, because of another format, no room, no access or no answer"
+        );
+    }
+    ice_response(head, 200, "OK", &message, stayed == 0)
 }

@@ -82,4 +82,20 @@ mod tests {
              &lt;C&gt; 'd'      ș]]&gt;</title><id>7</id></source>\n"
         );
     }
+
+    /// Every character there is. Each is written on its own, so no text can do more than these.
+    #[test]
+    fn no_character_breaks_the_document() {
+        for c in '\0'..=char::MAX {
+            let mut out = String::new();
+            push_text(&mut out, c.encode_utf8(&mut [0; 4]));
+            let escaped = matches!(&*out, "&amp;" | "&lt;" | "&gt;" | "&quot;");
+            // XML 1.0, "Char" and "AttValue".
+            let plain = out.chars().all(|c| {
+                matches!(c, ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)
+                    && !matches!(c, '&' | '<' | '"')
+            });
+            assert!(!out.is_empty() && (escaped || plain), "{c:?} → {out}");
+        }
+    }
 }

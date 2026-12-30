@@ -40,6 +40,7 @@ fn a_record_with_everything_fits_the_schema() {
         bytes: Some(1),
         codec: Some("mp3".into()),
         url: Some("http://x/".into()),
+        to: Some("/other".into()),
         listener: Some("x".into()),
         connections: Some(1),
         changes: vec![Change {

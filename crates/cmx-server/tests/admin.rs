@@ -57,7 +57,12 @@ address = "127.0.0.1:0"
         _ => None,
     })
     .await
-    .unwrap();
+    .unwrap()
+    .with_loader({
+        let file = dir.join("config.toml");
+        std::fs::write(&file, &config).unwrap();
+        move || Config::load(&file).map_err(|e| e.to_string())
+    });
     let ListenAddress::Tcp(addr) = server.local_addresses()[0] else {
         panic!("tcp expected")
     };
@@ -161,17 +166,23 @@ impl Srv {
         between(one.unwrap_or_else(|| panic!("{list}")), "ID").to_owned()
     }
 
-    async fn token(&self, body: &str) -> String {
+    /// A `POST` through the control socket, which may do everything.
+    async fn local(&self, path: &str, body: &str) -> String {
         let mut s = UnixStream::connect(self.dir.join("control.sock"))
             .await
             .unwrap();
         let request = format!(
-            "POST /api/v1/tokens HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /api/v1/{path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         s.write_all(request.as_bytes()).await.unwrap();
         let mut all = String::new();
         s.read_to_string(&mut all).await.unwrap();
+        all
+    }
+
+    async fn token(&self, body: &str) -> String {
+        let all = self.local("tokens", body).await;
         let at = all.find("cmxt_").unwrap_or_else(|| panic!("{all}"));
         all[at..].split('"').next().unwrap().to_owned()
     }
@@ -446,4 +457,389 @@ async fn a_page_on_another_site_changes_nothing() {
         200
     );
     timeout(WAIT, a).await.unwrap().unwrap();
+}
+
+/// Reads until `n` frames made of `fill` came one after the other.
+async fn hears(s: &mut TcpStream, fill: u8, n: usize) {
+    let mut run = 0;
+    let mut buf = [0; 1024];
+    let wait = async {
+        while run < n * 100 {
+            let got = s.read(&mut buf).await.unwrap();
+            assert!(got > 0, "disconnected");
+            for b in &buf[..got] {
+                // Frame headers in between.
+                if *b == fill {
+                    run += 1;
+                } else if !matches!(b, 0xFF | 0xFB | 0x10 | 0) {
+                    run = 0;
+                }
+            }
+        }
+    };
+    timeout(WAIT, wait).await.expect("the other audio");
+}
+
+fn result(body: &str) -> (&str, &str) {
+    (between(body, "message"), between(body, "return"))
+}
+
+const MOVES: &str = "[[mount]]\npath = \"/a\"\nsource_password_env = \"PW\"\n\
+                     [[mount]]\npath = \"/b\"\nsource_password_env = \"PW\"\n\
+                     [[mount]]\npath = \"/small\"\nsource_password_env = \"PW\"\nmax_listeners = 1\n\
+                     [[mount]]\npath = \"/tls\"\nsource_password_env = \"PW\"\ntransport = \"https_only\"\n\
+                     [[mount]]\npath = \"/lan\"\nsource_password_env = \"PW\"\nallow_cidrs = [\"10.0.0.0/8\"]\n\
+                     [[mount]]\npath = \"/off\"\nsource_password_env = \"PW\"\n";
+
+#[tokio::test]
+async fn listeners_are_moved_without_a_new_connection() {
+    let srv = start("move", MOVES).await;
+    let _a = srv.source("/a", 1).await;
+    let b = srv.source("/b", 2).await;
+    let mut one = srv.listen("/a", "One").await;
+    let mut two = srv.listen("/a", "Two").await;
+    hears(&mut one, 1, 3).await;
+    let id = srv.number("/a", "One").await;
+
+    let body = srv.admin("moveclients?mount=/a&destination=/b").await;
+    assert_eq!(result(&body), ("Clients moved from /a to /b: 2", "1"));
+    hears(&mut one, 2, 5).await;
+    hears(&mut two, 2, 5).await;
+    let list = srv.admin("listclients?mount=/b").await;
+    assert_eq!(between(&list, "Listeners"), "2");
+    assert_eq!(srv.number("/b", "One").await, id, "the same ID");
+    assert!(
+        !srv.admin("listclients?mount=/a")
+            .await
+            .contains("<listener>")
+    );
+    let all = srv.admin("stats").await;
+    assert_eq!(between(&all, "listeners"), "2");
+    assert_eq!(
+        between(&all, "listener_connections"),
+        "2",
+        "not counted again"
+    );
+
+    // Who comes to /a later stays there, and the ID ends it where it is now.
+    let mut three = srv.listen("/a", "Three").await;
+    hears(&mut three, 1, 5).await;
+    assert_eq!(
+        srv.admin(&format!("killclient?mount=/a&id={id}"))
+            .await
+            .matches("not found")
+            .count(),
+        1
+    );
+    let body = srv.admin(&format!("killclient?mount=/b&id={id}")).await;
+    assert_eq!(between(&body, "return"), "1");
+    assert!(is_closed(&mut one).await);
+    // It is a listener of /b now: its end is theirs.
+    b.abort();
+    assert!(is_closed(&mut two).await);
+    let all = srv.admin("stats").await;
+    assert_eq!(between(&all, "listeners"), "1");
+}
+
+#[tokio::test]
+async fn who_can_not_be_moved_stays() {
+    let srv = start("stay", MOVES).await;
+    let mut sources = Vec::new();
+    for (mount, fill) in [
+        ("/a", 1),
+        ("/b", 2),
+        ("/small", 3),
+        ("/tls", 4),
+        ("/lan", 5),
+    ] {
+        sources.push(srv.source(mount, fill).await);
+    }
+    let mut one = srv.listen("/a", "One").await;
+    let mut two = srv.listen("/a", "Two").await;
+    for to in ["/tls", "/lan"] {
+        let body = srv
+            .admin(&format!("moveclients?mount=/a&destination={to}"))
+            .await;
+        let (message, done) = result(&body);
+        assert!(
+            message.contains(": 0. Not moved: 2,") && done == "0",
+            "{body}"
+        );
+    }
+    let body = srv.admin("moveclients?mount=/a&destination=/small").await;
+    assert!(body.contains("/small: 1. Not moved: 1,"), "{body}");
+    assert_eq!(
+        between(&srv.admin("listclients?mount=/a").await, "Listeners"),
+        "1"
+    );
+    assert_eq!(
+        between(&srv.admin("listclients?mount=/small").await, "Listeners"),
+        "1"
+    );
+    // Both go on.
+    let mut buf = [0; 60_000];
+    for s in [&mut one, &mut two] {
+        let end = s.read_exact(&mut buf[..20_000]);
+        assert!(timeout(WAIT, end).await.unwrap().is_ok());
+    }
+    for (target, why) in [
+        (
+            "moveclients?mount=/a&destination=/a",
+            "supplied mountpoints are identical",
+        ),
+        (
+            "moveclients?mount=/a&destination=/none",
+            "No such destination",
+        ),
+        (
+            "moveclients?mount=/a&destination=/off",
+            "No such destination",
+        ),
+        (
+            "moveclients?mount=/none&destination=/a",
+            "Source does not exist",
+        ),
+        ("moveclients?destination=/a", "Missing parameter"),
+    ] {
+        let (status, body) = srv.ask(target, ADMIN).await;
+        assert_eq!((status, result(&body)), (400, (why, "0")), "{target}");
+    }
+    let list = srv.admin("moveclients?mount=/a").await;
+    assert!(
+        list.contains("<current_source>/a</current_source>"),
+        "{list}"
+    );
+    assert!(list.contains("<source mount=\"/b\">") && !list.contains("<source mount=\"/a\">"));
+    // Nobody there.
+    let body = srv.admin("moveclients?mount=/b&destination=/a").await;
+    assert_eq!(result(&body), ("Clients moved from /b to /a: 0", "1"));
+}
+
+#[tokio::test]
+async fn many_go_back_and_forth() {
+    let srv = start("many", MOVES).await;
+    let _a = srv.source("/a", 1).await;
+    let _b = srv.source("/b", 2).await;
+    let mut all = Vec::new();
+    for i in 0..200 {
+        all.push(srv.listen("/a", &format!("P{i}.")).await);
+    }
+    // Twice at a time: one of them does it, the other is refused or finds nobody.
+    let (one, two) = tokio::join!(
+        srv.ask("moveclients?mount=/a&destination=/b", ADMIN),
+        srv.ask("moveclients?mount=/a&destination=/b", ADMIN)
+    );
+    let done = [&one, &two];
+    assert!(
+        done.iter().any(|r| r.1.contains("/a to /b: 200<")),
+        "{done:?}"
+    );
+    for s in all.iter_mut().take(20) {
+        hears(s, 2, 1).await;
+    }
+    let body = srv.admin("moveclients?mount=/b&destination=/a").await;
+    assert!(body.contains("/b to /a: 200<"), "{body}");
+    for s in all.iter_mut().take(20) {
+        hears(s, 1, 3).await;
+    }
+    drop(all);
+    while between(&srv.admin("stats").await, "listeners") != "0" {
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// One that takes no audio can't hold the answer up, and is not moved afterwards.
+#[tokio::test]
+async fn a_listener_that_does_not_read_holds_nobody_up() {
+    let srv = start("stuck", MOVES).await;
+    let _b = srv.source("/b", 2).await;
+    let fast = srv.source("/a", 1).await;
+    fast.abort();
+    // Far faster than real time, so that it fills every buffer.
+    let mut src = loop {
+        let mut s = TcpStream::connect(srv.addr).await.unwrap();
+        let head = format!(
+            "SOURCE /a HTTP/1.0\r\nAuthorization: Basic {}\r\nContent-Type: audio/mpeg\r\n\r\n",
+            base64(SOURCE)
+        );
+        s.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        if s.read_exact(&mut answer).await.is_ok() && answer.ends_with(b"200") {
+            break s;
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+    let feed = tokio::spawn(async move {
+        while src.write_all(&mp3(1).repeat(400)).await.is_ok() {
+            sleep(Duration::from_millis(2)).await;
+        }
+    });
+    while !srv
+        .admin("listmounts")
+        .await
+        .contains("<source mount=\"/a\">")
+    {
+        sleep(Duration::from_millis(20)).await;
+    }
+    let small = tokio::net::TcpSocket::new_v4().unwrap();
+    small.set_recv_buffer_size(4096).unwrap();
+    let mut stuck = small.connect(srv.addr).await.unwrap();
+    let request = b"GET /a HTTP/1.0\r\nUser-Agent: Stuck\r\n\r\n";
+    stuck.write_all(request).await.unwrap();
+    let stuck_is_there = async || srv.admin("listclients?mount=/a").await.contains("Stuck");
+    while !stuck_is_there().await {
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_secs(1)).await;
+    let began = std::time::Instant::now();
+    let body = srv.admin("moveclients?mount=/a&destination=/b").await;
+    assert!(body.contains(": 0. Not moved: 1,"), "{body}");
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        began.elapsed()
+    );
+    // The request is over: also when it reads again, it doesn't go there. (If it is too far
+    // behind by then, it is disconnected.)
+    let mut buf = [0; 65536];
+    for _ in 0..50 {
+        if stuck.read(&mut buf).await.is_ok_and(|n| n > 0) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let there = srv.admin("listclients?mount=/b").await;
+    assert_eq!(between(&there, "Listeners"), "0");
+    feed.abort();
+}
+
+/// Listeners go back and forth while sources are replaced, listeners leave, and a reload removes a
+/// mount. Nobody is lost or counted twice.
+#[tokio::test]
+async fn the_counts_stay_right_whatever_else_happens() {
+    let srv = start("storm", MOVES).await;
+    let _a = srv.source("/a", 1).await;
+    let _b = srv.source("/b", 2).await;
+    let mut all = Vec::new();
+    for i in 0..60 {
+        let mut s = srv.listen(if i % 2 == 0 { "/a" } else { "/b" }, "P").await;
+        all.push(tokio::spawn(async move {
+            let mut buf = [0; 4096];
+            let leaves = sleep(Duration::from_millis(if i % 6 == 0 {
+                100 * i
+            } else {
+                60_000
+            }));
+            tokio::pin!(leaves);
+            loop {
+                tokio::select! {
+                    () = &mut leaves => break,
+                    n = s.read(&mut buf) => if n.unwrap_or(0) == 0 { break },
+                }
+            }
+        }));
+    }
+    let moves = async {
+        for i in 0..40 {
+            let (from, to) = if i % 2 == 0 {
+                ("/a", "/b")
+            } else {
+                ("/b", "/a")
+            };
+            srv.ask(&format!("moveclients?mount={from}&destination={to}"), ADMIN)
+                .await;
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let sources = async {
+        for fill in 3..9 {
+            srv.ask("killsource?mount=/b", ADMIN).await;
+            drop(srv.source("/b", fill).await);
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::join!(moves, sources);
+    let count = |xml: String| between(&xml, "listeners").parse::<usize>().unwrap();
+    let open = async || {
+        // Those that just ended are still being taken off.
+        sleep(Duration::from_millis(500)).await;
+        all.iter().filter(|t| !t.is_finished()).count()
+    };
+    let there = open().await;
+    assert_eq!(count(srv.admin("stats").await), there);
+    let mut listed = 0;
+    for mount in ["/a", "/b"] {
+        let list = srv.admin(&format!("listclients?mount={mount}")).await;
+        let lines = list.matches("<listener>").count();
+        assert_eq!(between(&list, "Listeners"), lines.to_string(), "{mount}");
+        listed += lines;
+    }
+    assert_eq!(listed, there);
+
+    // The mount goes away while they are on their way to it.
+    let file = srv.dir.join("config.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    let without = config.replace(
+        "[[mount]]\npath = \"/b\"\nsource_password_env = \"PW\"\n",
+        "",
+    );
+    assert_ne!(config, without);
+    std::fs::write(&file, without).unwrap();
+    let reload = async {
+        let answer = srv.local("reload", r#"{"allow_drops":true}"#).await;
+        assert!(answer.starts_with("HTTP/1.0 200"), "{answer}");
+    };
+    tokio::join!(
+        srv.ask("moveclients?mount=/a&destination=/b", ADMIN),
+        reload
+    );
+    let there = open().await;
+    assert_eq!(count(srv.admin("stats").await), there);
+    let list = srv.admin("listclients?mount=/a").await;
+    assert_eq!(list.matches("<listener>").count(), there);
+    all.iter().for_each(tokio::task::JoinHandle::abort);
+}
+
+/// Who hears a fallback and is moved to that very mount hears every frame once.
+#[tokio::test]
+async fn a_move_to_what_is_heard_already_changes_nothing_in_the_sound() {
+    let srv = start("same", MOUNTS).await;
+    let mut s = TcpStream::connect(srv.addr).await.unwrap();
+    let head = format!(
+        "PUT /auto HTTP/1.0\r\nAuthorization: Basic {}\r\nContent-Type: audio/mpeg\r\n\r\n",
+        base64(SOURCE)
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    let feed = tokio::spawn(async move {
+        for n in 0u64.. {
+            let fill = u8::try_from(n % 200).unwrap() + 1;
+            if s.write_all(&mp3(fill)).await.is_err() {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    });
+    while !srv.admin("listmounts").await.contains("/auto") {
+        sleep(Duration::from_millis(20)).await;
+    }
+    let mut one = srv.listen("/live", "One").await;
+    let mut got = Vec::new();
+    let mut buf = [0; 4096];
+    let mut moved = false;
+    while got.len() < 60_000 {
+        let n = timeout(WAIT, one.read(&mut buf)).await.unwrap().unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&buf[..n]);
+        if got.len() > 20_000 && !moved {
+            moved = true;
+            let body = srv.admin("moveclients?mount=/live&destination=/auto").await;
+            assert!(body.contains(": 1<"), "{body}");
+        }
+    }
+    assert!(srv.admin("listclients?mount=/auto").await.contains("One"));
+    feed.abort();
+    let start = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let fills: Vec<u8> = got[start..].chunks_exact(104).map(|f| f[50]).collect();
+    for w in fills.windows(2) {
+        assert_eq!(u32::from(w[1]), u32::from(w[0]) % 200 + 1, "{fills:?}");
+    }
 }

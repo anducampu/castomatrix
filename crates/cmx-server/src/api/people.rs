@@ -1,8 +1,11 @@
 //! Who listens and who sends: the list of listeners, and ending either.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use cmx_api::answers::{Listener, ListenerEnded, Listeners, SourceEnded};
+use cmx_api::answers::{
+    Listener, ListenerEnded, ListenerMove, Listeners, ListenersMoved, SourceEnded,
+};
 use cmx_audit::Event;
 use cmx_auth::Permission;
 use cmx_icy::query;
@@ -110,6 +113,96 @@ pub(super) fn disconnect(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -> 
         disconnected: told.iter().map(|(_, n)| n).sum(),
     };
     ok(head, &answer)
+}
+
+/// What came of [`move_listeners`].
+pub(crate) enum MoveEnd {
+    Done {
+        moved: usize,
+        stayed: usize,
+    },
+    SameMount,
+    /// Neither the destination nor a fallback of it is on air.
+    OffAir,
+    /// Another request moves them just now.
+    Busy,
+}
+
+/// How long listeners have to go. They look when the next audio comes; one that doesn't take any
+/// stays.
+const MOVE_WAIT: Duration = Duration::from_secs(2);
+
+/// Moves the listeners that asked for `from` to `to`, as if they had asked for that. Those that it
+/// can't be done with without a new connection stay.
+pub(crate) async fn move_listeners(
+    from: &Arc<MountRuntime>,
+    to: &Arc<MountRuntime>,
+    who: &Who,
+    ctx: &Ctx,
+) -> MoveEnd {
+    if Arc::ptr_eq(from, to) {
+        return MoveEnd::SameMount;
+    }
+    let plays = |m: &Arc<MountRuntime>| m.live_info().is_some();
+    if !ctx.mounts.chain(&to.path).iter().any(plays) {
+        return MoveEnd::OffAir;
+    }
+    let Some(moving) = ctx.sessions.ask_to_move(&from.path, &to.path) else {
+        return MoveEnd::Busy;
+    };
+    // Whichever mount of the chain they hear.
+    for m in ctx.mounts.chain(&from.path) {
+        m.ring().nudge();
+    }
+    let (moved, stayed) = moving.done(MOVE_WAIT).await;
+    tracing::info!(from = %from.path, to = %to.path, moved, stayed, by = %who, "listeners moved");
+    let mut record = who.record(Event::ListenersMoved, ctx).on(&from.path);
+    record.to = Some(to.path.to_string());
+    record.connections = Some(u32::try_from(moved).unwrap_or(u32::MAX));
+    ctx.audit.often(record);
+    MoveEnd::Done { moved, stayed }
+}
+
+/// `PATCH /mounts/{mount}/listeners`
+pub(super) async fn change_mount(
+    head: &RequestHead,
+    from: &Arc<MountRuntime>,
+    change: Option<ListenerMove>,
+    who: &Who,
+    ctx: &Ctx,
+) -> Vec<u8> {
+    let Some(change) = change else {
+        let detail = "send the mount to move them to: {\"mount\":\"/other\"}";
+        return error(head, 400, "Bad Request", "invalid_json", detail);
+    };
+    let allowed = |m: &Arc<MountRuntime>| who.may(Permission::Operate(&m.path));
+    let Some(to) = ctx.mounts.get(&change.mount).filter(allowed) else {
+        let detail = "there is no mount to move them to with this name";
+        return error(head, 404, "Not Found", "unknown_mount", detail);
+    };
+    match move_listeners(from, &to, who, ctx).await {
+        MoveEnd::Done { moved, stayed } => {
+            let answer = ListenersMoved {
+                mount: &from.path,
+                to: &to.path,
+                moved,
+                stayed,
+            };
+            ok(head, &answer)
+        }
+        MoveEnd::SameMount => {
+            let detail = "that is the mount they are on";
+            error(head, 400, "Bad Request", "invalid_field", detail)
+        }
+        MoveEnd::OffAir => {
+            let detail = "the mount to move them to is not on air";
+            error(head, 409, "Conflict", "not_on_air", detail)
+        }
+        MoveEnd::Busy => {
+            let detail = "the listeners of this mount are being moved just now";
+            error(head, 409, "Conflict", "busy", detail)
+        }
+    }
 }
 
 /// Asks the source of `m` to leave.

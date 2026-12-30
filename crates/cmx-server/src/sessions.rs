@@ -13,7 +13,7 @@
 //! Above `max` entries, those that left longest ago go first; connected ones never do (the
 //! listener limit bounds them).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -125,6 +125,14 @@ impl Players {
         at
     }
 
+    /// One more entry with the name of another one.
+    fn again(&mut self, at: u16) -> u16 {
+        if let Some((_, count)) = self.list.get_mut(usize::from(at)) {
+            *count += 1;
+        }
+        at
+    }
+
     fn give_back(&mut self, at: u16) {
         let Some((name, count)) = self.list.get_mut(usize::from(at)) else {
             return;
@@ -214,6 +222,68 @@ struct Cut {
     left: u32,
 }
 
+/// The listeners of a mount are asked to go to another one. Lasts as long as its [`Moving`].
+#[derive(Debug)]
+struct Move {
+    to: Arc<str>,
+    /// Those with a higher number came later: they stay.
+    up_to: u64,
+    /// The numbers of those that stay.
+    stay: HashSet<u64>,
+    moved: usize,
+    /// Those that have not decided yet.
+    left: usize,
+    decided: Arc<Notify>,
+}
+
+impl Move {
+    fn asks(&self, number: u64) -> bool {
+        number <= self.up_to && !self.stay.contains(&number)
+    }
+
+    /// One less to wait for.
+    fn decided(&mut self) {
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 {
+            self.decided.notify_one();
+        }
+    }
+}
+
+/// Listeners being moved. Dropping it ends that: who has not decided stays.
+#[derive(Debug)]
+pub(crate) struct Moving {
+    sessions: Arc<Sessions>,
+    from: u32,
+}
+
+impl Moving {
+    /// Waits until everybody has decided, for `limit` at most: how many went, and how many are
+    /// still there.
+    pub(crate) async fn done(self, limit: Duration) -> (usize, usize) {
+        let decided = {
+            let inner = self.sessions.lock();
+            inner.moves.get(&self.from).map(|m| Arc::clone(&m.decided))
+        };
+        if let Some(decided) = decided {
+            let _ = tokio::time::timeout(limit, decided.notified()).await;
+        }
+        let inner = self.sessions.lock();
+        inner
+            .moves
+            .get(&self.from)
+            .map_or((0, 0), |m| (m.moved, m.stay.len() + m.left))
+    }
+}
+
+impl Drop for Moving {
+    fn drop(&mut self) {
+        if self.sessions.lock().moves.remove(&self.from).is_some() {
+            self.sessions.calls.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     map: HashMap<Place, Entry>,
@@ -227,6 +297,10 @@ struct Inner {
     joined: u64,
     players: Players,
     cuts: HashMap<Place, Cut>,
+    /// By the mount that is left.
+    moves: HashMap<u32, Move>,
+    /// Listeners that were moved so far; each got a new number.
+    moved: u64,
 }
 
 impl Inner {
@@ -236,6 +310,28 @@ impl Inner {
             && self.is_departed(&id, generation)
         {
             self.remove(&id);
+        }
+    }
+
+    /// The number of a mount, which it gets with its first listener.
+    fn mount_or_new(&mut self, path: &Arc<str>) -> u32 {
+        self.mount(path).unwrap_or_else(|| {
+            self.mounts.push(Arc::clone(path));
+            u32::try_from(self.mounts.len() - 1).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// A listener left this place.
+    fn leave(&mut self, place: &Place, now: u32) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(e) = self.map.get_mut(place) {
+            e.connected = e.connected.saturating_sub(1);
+            if e.connected == 0 {
+                e.left = now;
+                e.generation = self.generation;
+                self.departed
+                    .push_back((place.clone(), self.generation, now));
+            }
         }
     }
 
@@ -290,9 +386,9 @@ fn is_over(left: u32, now: u32) -> bool {
 pub(crate) struct Sessions {
     /// Most entries (`limits.max_listeners`); replaced on reload.
     max: AtomicUsize,
-    /// `cuts` in [`Inner`], so that listeners take the lock only if there are any. Hardly ever
+    /// `cuts` and `moves` in [`Inner`], so that listeners take the lock only if there are any. Hardly ever
     /// written, and every listener reads it for every chunk: not next to the lock, which is.
-    cuts: Apart<AtomicUsize>,
+    calls: Apart<AtomicUsize>,
     inner: Mutex<Inner>,
     /// Woken on every registration (an SSE client may be waiting for its session).
     registered: Notify,
@@ -329,7 +425,7 @@ impl Sessions {
     fn since(max: usize, began: Instant) -> Arc<Self> {
         Arc::new(Self {
             max: AtomicUsize::new(max.max(1)),
-            cuts: Apart(AtomicUsize::new(0)),
+            calls: Apart(AtomicUsize::new(0)),
             inner: Mutex::default(),
             registered: Notify::new(),
             began,
@@ -357,10 +453,7 @@ impl Sessions {
         let now = self.now();
         let mut guard = self.lock();
         let inner = &mut *guard;
-        let at = inner.mount(mount).unwrap_or_else(|| {
-            inner.mounts.push(Arc::clone(mount));
-            u32::try_from(inner.mounts.len() - 1).unwrap_or(u32::MAX)
-        });
+        let at = inner.mount_or_new(mount);
         let place = Place {
             id: id.clone(),
             mount: at,
@@ -507,7 +600,40 @@ impl Sessions {
 
     /// Listeners so far.
     pub(crate) fn so_far(&self) -> u64 {
-        self.lock().joined
+        let inner = self.lock();
+        inner.joined - inner.moved
+    }
+
+    /// Asks everybody who listens to `from` now to go to `to`. They see it
+    /// ([`SessionGuard::destination`]) when their ring is nudged after this. `None`: they are being
+    /// moved already.
+    pub(crate) fn ask_to_move(self: &Arc<Self>, from: &Arc<str>, to: &Arc<str>) -> Option<Moving> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let at = inner.mount_or_new(from);
+        if inner.moves.contains_key(&at) {
+            return None;
+        }
+        let there = inner.map.iter().filter(|(p, _)| p.mount == at);
+        let left = there.map(|(_, e)| e.connected as usize).sum();
+        let decided = Arc::new(Notify::new());
+        if left == 0 {
+            decided.notify_one();
+        }
+        let ask = Move {
+            to: Arc::clone(to),
+            up_to: inner.joined,
+            stay: HashSet::new(),
+            moved: 0,
+            left,
+            decided,
+        };
+        inner.moves.insert(at, ask);
+        self.calls.0.fetch_add(1, Ordering::Release);
+        Some(Moving {
+            sessions: Arc::clone(self),
+            from: at,
+        })
     }
 
     /// Tells the listeners connected with this ID to leave, on every mount that `may` allows, and
@@ -535,7 +661,7 @@ impl Sessions {
                 left: e.connected,
             };
             if inner.cuts.insert(place, cut).is_none() {
-                self.cuts.0.fetch_add(1, Ordering::Release);
+                self.calls.0.fetch_add(1, Ordering::Release);
             }
         }
         told
@@ -559,14 +685,96 @@ impl SessionGuard {
         self.packed >> MOUNT_BITS
     }
 
-    /// True if any listener was told to leave.
-    pub(crate) fn any_cut(&self) -> bool {
-        self.sessions.cuts.0.load(Ordering::Acquire) != 0
+    /// True if any listener was told to leave or to go to another mount.
+    pub(crate) fn any_call(&self) -> bool {
+        self.sessions.calls.0.load(Ordering::Acquire) != 0
+    }
+
+    /// True if this one was.
+    pub(crate) fn is_called(&self) -> bool {
+        self.any_call() && {
+            let inner = self.sessions.lock();
+            let (place, number) = (self.place(), self.number());
+            inner.cuts.get(&place).is_some_and(|c| number <= c.up_to)
+                || inner
+                    .moves
+                    .get(&place.mount)
+                    .is_some_and(|m| m.asks(number))
+        }
+    }
+
+    /// The mount to which this listener is asked to go, and whether it came through HTTPS.
+    pub(crate) fn destination(&self) -> Option<(Arc<str>, bool)> {
+        if !self.any_call() {
+            return None;
+        }
+        let inner = self.sessions.lock();
+        let place = self.place();
+        let to = inner.moves.get(&place.mount);
+        let to = to.filter(|m| m.asks(self.number()))?;
+        let https = inner.map.get(&place).is_some_and(|e| e.https);
+        Some((Arc::clone(&to.to), https))
+    }
+
+    /// It is not going where it was asked to go.
+    pub(crate) fn stays(&self) {
+        let mut inner = self.sessions.lock();
+        if let Some(m) = inner.moves.get_mut(&self.place().mount)
+            && m.asks(self.number())
+        {
+            m.stay.insert(self.number());
+            m.decided();
+        }
+    }
+
+    /// It went to `to`: a place there instead of this one. False, with nothing changed: it is told
+    /// to leave, or not asked to go any more.
+    pub(crate) fn goes_to(&mut self, to: &Arc<str>) -> bool {
+        let (now, place, number) = (self.sessions.now(), self.place(), self.number());
+        let mut guard = self.sessions.lock();
+        let inner = &mut *guard;
+        if inner.cuts.get(&place).is_some_and(|c| number <= c.up_to) {
+            return false;
+        }
+        let Some(m) = inner.moves.get_mut(&place.mount).filter(|m| m.asks(number)) else {
+            return false;
+        };
+        m.moved += 1;
+        m.decided();
+        let at = inner.mount_or_new(to);
+        let new = Place {
+            id: place.id.clone(),
+            mount: at,
+        };
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.joined += 1;
+        inner.moved += 1;
+        let packed = inner.joined << MOUNT_BITS | u64::from(at);
+        if let Some(e) = inner.map.get(&place) {
+            let entry = Entry {
+                // Another clock.
+                start_ms: NO_START,
+                address: e.address,
+                since: e.since,
+                left: CONNECTED,
+                connected: 1 + inner.map.get(&new).map_or(0, |e| e.connected),
+                generation: inner.generation,
+                player: inner.players.again(e.player),
+                https: e.https,
+            };
+            if let Some(old) = inner.map.insert(new, entry) {
+                inner.players.give_back(old.player);
+            }
+        }
+        inner.leave(&place, now);
+        drop(guard);
+        self.packed = packed;
+        true
     }
 
     /// True if this one was told to leave.
     pub(crate) fn is_cut(&self) -> bool {
-        self.any_cut() && {
+        self.any_call() && {
             let inner = self.sessions.lock();
             inner
                 .cuts
@@ -581,16 +789,14 @@ impl Drop for SessionGuard {
         let (now, place) = (self.sessions.now(), self.place());
         let mut guard = self.sessions.lock();
         let inner = &mut *guard;
-        inner.generation = inner.generation.wrapping_add(1);
-        if let Some(e) = inner.map.get_mut(&place) {
-            e.connected = e.connected.saturating_sub(1);
-            if e.connected == 0 {
-                e.left = now;
-                e.generation = inner.generation;
-                inner
-                    .departed
-                    .push_back((place.clone(), inner.generation, now));
-            }
+        inner.leave(&place, now);
+        if let Some(m) = inner.moves.get_mut(&place.mount)
+            && m.asks(self.number())
+        {
+            m.decided();
+        } else if let Some(m) = inner.moves.get_mut(&place.mount) {
+            // It stayed, and is gone now.
+            m.stay.remove(&self.number());
         }
         if let Some(cut) = inner.cuts.get_mut(&place)
             && self.number() <= cut.up_to
@@ -598,7 +804,7 @@ impl Drop for SessionGuard {
             cut.left = cut.left.saturating_sub(1);
             if cut.left == 0 {
                 inner.cuts.remove(&place);
-                self.sessions.cuts.0.fetch_sub(1, Ordering::Release);
+                self.sessions.calls.0.fetch_sub(1, Ordering::Release);
             }
         }
     }
@@ -856,7 +1062,7 @@ mod tests {
         assert_eq!(told, [("/a".into(), 1)]);
         assert!(a.is_cut() && !b.is_cut());
         drop(a);
-        assert!(s.page("/a", None, 10).0.is_empty() && !b.any_cut());
+        assert!(s.page("/a", None, 10).0.is_empty() && !b.any_call());
         assert_eq!(s.page("/b", None, 10).0.len(), 1);
     }
 
@@ -876,7 +1082,7 @@ mod tests {
         drop((a, b));
         assert!(back.is_cut());
         drop(back);
-        assert!(!other.any_cut(), "nobody left to wait for");
+        assert!(!other.any_call(), "nobody left to wait for");
         assert!(!join().is_cut());
         assert_eq!(end(&s), 0, "it has left");
         assert!(s.lock().cuts.is_empty());

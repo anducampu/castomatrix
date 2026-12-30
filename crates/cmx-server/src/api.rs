@@ -332,6 +332,12 @@ where
         (Endpoint::Mount(_), _, Some(m)) => json(head, 200, "OK", &show::mount(&m, ctx)),
         (Endpoint::Source(_), Method::Get | Method::Head, Some(m)) => show::source(head, &m),
         (Endpoint::Source(_), _, Some(m)) => people::end_source(head, &m, who, ctx),
+        (Endpoint::Listeners(_), Method::Patch, Some(m)) => {
+            match read_json(stream, head, body, ctx).await {
+                Ok(change) => people::change_mount(head, &m, change, who, ctx).await,
+                Err(answer) => answer,
+            }
+        }
         (Endpoint::Listeners(_), _, Some(m)) => people::list(head, &m, who, ctx).await,
         (Endpoint::Listener(id), ..) => people::disconnect(head, id, who, ctx),
         (Endpoint::Metadata(_), _, Some(m)) => {

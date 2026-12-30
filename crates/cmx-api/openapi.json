@@ -161,6 +161,7 @@
                 "relay_started",
                 "relay_stopped",
                 "listener_ended",
+                "listeners_moved",
                 "token_created",
                 "token_changed",
                 "token_revoked",
@@ -529,6 +530,58 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "moveListeners",
+        "summary": "Move the listeners to another mount",
+        "tags": [
+          "listeners"
+        ],
+        "description": "As if they had asked for that mount, without a new connection. Those that this can't be done with stay: when the other mount has another format, no room, or is not for them, and when they take no audio at the moment. The token must be for both mounts. The answer can take two seconds.",
+        "x-role": "operator",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListenerMove"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "How many were moved, and how many stayed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenersMoved"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "429": {
             "$ref": "#/components/responses/TooMany"
@@ -1533,6 +1586,47 @@
           }
         }
       },
+      "ListenerMove": {
+        "type": "object",
+        "description": "Where the listeners are to go.",
+        "required": [
+          "mount"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "mount": {
+            "type": "string",
+            "description": "A mount that is on air."
+          }
+        }
+      },
+      "ListenersMoved": {
+        "type": "object",
+        "description": "Listeners that were moved.",
+        "required": [
+          "mount",
+          "to",
+          "moved",
+          "stayed"
+        ],
+        "properties": {
+          "mount": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "moved": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "stayed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Still where they were."
+          }
+        }
+      },
       "ListenerEnded": {
         "type": "object",
         "description": "A listener that was disconnected.",
@@ -2287,6 +2381,7 @@
               "relay_started",
               "relay_stopped",
               "listener_ended",
+              "listeners_moved",
               "token_created",
               "token_changed",
               "token_revoked",
@@ -2472,6 +2567,11 @@
             "type": "string",
             "description": "The relayed stream, without its query."
           },
+          "to": {
+            "type": "string",
+            "description": "The mount to which the listeners of mount were moved.",
+            "pattern": "^/"
+          },
           "listener": {
             "type": "string",
             "description": "The ID of a listener that was disconnected."
@@ -2479,7 +2579,7 @@
           "connections": {
             "type": "integer",
             "minimum": 0,
-            "description": "Connections that had this ID."
+            "description": "Connections that had this ID, or that were moved."
           },
           "changes": {
             "type": "array",
