@@ -21,7 +21,7 @@ origin/edge scaling, deep per-mount configuration, and a modern security and ope
   `/admin/metadata?mode=updinfo` works on every codec (Icecast refuses it on Opus and FLAC).
 - **Listeners:** burst-on-connect (first audio within 2 ms for 95% of 5,000 listeners on loopback), fallback chains and DJ
   takeover without dropping anyone, slow clients skipped forward instead of blocking the mount.
-- **HTTPS:** certificates from Let's Encrypt, renewed on their own, or your own files; HTTP and HTTPS on one
+- **HTTPS:** certificates from Let's Encrypt, renewed on their own (wildcards too, by DNS), or your own files; HTTP and HTTPS on one
   port if you like.
 - **Relays:** a mount can pull its stream from another Icecast or Castomatrix, so a station can move over
   step by step.

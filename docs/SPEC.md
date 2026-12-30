@@ -429,9 +429,10 @@ v0.1 implements `address` (TCP and Unix), `roles`, `hostnames`, `trusted_proxies
 **Certificates** (v0.2; DNS-01 in v0.3):
 
 - PEM files, in any number of `[[tls.certificate]]` blocks (`cert`, `key`), reloaded when they change, with no dropped listeners. They are looked at every 30 seconds and on a config reload. Files that can't be used (half-written, or a key that doesn't match) leave the certificate in use as it is, with a warning and a metric. At startup, or for a pair new to the config, they are an error.
-- Built-in ACME (`[tls.acme]`) with HTTP-01 and TLS-ALPN-01, renewed with no restart; DNS-01 (Cloudflare and RFC 2136 providers) in v0.3.
+- Built-in ACME (`[tls.acme]`) with HTTP-01, TLS-ALPN-01 and DNS-01 (v0.3), renewed with no restart.
   - One certificate for all `domains`, after the `[[tls.certificate]]` blocks. Nothing is requested without `accept_terms = true`. The account and the certificate with its key are private files under `storage` (`/var/lib/castomatrix/acme`), in a folder per authority, replaced in one step.
   - HTTP-01 is answered on every listener whatever its `hostnames` and roles, TLS-ALPN-01 on every listener with TLS. `allow_cidrs` and `require_trusted_proxy` still apply.
+  - DNS-01 also allows wildcards. `[tls.acme.dns]` names the provider: Cloudflare's API, or a name server that takes updates signed with HMAC-SHA-2 (RFC 2136, RFC 8945). A `CNAME` at `_acme-challenge.…` is followed, so that the secret can belong to a small zone of its own. All records are set first; the authority is told once every name server of the zone that answers has them (at most 2 minutes). Only our own records are removed, by exact name and value, also after a failure, and after a crash with the next order. The secret comes from the environment and is never logged.
   - Renewal is at a random time in the window the authority suggests (RFC 9773), otherwise after two thirds of the lifetime, and at the latest a tenth of it before the end.
   - A failure is logged with the authority's reason and counted (`castomatrix_tls_acme_orders_total`); the next try comes after 5 minutes, doubling up to a day, or at once when `[tls.acme]` changes. The certificate in use stays. Without a certificate yet, the server runs and only HTTPS fails.
 - Cloudflare Origin CA certificates work as ordinary files.
@@ -686,7 +687,7 @@ Castomatrix is written in Rust. It has no garbage-collection pauses, has compile
 | Metrics, logs | `metrics` + Prometheus exporter, `tracing` | MIT |
 | Admin UI | TypeScript SPA embedded in the binary | MIT |
 
-The workspace is split into crates so each part can be tested, fuzzed and reused on its own: `cmx-core` (mounts, ring buffer, config, path rules), `cmx-icy` (ICY and the HTTP/1.x request parser), `cmx-codec` (MP3/ADTS/FLAC frame splitting, chunking), `cmx-server` (listeners, limits, routing, handlers), `cmx-ogg` (from v0.1: page parsing, header capture, chaining), `cmx-hls`, `cmx-webrtc`, `cmx-transcode`, `cmx-meta`, `cmx-auth`, `cmx-audit`, `cmx-api`, `cmx-cli`.
+The workspace is split into crates so each part can be tested, fuzzed and reused on its own: `cmx-core` (mounts, ring buffer, config, path rules), `cmx-icy` (ICY and the HTTP/1.x request parser), `cmx-codec` (MP3/ADTS/FLAC frame splitting, chunking), `cmx-server` (listeners, limits, routing, handlers), `cmx-ogg` (from v0.1: page parsing, header capture, chaining), `cmx-hls`, `cmx-webrtc`, `cmx-transcode`, `cmx-meta`, `cmx-auth`, `cmx-audit`, `cmx-api`, `cmx-dns` (questions to name servers, signed zone changes), `cmx-cli`.
 
 ## v1 scope and roadmap
 

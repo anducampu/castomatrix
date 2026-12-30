@@ -483,10 +483,55 @@ directory = "https://acme-staging-v02.api.letsencrypt.org/directory"   # to try 
   `castomatrix_tls_acme_orders_total{result="failed"}` and on the expiry time below.
 - Port 80 can't be used? `challenge = "tls-alpn-01"` checks on port 443 instead, on a listener with TLS.
 - Listeners with `allow_cidrs` or `require_trusted_proxy` don't let the check in. Behind a CDN that ends TLS
-  use its origin certificates as files. Wildcard names need DNS checks (v0.3).
+  use its origin certificates as files, or the check by DNS below. Wildcard names need that too.
 - The account and the key are kept in `/var/lib/castomatrix/acme`, readable by the service only. With your own
   unit file, add `StateDirectory=castomatrix`, or set `storage`.
 - Another authority: `directory`, and `ca_file` if its own HTTPS uses a private root.
+
+### By DNS (wildcards, or no port 80)
+
+With `challenge = "dns-01"` the server sets a `TXT` record at `_acme-challenge.<name>`, waits until all name servers of the
+zone have it, and removes it after the check. Nothing has to reach this server from the internet, and `*.example.com` works.
+It needs a secret that can change your DNS, so use the check on port 80 if that is enough for you.
+
+At Cloudflare:
+
+```toml
+[tls.acme]
+domains = ["example.com", "*.example.com"]
+accept_terms = true
+challenge = "dns-01"
+
+[tls.acme.dns]
+provider = "cloudflare"
+token_env = "CMX_CLOUDFLARE_TOKEN"
+# zone_id = "…"                     # from the zone's overview page; then the token needs no Zone Read
+```
+
+Make an API token (not the global key) for this zone only, with the permissions `DNS: Edit` and `Zone: Read`.
+
+On your own name server (BIND, Knot, PowerDNS and others that take signed updates, RFC 2136):
+
+```toml
+[tls.acme.dns]
+provider = "rfc2136"
+server = "ns1.example.com"          # the primary; add :port if it isn't 53 (TCP)
+key_name = "castomatrix"
+key_secret_env = "CMX_DNS_KEY"      # in base64, as in the name server's key file
+# key_algorithm = "hmac-sha256"     # or "hmac-sha384", "hmac-sha512"
+```
+
+For BIND: `tsig-keygen castomatrix` makes the key, and in the zone
+`update-policy { grant castomatrix name _acme-challenge.stream.example.com. TXT; };` lets it change this one name only.
+
+- **The secret goes into the environment,** with the packaged service into `/etc/castomatrix/secrets.env`; a change of it needs a
+  restart. `server.secrets_file` holds only hashes and can't be used. It is never logged.
+- **Safer: give the server a small zone of its own.** Point `_acme-challenge.stream.example.com` with a `CNAME` to a name in another
+  zone, such as `stream.acme.example.net`; we follow it and change only that zone. Somebody who steals the secret can't touch the
+  rest of your DNS. It also helps if your DNS is with a provider that isn't listed here.
+- **Outgoing port 53** (UDP and TCP) must be open, to ask the name servers. If none can be asked, the server waits a minute instead.
+- **Your network shows these names differently inside?** Set `resolver = "1.1.1.1:53"`, or another resolver that sees the internet's view.
+- Records that couldn't be removed are named in the journal. They do no harm.
 
 ### Your own files
 

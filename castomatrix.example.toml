@@ -70,6 +70,10 @@ roles = ["sources", "admin"]
 #   domains = ["stream.example.com"]    # port 80 of these names must reach a plain HTTP listener here
 #   accept_terms = true                 # of the certificate authority
 #   directory = "https://acme-staging-v02.api.letsencrypt.org/directory"   # to try it; then remove this line
+#   challenge = "dns-01"                # by a DNS record instead of port 80; also for "*.example.com"
+#   [tls.acme.dns]                      # who sets the record: docs/DEPLOY.md, "By DNS"
+#   provider = "cloudflare"             # or "rfc2136" for your own name server
+#   token_env = "CMX_CLOUDFLARE_TOKEN"  # the environment variable with the API token
 #
 #   [[tls.certificate]]                 # or your own files, one block per certificate; the client's name chooses
 #   cert = "/etc/castomatrix/tls/stream.example.com.pem"   # with its chain
