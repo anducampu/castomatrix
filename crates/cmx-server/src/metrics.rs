@@ -372,6 +372,19 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     let _ = writeln!(out, "castomatrix_connections {open}");
     header(
         &mut out,
+        "castomatrix_connections_refused_total",
+        "counter",
+        "Connections refused, by reason: per_ip, per_ip_rate, full (limits), denied, not_allowed (allow_cidrs, require_trusted_proxy), mount (its allow_cidrs, deny_cidrs).",
+    );
+    for why in crate::gate::Refused::ALL {
+        let (reason, n) = (why.as_str(), ctx.gate.refusals(why));
+        let _ = writeln!(
+            out,
+            "castomatrix_connections_refused_total{{reason=\"{reason}\"}} {n}"
+        );
+    }
+    header(
+        &mut out,
         "castomatrix_auth_failures_total",
         "counter",
         "Failed logins, by endpoint: source (ingest), admin (/admin/*, updinfo), api (/api/*).",

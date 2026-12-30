@@ -71,6 +71,7 @@ fn main() -> Result<()> {
             if let Some(ranges) = cfg.cloudflare_ips()? {
                 tracing::info!(ranges = ranges.len(), "Cloudflare IP ranges loaded");
             }
+            cfg.denied()?;
             let mut warnings = report_warnings(&cfg)?.len();
             for c in cmx_server::tls::cert::Certificates::for_config(&cfg)?.iter() {
                 tracing::info!(cert = %c.files().cert.display(), names = %c.names().join(", "), "certificate loaded");

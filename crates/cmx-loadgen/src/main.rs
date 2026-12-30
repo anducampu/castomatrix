@@ -78,6 +78,10 @@ struct Args {
     /// Ask for ICY metadata (`Icy-MetaData: 1`).
     #[arg(long)]
     icy: bool,
+    /// Each listener is another client of a proxy (`X-Forwarded-For`): the server needs this machine in
+    /// its `trusted_proxies`.
+    #[arg(long)]
+    many_clients: bool,
     /// Report how long this many bytes took to arrive (0: don't), e.g. the size of the burst.
     #[arg(long, default_value_t = 0)]
     burst_bytes: u64,
@@ -92,11 +96,16 @@ struct Args {
     abrupt: u8,
 }
 
+/// How many connections were opened, for [`Target::many`].
+static OPENED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 struct Target {
     addr: String,
     host: String,
     path: String,
     icy: bool,
+    /// Each connection is for another client: `X-Forwarded-For`, as a proxy sends it.
+    many: bool,
     /// For `https://`.
     tls: Option<Tls>,
 }
@@ -130,6 +139,7 @@ fn parse_url(url: &str, ca: Option<&Path>) -> Result<Target> {
         host: authority.to_owned(),
         path: path.to_owned(),
         icy: false,
+        many: false,
         tls,
     })
 }
@@ -318,8 +328,15 @@ async fn listener(
 }
 
 fn request(target: &Target) -> String {
+    let client = if target.many {
+        let n = OPENED.fetch_add(1, Ordering::Relaxed);
+        let ip = std::net::Ipv4Addr::from(0x0A00_0000 + n % 0x00FF_FFFF);
+        format!("X-Forwarded-For: {ip}\r\n")
+    } else {
+        String::new()
+    };
     format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cmx-loadgen\r\n{}\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cmx-loadgen\r\n{client}{}\r\n",
         target.path,
         target.host,
         if target.icy {
@@ -553,6 +570,7 @@ async fn main() -> Result<()> {
             let mut target =
                 parse_url(&args.url.replace("{}", &i.to_string()), args.ca.as_deref())?;
             target.icy = args.icy;
+            target.many = args.many_clients;
             Ok(Arc::new(target))
         })
         .collect::<Result<Vec<_>>>()?;

@@ -190,6 +190,15 @@ fn mask128(v: u128, prefix: u8) -> u128 {
     }
 }
 
+impl Cidr {
+    /// True if `other` is part of this network.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.addr.is_ipv4() == other.addr.is_ipv4()
+            && self.prefix <= other.prefix
+            && self.contains(other.addr)
+    }
+}
+
 impl FromStr for Cidr {
     type Err = NetError;
 
@@ -213,6 +222,16 @@ impl FromStr for Cidr {
             IpAddr::V4(v4) => IpAddr::V4(mask32(u32::from(v4), prefix).into()),
             IpAddr::V6(v6) => IpAddr::V6(mask128(u128::from(v6), prefix).into()),
         };
+        // An IPv4 network written as IPv6 is that network: addresses are compared as IPv4 then.
+        if let IpAddr::V6(v6) = network
+            && let (Some(v4), Some(prefix)) = (v6.to_ipv4_mapped(), prefix.checked_sub(96))
+            && network == addr
+        {
+            return Ok(Self {
+                addr: IpAddr::V4(v4),
+                prefix,
+            });
+        }
         if network != addr {
             return Err(NetError::CidrHostBits {
                 text: text.to_owned(),
@@ -289,9 +308,75 @@ impl fmt::Display for TrustedProxy {
     }
 }
 
-/// Reads a CIDR list file (the Cloudflare preset): one CIDR per line, blank lines and `#`
-/// comments ignored. An empty list is an error: trusting nobody by accident is confusing.
+/// Many networks, as sorted ranges: looking an address up takes a few steps however many there are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Networks {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl Networks {
+    /// True if one of the networks has this address.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match ip.to_canonical() {
+            IpAddr::V4(a) => within(&self.v4, a.into()),
+            IpAddr::V6(a) => within(&self.v6, a.into()),
+        }
+    }
+}
+
+impl FromIterator<Cidr> for Networks {
+    fn from_iter<I: IntoIterator<Item = Cidr>>(nets: I) -> Self {
+        let mut all = Self::default();
+        for net in nets {
+            match net.addr {
+                IpAddr::V4(a) => {
+                    let first = u32::from(a);
+                    all.v4.push((first, first | !mask32(u32::MAX, net.prefix)));
+                }
+                IpAddr::V6(a) => {
+                    let first = u128::from(a);
+                    all.v6
+                        .push((first, first | !mask128(u128::MAX, net.prefix)));
+                }
+            }
+        }
+        join(&mut all.v4);
+        join(&mut all.v6);
+        all
+    }
+}
+
+fn within<T: Ord + Copy>(ranges: &[(T, T)], ip: T) -> bool {
+    let after = ranges.partition_point(|(first, _)| *first <= ip);
+    after > 0 && ranges[after - 1].1 >= ip
+}
+
+/// Sorts ranges and joins those that overlap.
+fn join<T: Ord + Copy>(ranges: &mut Vec<(T, T)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let joined = next.0 <= last.1;
+        if joined {
+            last.1 = last.1.max(next.1);
+        }
+        joined
+    });
+    ranges.shrink_to_fit();
+}
+
+/// Reads a CIDR list file (the Cloudflare preset). An empty list is an error: trusting nobody by
+/// accident is confusing.
 pub fn read_cidr_file(path: &std::path::Path) -> Result<Vec<Cidr>, String> {
+    let out = read_networks(path)?;
+    if out.is_empty() {
+        return Err(format!("{}: no CIDRs in the file", path.display()));
+    }
+    Ok(out)
+}
+
+/// Reads a list of networks: one per line, blank lines and `#` comments ignored.
+pub fn read_networks(path: &std::path::Path) -> Result<Vec<Cidr>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -303,9 +388,6 @@ pub fn read_cidr_file(path: &std::path::Path) -> Result<Vec<Cidr>, String> {
             line.parse()
                 .map_err(|e| format!("{}:{}: {e}", path.display(), i + 1))?,
         );
-    }
-    if out.is_empty() {
-        return Err(format!("{}: no CIDRs in the file", path.display()));
     }
     Ok(out)
 }
@@ -593,5 +675,70 @@ mod tests {
             !tcp_binds_clash(a("0.0.0.0:80"), a("[::]:80")),
             "v6-only binds"
         );
+    }
+
+    #[test]
+    fn networks_find_the_same_as_each_network() {
+        let texts = [
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "10.255.255.255",
+            "11.0.0.0/32",
+            "192.0.2.0/25",
+            "192.0.2.128/25",
+            "::ffff:198.51.100.0/120",
+            "255.255.255.255",
+            "2001:db8::/32",
+            "2001:db8:1::/48",
+            "ffff::/16",
+            "::1",
+        ];
+        let nets: Vec<Cidr> = texts.iter().map(|t| t.parse().unwrap()).collect();
+        let all: Networks = nets.iter().copied().collect();
+        for ip in [
+            "0.0.0.0",
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.1.2.3",
+            "10.255.255.255",
+            "11.0.0.0",
+            "11.0.0.1",
+            "192.0.1.255",
+            "192.0.2.127",
+            "192.0.2.128",
+            "192.0.3.0",
+            "::ffff:192.0.2.9",
+            "198.51.100.7",
+            "255.255.255.254",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::2",
+            "2001:db7:ffff::",
+            "2001:db8:1::5",
+            "2001:db9::",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let slow = nets.iter().any(|n| n.contains(ip));
+            assert_eq!(all.contains(ip), slow, "{ip}");
+        }
+        let everybody: Networks = ["0.0.0.0/0", "::/0"]
+            .map(|n| n.parse().unwrap())
+            .into_iter()
+            .collect();
+        assert!(
+            everybody.contains(IpAddr::from([255; 4]))
+                && everybody.contains(IpAddr::from([255; 16]))
+        );
+        assert!(!Networks::default().contains(IpAddr::from([0; 4])));
+        let net = |t: &str| t.parse::<Cidr>().unwrap();
+        assert_eq!(
+            net("::ffff:198.51.100.0/120").to_string(),
+            "198.51.100.0/24"
+        );
+        assert!(net("10.0.0.0/8").covers(&net("10.1.0.0/16")));
+        assert!(!net("10.1.0.0/16").covers(&net("10.0.0.0/8")));
+        assert!(!net("::/0").covers(&net("10.0.0.0/8")));
     }
 }

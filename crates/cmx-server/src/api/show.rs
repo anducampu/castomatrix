@@ -33,6 +33,8 @@ pub(super) fn server<'a>(cfg: &'a Config, ctx: &Ctx) -> Server<'a> {
         uptime_seconds: ctx.started.elapsed().map_or(0, |t| t.as_secs()),
         ready: ctx.readiness.is_ready() && !ctx.access.is_unusable(),
         connections: ctx.open_connections.load(Ordering::Relaxed),
+        max_connections: cfg.limits.max_connections,
+        max_connections_per_ip: cfg.limits.max_connections_per_ip,
         listeners: ctx.listeners.load(Ordering::Relaxed),
         max_listeners: cfg.limits.max_listeners,
         mounts: mounts.len(),

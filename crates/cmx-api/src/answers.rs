@@ -16,6 +16,9 @@ pub struct Server<'a> {
     /// As `/readyz`.
     pub ready: bool,
     pub connections: usize,
+    pub max_connections: usize,
+    /// Of one address; 0: no limit.
+    pub max_connections_per_ip: u32,
     pub listeners: usize,
     pub max_listeners: usize,
     pub mounts: usize,

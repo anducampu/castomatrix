@@ -15,6 +15,8 @@ pub(crate) struct Way<'a> {
     pub(crate) certificates: &'a Certificates,
     /// The client speaks HTTPS, with us or with a trusted proxy.
     pub(crate) https: bool,
+    /// The client's address, if it has one.
+    pub(crate) client: Option<std::net::IpAddr>,
 }
 
 /// The host of a `Host` header, without the port; brackets stay.
@@ -47,6 +49,15 @@ impl Way<'_> {
         })
     }
 
+    /// The mount's `allow_cidrs` and `deny_cidrs`. Without an address nobody is on a list.
+    pub(crate) fn admits(&self, mount: &MountSettings) -> bool {
+        let on = |list: &[cmx_core::config::Cidr]| {
+            self.client
+                .is_some_and(|ip| list.iter().any(|net| net.contains(ip)))
+        };
+        !on(&mount.deny_cidrs) && (mount.allow_cidrs.is_empty() || on(&mount.allow_cidrs))
+    }
+
     /// The answer for a request that may not go on as it came: a redirect or a refusal. `cors`:
     /// it is for a JSON channel, whose readers on other sites have to see the answer too.
     pub(crate) fn instead(
@@ -69,6 +80,9 @@ impl Way<'_> {
             response::simple(head.version, status, reason, &extra, text, head_only)
         };
         let refused = |text| Some(answer(403, "Forbidden", None, text));
+        if !self.admits(mount) {
+            return refused("this mount is not for your address\n");
+        }
         match (self.https, mount.transport) {
             (true, Transport::HttpOnly) => {
                 return refused("this mount is served over plain HTTP only: use http://\n");
@@ -155,6 +169,7 @@ mod tests {
             listen: &cfg.listen[0],
             certificates: &Certificates::default(),
             https,
+            client: None,
         };
         way.instead(&head(raw), &cfg.mounts[0].settings, false)
             .map(|r| String::from_utf8(r).unwrap())

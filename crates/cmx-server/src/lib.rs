@@ -13,6 +13,7 @@ mod cors;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;
+mod gate;
 mod health;
 mod listen;
 mod lockout;
@@ -57,6 +58,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use conn::{Ctx, Peer};
+use gate::Refused;
 pub use mounts::{MetadataUpdate, MountStats, Mounts};
 use reload::Outcome;
 
@@ -86,6 +88,8 @@ pub enum ServerError {
     Shards(#[source] io::Error),
     #[error("cannot load trusted proxies")]
     TrustedProxies(#[source] cmx_core::config::ConfigError),
+    #[error("cannot load the deny list")]
+    DenyList(#[source] cmx_core::config::ConfigError),
     #[error("cannot load the passwords")]
     Secrets(#[source] cmx_core::config::ConfigError),
     #[error("cannot use the TLS certificates")]
@@ -243,6 +247,7 @@ impl Server {
             .cloudflare_ips()
             .map_err(ServerError::TrustedProxies)?
             .unwrap_or_default();
+        let denied = cfg.denied().map_err(ServerError::DenyList)?;
         let secrets = cfg.secrets_file(&env).map_err(ServerError::Secrets)?;
         let tls = tls::Tls::new()?;
         if cfg.uses_tls() {
@@ -291,6 +296,7 @@ impl Server {
                 readiness: health::Readiness::default(),
                 reloads,
                 tls,
+                gate: gate::Gate::new(&cfg.limits, denied),
                 push_per_ip: sse::PerIp::new(cfg.limits.max_push_per_ip),
                 sessions: sessions::Sessions::new(cfg.limits.max_listeners),
                 metrics: metrics::Metrics::default(),
@@ -332,6 +338,14 @@ impl Server {
     #[must_use]
     pub fn check_certificates_every(mut self, every: Duration) -> Self {
         self.check_certificates = every;
+        self
+    }
+
+    /// Holds connections from this machine to the limits per IP too (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn limit_loopback(self) -> Self {
+        self.ctx.gate.count_loopback();
         self
     }
 
@@ -506,6 +520,7 @@ impl Server {
                 loop {
                     tokio::time::sleep(SAVE_TOKEN_USE_EVERY).await;
                     ctx.access.save_use().await;
+                    ctx.gate.report();
                 }
             }
         });
@@ -648,7 +663,7 @@ async fn apply_reload(
             drops: false,
         });
     }
-    // Even with nothing changed, a reload re-reads the Cloudflare ranges file (its refresh
+    // Even with nothing changed, a reload re-reads the deny list and the Cloudflare ranges file (its refresh
     // script reloads afterwards) and retries listeners that could not be bound before.
     let unchanged = changes.is_empty();
     let cfg = plan.config;
@@ -656,6 +671,7 @@ async fn apply_reload(
         .cloudflare_ips()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    let denied = cfg.denied().map_err(|e| e.to_string())?;
     // Read before anything changes: with one that can't be used, nothing does.
     let certificates = if cfg.uses_tls() {
         Some(ctx.tls.read(&cfg.tls).await?)
@@ -730,11 +746,16 @@ async fn apply_reload(
     }
 
     if unchanged {
-        tracing::info!("reload: no setting changed; Cloudflare ranges re-read, listeners checked");
+        tracing::info!(
+            "reload: no setting changed; Cloudflare ranges and deny list re-read, listeners checked"
+        );
     } else {
         *secrets = new_secrets;
         apply_settings(ctx, &lookup(secrets, &**env), connections, conn_max, &cfg);
     }
+
+    // Also with nothing else changed: the file may have.
+    ctx.gate.set(&cfg.limits, denied);
 
     if ctx.access.is_unusable() {
         let (ctx, cfg) = (Arc::clone(ctx), Arc::clone(&ctx.cfg()));
@@ -1064,11 +1085,27 @@ impl Drop for Open {
 /// `listeners` role may use.
 const RESERVED_CONNECTIONS: usize = 32;
 
+/// A port for the public.
+fn is_public(listen: &ListenConfig) -> bool {
+    listen.roles.contains(&cmx_core::config::Role::Listeners)
+}
+
+/// The longest wait for `limits.max_new_connections` without looking again.
+const PACE_WAIT: Duration = Duration::from_millis(100);
+
 /// A full file table or the like is reported this often at most.
 const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(10);
 
 /// How long a reload waits for retired listeners to close their sockets before binding.
 const RETIRE_WAIT: Duration = Duration::from_secs(2);
+
+/// What an open connection occupies.
+struct Place {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _open: Open,
+    /// Under the limits of its address; `None`: not counted, or not known yet who it is.
+    slot: Option<gate::Slot>,
+}
 
 /// Serves one connection; an audio listener is started and goes on to its shard.
 async fn serve<S>(
@@ -1078,14 +1115,14 @@ async fn serve<S>(
     trust: Arc<proxy::Trust>,
     ctx: Arc<Ctx>,
     shards: &shards::Shards,
-    hold: shards::Hold,
+    mut place: Place,
 ) where
     S: tokio::io::AsyncRead + wire::Wire + sockopt::Tune + shards::Park,
 {
-    if let Some(l) = conn::answer(stream, greeted, listen, trust, ctx).await {
+    if let Some(l) = conn::answer(stream, greeted, listen, trust, ctx, &mut place.slot).await {
         // Boxed: sources and SSE clients hold this task's future for hours.
         if let Some(p) = Box::pin(listen::begin(l)).await {
-            shards.hand_off(p, hold);
+            shards.hand_off(p, Box::new(place));
         }
     }
 }
@@ -1115,13 +1152,21 @@ async fn accept_loop(
     let mut retired = false;
     let mut last_warning: Option<tokio::time::Instant> = None;
     loop {
+        // `limits.max_new_connections`: the others wait in the kernel's queue. Not on the ports of
+        // sources and admins.
+        let wait = ctx
+            .gate
+            .wait()
+            .filter(|_| is_public(&state.borrow().listen));
         let accepted = tokio::select! {
             _ = stop.changed() => break,
             _ = retire.changed() => {
                 retired = true;
                 break;
             }
-            res = accept(&socket) => res,
+            // Not longer than a moment, so that a reload counts soon.
+            () = tokio::time::sleep(wait.unwrap_or_default().min(PACE_WAIT)), if wait.is_some() => continue,
+            res = accept(&socket), if wait.is_none() => res,
         };
         while conns.try_join_next().is_some() {}
         // The listener's settings as of now (a reload may have changed them).
@@ -1142,6 +1187,8 @@ async fn accept_loop(
             Accepted::Tcp(_, addr) => Peer::Tcp(*addr),
             Accepted::Unix(_) => Peer::Unix,
         };
+        let public = is_public(&st.listen);
+        let mut slot = None;
         if let Peer::Tcp(addr) = peer {
             // With a PROXY protocol header this is about the client it names: conn::answer.
             let allowed = st.trust.header.is_some()
@@ -1149,15 +1196,34 @@ async fn accept_loop(
                 || st.listen.allow_cidrs.iter().any(|c| c.contains(addr.ip()));
             if !allowed {
                 tracing::debug!(%peer, "connection refused by allow_cidrs");
+                ctx.gate.refused(Refused::NotAllowed, Some(addr.ip()));
                 continue; // dropping the stream closes it
             }
             if st.trust.require && !st.trust.trusts(addr.ip()) {
                 tracing::debug!(%peer, "connection refused: not a trusted proxy");
+                ctx.gate.refused(Refused::NotAllowed, Some(addr.ip()));
                 continue;
+            }
+            // A proxy's clients are counted, not the proxy, once it has said who they are.
+            let proxy = st.trust.header.is_some() || st.trust.trusts(addr.ip());
+            let entered = if !proxy {
+                ctx.gate.enter(addr.ip(), public)
+            } else if ctx.gate.denies(addr.ip()) {
+                Err(Refused::Denied)
+            } else {
+                Ok(None)
+            };
+            match entered {
+                Ok(s) => slot = s,
+                // No answer: it would cost a TLS handshake each.
+                Err(why) => {
+                    tracing::debug!(%peer, reason = why.as_str(), "connection refused");
+                    ctx.gate.refused(why, Some(addr.ip()));
+                    continue;
+                }
             }
         }
         // Sources, admins and probes keep a few places when the public listeners are flooded.
-        let public = st.listen.roles.contains(&cmx_core::config::Role::Listeners);
         let permit = Arc::clone(&connections).try_acquire_owned().or_else(|e| {
             if public {
                 Err(e)
@@ -1167,10 +1233,17 @@ async fn accept_loop(
         });
         let Ok(permit) = permit else {
             tracing::debug!(%peer, "connection limit reached");
+            ctx.gate.refused(Refused::Full, peer.address());
             continue;
         };
-        let open = Open::new(&ctx.open_connections);
-        let hold: shards::Hold = Box::new((permit, open));
+        if public {
+            ctx.gate.entered();
+        }
+        let mut place = Place {
+            _permit: permit,
+            _open: Open::new(&ctx.open_connections),
+            slot,
+        };
         let ctx = Arc::clone(&ctx);
         let shards = Arc::clone(&shards);
         // Everything but an audio listener is served right here; a listener is
@@ -1179,29 +1252,32 @@ async fn accept_loop(
             let ListenState { listen, trust } = st;
             match accepted {
                 Accepted::Tcp(mut s, _) => {
-                    let Some(mut greeted) = conn::greet(&mut s, peer, &listen, &trust, &ctx).await
+                    let Some(mut greeted) =
+                        conn::greet(&mut s, peer, &listen, &trust, &ctx, &mut place.slot).await
                     else {
                         return;
                     };
                     if listen.tls == cmx_core::config::Tls::Off {
-                        serve(s, greeted, listen, trust, ctx, &shards, hold).await;
+                        serve(s, greeted, listen, trust, ctx, &shards, place).await;
                         return;
                     }
                     // Boxed: plain connections don't pay for its size.
                     let either = listen.tls == cmx_core::config::Tls::Auto;
                     match Box::pin(conn::secure(s, &mut greeted, either, &ctx)).await {
                         Some(conn::Secured::Tls(s)) => {
-                            Box::pin(serve(s, greeted, listen, trust, ctx, &shards, hold)).await;
+                            Box::pin(serve(s, greeted, listen, trust, ctx, &shards, place)).await;
                         }
                         Some(conn::Secured::Plain(s)) => {
-                            serve(s, greeted, listen, trust, ctx, &shards, hold).await;
+                            serve(s, greeted, listen, trust, ctx, &shards, place).await;
                         }
                         None => {}
                     }
                 }
                 Accepted::Unix(mut s) => {
-                    if let Some(greeted) = conn::greet(&mut s, peer, &listen, &trust, &ctx).await {
-                        serve(s, greeted, listen, trust, ctx, &shards, hold).await;
+                    if let Some(greeted) =
+                        conn::greet(&mut s, peer, &listen, &trust, &ctx, &mut place.slot).await
+                    {
+                        serve(s, greeted, listen, trust, ctx, &shards, place).await;
                     }
                 }
             }

@@ -23,7 +23,7 @@ use thiserror::Error;
 use crate::password::{PREFIX, weakness};
 
 pub use net::{
-    Cidr, ListenAddress, ListenConfig, NetError, ProxyProtocol, Role, Tls, TrustedProxy,
+    Cidr, ListenAddress, ListenConfig, NetError, Networks, ProxyProtocol, Role, Tls, TrustedProxy,
     read_cidr_file,
 };
 pub use relay::{RelayConfig, RelayUrl};
@@ -295,6 +295,27 @@ pub struct Limits {
     /// `0`: no per-IP limit.
     #[serde(default = "default_max_push_per_ip")]
     pub max_push_per_ip: usize,
+    /// Open connections one client IP may have (IPv6: per `/64`, and four times as many per `/48`),
+    /// counted apart on `[[listen]]` blocks without the `listeners` role. `0`: no limit.
+    #[serde(default = "default_connections_per_ip")]
+    pub max_connections_per_ip: u32,
+    /// New connections per second of one client IP, once it has used up as many as it may have
+    /// open. `0`: no limit.
+    #[serde(default = "default_new_connections_per_ip")]
+    pub max_new_connections_per_ip: u32,
+    /// New connections per second of everybody together on `[[listen]]` blocks with the
+    /// `listeners` role. More wait their turn. `0`: no limit.
+    #[serde(default)]
+    pub max_new_connections: u32,
+    /// Networks without limits per IP, such as those of relays and monitoring.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_ip_limits: Vec<Cidr>,
+    /// Networks that may not connect, on no port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_cidrs: Vec<Cidr>,
+    /// More of them: a file with one network per line, read at startup and on every reload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_cidrs_file: Option<std::path::PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -327,6 +348,12 @@ impl Default for Limits {
             auth_failure_window: default_auth_window(),
             auth_lockout: default_auth_lockout(),
             max_push_per_ip: default_max_push_per_ip(),
+            max_connections_per_ip: default_connections_per_ip(),
+            max_new_connections_per_ip: default_new_connections_per_ip(),
+            max_new_connections: 0,
+            no_ip_limits: Vec::new(),
+            deny_cidrs: Vec::new(),
+            deny_cidrs_file: None,
         }
     }
 }
@@ -461,6 +488,13 @@ mount_settings! { limits, profile =>
     /// Origins allowed to read the JSON metadata channels from a browser. `["*"]`: any web
     /// site; `[]`: none. Otherwise exact origins such as `"https://radio.example.com"`.
     cors_origins: Vec<String> = vec!["*".to_owned()],
+    /// Networks that may listen here and read the metadata channels. Empty: everybody. Not for
+    /// sources, and not where the mount only plays as a fallback.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allow_cidrs: Vec<Cidr> = Vec::new(),
+    /// Networks that may not, also if `allow_cidrs` has them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    deny_cidrs: Vec<Cidr> = Vec::new(),
     /// `public`, or `private` (listener authentication, from v0.2).
     access: Access = Access::Public,
 }
@@ -682,6 +716,8 @@ pub enum Warning {
     RelayPasswordInClear { mount: String },
     /// A public listen port that a proxied Cloudflare record cannot reach.
     CloudflarePort { addr: std::net::SocketAddr },
+    /// Everybody in the mount's `allow_cidrs` is in its `deny_cidrs` too.
+    MountForNobody { mount: String },
     /// The mount's name ends like an endpoint of the REST API.
     MountLikeEndpoint { mount: String },
     /// Every client may name any address as its own in forwarding headers.
@@ -720,6 +756,10 @@ impl fmt::Display for Warning {
                 "listen address {addr}: Cloudflare does not proxy port {}; behind a proxied \
                  record use 80, 443, 8080 or 8443",
                 addr.port()
+            ),
+            Self::MountForNobody { mount } => write!(
+                f,
+                "mount {mount}: deny_cidrs has everybody that allow_cidrs lets in, so nobody can listen"
             ),
             Self::MountLikeEndpoint { mount } => write!(
                 f,
@@ -771,6 +811,17 @@ impl Config {
                 .map_err(|e| ConfigError::Invalid(format!("server.cloudflare_ips_file: {e}"))),
             _ => Ok(None),
         }
+    }
+
+    /// Everybody in `limits.deny_cidrs` and its file. Read at startup and on reload.
+    pub fn denied(&self) -> Result<Networks, ConfigError> {
+        let mut all = self.limits.deny_cidrs.clone();
+        if let Some(path) = &self.limits.deny_cidrs_file {
+            let more = net::read_networks(path)
+                .map_err(|e| ConfigError::Invalid(format!("limits.deny_cidrs_file: {e}")))?;
+            all.extend(more);
+        }
+        Ok(all.into_iter().collect())
     }
 
     /// True if any listener speaks TLS, so that the certificates are needed.
@@ -1244,6 +1295,14 @@ impl Config {
                 });
             }
         }
+        for m in &self.mounts {
+            let (allow, deny) = (&m.settings.allow_cidrs, &m.settings.deny_cidrs);
+            if !allow.is_empty() && allow.iter().all(|a| deny.iter().any(|d| d.covers(a))) {
+                out.push(Warning::MountForNobody {
+                    mount: m.path.clone(),
+                });
+            }
+        }
         let any = !self.tls.certificates.is_empty() || self.tls.acme.is_some();
         if !self.uses_tls() && any {
             out.push(Warning::UnusedCertificates);
@@ -1400,6 +1459,12 @@ fn default_auth_max_failures() -> u32 {
 }
 fn default_auth_window() -> Duration {
     Duration::from_secs(600)
+}
+fn default_connections_per_ip() -> u32 {
+    500
+}
+fn default_new_connections_per_ip() -> u32 {
+    50
 }
 fn default_max_push_per_ip() -> usize {
     // A browser opens one per tab; room for a household or a small office behind one NAT.
@@ -2405,6 +2470,59 @@ mod tests {
             "days = 5",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limits_and_lists_of_addresses() {
+        let parse = |limits: &str, defaults: &str, mount: &str| {
+            Config::parse(&format!(
+                "[limits]\n{limits}\n[defaults.mount]\n{defaults}\n[[listen]]\naddress = \"127.0.0.1:80\"\n[[mount]]\npath = \"/a\"\n{mount}\n[[mount]]\npath = \"/b\""
+            ))
+        };
+        let c = parse("", "", "").unwrap();
+        let l = &c.limits;
+        assert_eq!(
+            (
+                l.max_connections_per_ip,
+                l.max_new_connections_per_ip,
+                l.max_new_connections
+            ),
+            (500, 50, 0)
+        );
+        let file = std::env::temp_dir().join(format!("cmx-deny-{}.txt", std::process::id()));
+        std::fs::write(&file, "# none yet\n").unwrap();
+        let limits = format!(
+            "no_ip_limits = [\"198.51.100.0/24\"]\ndeny_cidrs = [\"203.0.113.7\"]\ndeny_cidrs_file = {file:?}"
+        );
+        let c = parse(
+            &limits,
+            "deny_cidrs = [\"10.0.0.0/8\"]",
+            "allow_cidrs = [\"10.1.0.0/16\"]",
+        );
+        let c = c.unwrap();
+        assert_eq!(Config::parse(&c.to_effective_toml().unwrap()).unwrap(), c);
+        assert_eq!(c.mounts[1].settings.deny_cidrs.len(), 1);
+        let nobody = Warning::MountForNobody { mount: "/a".into() };
+        assert!(c.warnings(|_| None).contains(&nobody));
+        let ip = |s: &str| s.parse().unwrap();
+        assert!(c.denied().unwrap().contains(ip("203.0.113.7")));
+        std::fs::write(&file, "192.0.2.0/24  # them\n\n2001:db8::/32\n").unwrap();
+        let denied = c.denied().unwrap();
+        assert!(denied.contains(ip("192.0.2.200")) && denied.contains(ip("2001:db8::1")));
+        std::fs::write(&file, "192.0.2.0/24\nnonsense\n").unwrap();
+        let e = c.denied().unwrap_err().to_string();
+        assert!(
+            e.contains("limits.deny_cidrs_file") && e.contains(":2:"),
+            "{e}"
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert!(c.denied().is_err());
+        for bad in [
+            "deny_cidrs = [\"10.1.0.0/8\"]",
+            "max_connections_per_ip = -1",
+        ] {
+            assert!(parse(bad, "", "").is_err(), "{bad}");
         }
     }
 }

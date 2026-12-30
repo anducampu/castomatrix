@@ -9,6 +9,7 @@ use cmx_icy::request::{HeadError, HeadLimits, Method, RequestHead, Version, pars
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{timeout, timeout_at};
 
+use crate::gate::{Refused, Slot};
 use crate::metrics::Handshake;
 use crate::mounts::Mounts;
 use crate::response;
@@ -42,6 +43,8 @@ pub(crate) struct Ctx {
     pub(crate) reserved: Arc<tokio::sync::Semaphore>,
     /// Listening sessions for timed titles (`Castomatrix-Session`, SSE `sync`).
     pub(crate) sessions: Arc<crate::sessions::Sessions>,
+    /// Who may connect, and how often.
+    pub(crate) gate: crate::gate::Gate,
     /// Open metadata push streams per client IP (`limits.max_push_per_ip`).
     pub(crate) push_per_ip: Arc<crate::sse::PerIp>,
     /// For the listeners with `tls`.
@@ -169,6 +172,28 @@ fn allowed(listen: &ListenConfig, header: &cmx_icy::proxy::Header, peer: Peer) -
         || listen.allow_cidrs.iter().any(|c| c.contains(ip))
 }
 
+/// Counts a client that a proxy names, now that it is known.
+fn enter(
+    peer: Peer,
+    listen: &ListenConfig,
+    ctx: &Ctx,
+    slot: &mut Option<Slot>,
+) -> Result<(), Refused> {
+    let Some(ip) = peer.address() else {
+        return Ok(());
+    };
+    match ctx.gate.enter(ip, crate::is_public(listen)) {
+        Ok(s) => {
+            *slot = s;
+            Ok(())
+        }
+        Err(why) => {
+            ctx.gate.refused(why, Some(ip));
+            Err(why)
+        }
+    }
+}
+
 /// A connection whose request is still to come.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Greeted {
@@ -189,6 +214,7 @@ pub(crate) async fn greet<S>(
     listen: &ListenConfig,
     trust: &crate::proxy::Trust,
     ctx: &Ctx,
+    slot: &mut Option<Slot>,
 ) -> Option<Greeted>
 where
     S: AsyncRead + Unpin,
@@ -220,6 +246,15 @@ where
             let peer = crate::proxy::named(peer, &header);
             if !allowed(listen, &header, peer) {
                 tracing::debug!(%peer, "connection refused by allow_cidrs");
+                ctx.gate.refused(Refused::NotAllowed, peer.address());
+                return None;
+            }
+            // Before TLS. If the balancer names another proxy, its request will say who it is.
+            if let Peer::Forwarded { client, .. } = peer
+                && !trust.trusts(client)
+                && let Err(why) = enter(peer, listen, ctx, slot)
+            {
+                tracing::debug!(%peer, reason = why.as_str(), "connection refused");
                 return None;
             }
             named = Some(header);
@@ -325,6 +360,7 @@ pub(crate) async fn answer<S>(
     listen: Arc<ListenConfig>,
     trust: Arc<crate::proxy::Trust>,
     ctx: Arc<Ctx>,
+    slot: &mut Option<Slot>,
 ) -> Option<Listener<S>>
 where
     S: AsyncRead + crate::wire::Wire + crate::sockopt::Tune,
@@ -402,6 +438,22 @@ where
     }
     let version = head.version;
     let head_only = head.method == Method::Head;
+    if let Peer::Forwarded { .. } = peer
+        && slot.is_none()
+    {
+        if let Err(why) = enter(peer, &listen, &ctx, slot) {
+            tracing::debug!(%peer, reason = why.as_str(), "connection refused");
+            let r = refusal(version, why, head_only);
+            reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
+            return None;
+        }
+    } else if let Peer::Tcp(addr) = peer
+        && named.is_none()
+        && !trust.trusts(addr.ip())
+        && head.header("x-forwarded-for").is_some()
+    {
+        ctx.gate.names_others(addr.ip());
+    }
     // Whatever this listener's host names and roles: the authority chooses the port, not us.
     if let Some(text) = ctx.tls.challenges.text(&head.path) {
         let r = response::simple(version, 200, "OK", &[], &text, head_only);
@@ -449,7 +501,12 @@ where
             listen: &listen,
             certificates: &ctx.tls.certificates(),
             https,
+            client: peer.address(),
         };
+        if !way.admits(&mount.config().settings) {
+            tracing::debug!(%peer, mount = %mount.path, "refused by the mount's allow_cidrs or deny_cidrs");
+            ctx.gate.refused(Refused::Mount, peer.address());
+        }
         if let Some(r) = way.instead(&head, &mount.config().settings, cors) {
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
@@ -614,6 +671,16 @@ where
     };
     reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
     None
+}
+
+/// The answer to a proxy's client that doesn't get in.
+fn refusal(version: Version, why: Refused, head_only: bool) -> Vec<u8> {
+    if why == Refused::Denied {
+        return response::simple(version, 403, "Forbidden", &[], "forbidden\n", head_only);
+    }
+    let text = "too many connections from this address; try again later\n";
+    let wait = [("Retry-After", "10")];
+    response::simple(version, 429, "Too Many Requests", &wait, text, head_only)
 }
 
 /// Writes a short response and closes, giving up after `limit` if the peer doesn't read.

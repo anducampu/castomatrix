@@ -22,6 +22,7 @@ pub mod icy;
 pub mod import;
 pub mod metadata;
 pub mod mp3;
+pub mod networks;
 pub mod ogg;
 pub mod proxy_header;
 pub mod request;

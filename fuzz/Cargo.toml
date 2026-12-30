@@ -173,3 +173,10 @@ path = "fuzz_targets/audit.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "networks"
+path = "fuzz_targets/networks.rs"
+test = false
+doc = false
+bench = false
