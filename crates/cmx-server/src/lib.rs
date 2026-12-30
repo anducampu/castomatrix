@@ -160,7 +160,7 @@ enum Reply {
 /// How often the state file learns which tokens were used.
 const SAVE_TOKEN_USE_EVERY: Duration = Duration::from_secs(60);
 
-type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub(crate) type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Secrets by name: the secrets file's, else the environment's (never both,
 /// [`Config::secrets_file`]).
@@ -191,6 +191,8 @@ pub struct Server {
     check_certificates: Duration,
     /// What relays check `https://` servers against.
     authorities: pull::Authorities,
+    /// What proving names by DNS needs besides the config.
+    outside: tls::dns::Outside,
     /// How long relays that run on demand go on without listeners.
     relay_linger: Duration,
 }
@@ -248,7 +250,8 @@ impl Server {
             .map_err(ServerError::TrustedProxies)?
             .unwrap_or_default();
         let denied = cfg.denied().map_err(ServerError::DenyList)?;
-        let secrets = cfg.secrets_file(&env).map_err(ServerError::Secrets)?;
+        let env: Env = Arc::new(env);
+        let secrets = cfg.secrets_file(&*env).map_err(ServerError::Secrets)?;
         let tls = tls::Tls::new()?;
         if cfg.uses_tls() {
             let read = tls::cert::Certificates::default().reread(&cfg.tls)?;
@@ -279,10 +282,10 @@ impl Server {
         tracing::info!(count, "listener threads started");
         warn_on_fd_limit(cfg.limits.max_connections);
         let connections = Arc::new(Semaphore::new(cfg.limits.max_connections));
-        let mounts = Arc::new(Mounts::new(&cfg, &lookup(&secrets, &env), first_seq));
+        let mounts = Arc::new(Mounts::new(&cfg, &lookup(&secrets, &*env), first_seq));
         let admin_password = logins::Secret::load(
             cfg.server.admin_password_env.as_deref(),
-            &lookup(&secrets, &env),
+            &lookup(&secrets, &*env),
         );
         let (reloads, wanted) = reload::Reloads::new();
         let audit = Arc::new(audit::Audit::new(cfg.audit));
@@ -313,7 +316,8 @@ impl Server {
             alive: Arc::default(),
             control: None,
             wanted,
-            env: Arc::new(env),
+            outside: tls::dns::Outside::new(Arc::clone(&env)),
+            env,
             secrets,
             shards: Arc::new(shards),
             check_certificates: tls::CHECK_FILES_EVERY,
@@ -374,6 +378,15 @@ impl Server {
         self
     }
 
+    /// Name servers are asked at this port, and Cloudflare's API is there (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dns_elsewhere(mut self, port: u16, cloudflare: &str) -> Self {
+        self.outside.port = port;
+        cloudflare.clone_into(&mut self.outside.cloudflare);
+        self
+    }
+
     /// Writes a line into the audit log when a `SIGHUP` came to nothing because the config file can't
     /// be used; takes what is wrong with it.
     pub fn reload_refused(&self) -> impl Fn(&str) + Send + Sync + 'static {
@@ -422,6 +435,7 @@ impl Server {
             shards,
             check_certificates,
             authorities,
+            outside,
             relay_linger,
         } = self;
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -524,7 +538,11 @@ impl Server {
                 }
             }
         });
-        let acme = tokio::spawn(tls::acme::run(Arc::clone(&ctx), check_certificates));
+        let acme = tokio::spawn(tls::acme::run(
+            Arc::clone(&ctx),
+            check_certificates,
+            outside,
+        ));
         let mut conn_max = ctx.cfg().limits.max_connections;
         let shutdown = std::pin::pin!(shutdown);
         let mut shutdown = shutdown;

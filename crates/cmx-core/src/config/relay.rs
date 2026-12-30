@@ -315,34 +315,55 @@ impl Config {
         Ok(())
     }
 
-    /// Checks that the relays' passwords are where they can be read: in the environment, and not
-    /// hashed. `in_file`: whether the secrets file has a name.
-    pub(super) fn check_relay_passwords(
+    /// The variable with the secret for `[tls.acme.dns]`.
+    fn dns_secret(&self) -> Option<&str> {
+        let acme = self.tls.acme.as_ref()?;
+        acme.dns.as_ref()?.secret_env()
+    }
+
+    /// Checks that the secrets we send ourselves are where they can be read: in the environment, and
+    /// not hashed. `in_file`: whether the secrets file has a name.
+    pub(super) fn check_sent_secrets(
         &self,
         env: &dyn Fn(&str) -> Option<String>,
         in_file: &dyn Fn(&str) -> bool,
     ) -> Result<(), ConfigError> {
-        for (path, _, var) in self.relay_logins() {
+        let relays = self.relay_logins().map(|(path, _, var)| {
+            let what = format!("mount {path} relay password");
+            (what, "a relay has to send its password", var)
+        });
+        let dns = self.dns_secret().map(|var| {
+            let what = "tls.acme.dns secret".to_owned();
+            (what, "it is needed itself to change the zone", var)
+        });
+        for (what, why, var) in relays.chain(dns) {
             let problem = if in_file(var) {
-                "is in server.secrets_file, which holds hashes; a relay has to send its password, so set it as an environment variable"
+                "is in server.secrets_file, which holds hashes; set it as an environment variable"
             } else if env(var).is_some_and(|v| v.starts_with(PREFIX)) {
-                "is a hash; a relay has to send the password itself"
+                "is a hash"
             } else {
                 continue;
             };
+            let var = shown_var(var);
             return Err(ConfigError::Invalid(format!(
-                "mount {path} relay password: {} {problem}",
-                shown_var(var)
+                "{what}: {var} {problem}: {why}"
             )));
         }
         Ok(())
     }
 
-    pub(super) fn relay_warnings(
+    pub(super) fn sent_secret_warnings(
         &self,
         env: &dyn Fn(&str) -> Option<String>,
         out: &mut Vec<Warning>,
     ) {
+        if let Some(var) = self.dns_secret()
+            && env(var).is_none_or(|v| v.trim().is_empty())
+        {
+            out.push(Warning::DnsSecretUnset {
+                var: var.to_owned(),
+            });
+        }
         for (path, relay, var) in self.relay_logins() {
             if env(var).is_none_or(|v| v.is_empty()) {
                 out.push(Warning::RelayPasswordUnset {
@@ -537,9 +558,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("PW is a hash"), "{e}");
-        let e = c
-            .check_relay_passwords(&|_| None, &|v| v == "PW")
-            .unwrap_err();
+        let e = c.check_sent_secrets(&|_| None, &|v| v == "PW").unwrap_err();
         assert!(e.to_string().contains("secrets_file"), "{e}");
     }
 

@@ -15,6 +15,7 @@ cmx-audit.workspace = true
 cmx-auth.workspace = true
 cmx-codec.workspace = true
 cmx-core.workspace = true
+cmx-dns.workspace = true
 cmx-icy.workspace = true
 cmx-meta.workspace = true
 cmx-ogg.workspace = true

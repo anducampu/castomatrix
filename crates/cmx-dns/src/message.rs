@@ -1,5 +1,7 @@
 //! Questions, answers and changes.
 
+use std::net::IpAddr;
+
 use thiserror::Error;
 
 use crate::name::Name;
@@ -8,10 +10,12 @@ use crate::name::Name;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum RecordType {
+    A = 1,
     Ns = 2,
     Cname = 5,
     Soa = 6,
     Txt = 16,
+    Aaaa = 28,
 }
 
 /// The internet; then what a deletion has instead (RFC 2136, 2.5.4), and what a signature has.
@@ -24,6 +28,7 @@ const OPCODE_UPDATE: u16 = 5;
 /// What a record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Data {
+    Address(IpAddr),
     Ns(Name),
     Cname(Name),
     Soa,
@@ -114,6 +119,16 @@ impl<'a> Reader<'a> {
         };
         let data = match kind {
             _ if class != IN => Data::Other(kind),
+            1 => Data::Address(
+                <[u8; 4]>::try_from(self.all.get(self.at..end)?)
+                    .ok()?
+                    .into(),
+            ),
+            28 => Data::Address(
+                <[u8; 16]>::try_from(self.all.get(self.at..end)?)
+                    .ok()?
+                    .into(),
+            ),
             2 => Data::Ns(data.name()?),
             5 => Data::Cname(data.name()?),
             6 => Data::Soa,
@@ -314,12 +329,14 @@ mod tests {
     fn answer() -> Vec<u8> {
         let mut m = query(7, &name("a.example.com"), RecordType::Txt, true);
         m[2] |= 0x80;
-        m[7] = 3; // answers
+        m[7] = 5; // answers
         m[9] = 1; // authority
         m[11] = 1; // additional
         record(&mut m, b"\xc0\x0c", 5, b"\x01b\xc0\x0e");
         record(&mut m, b"\x01b\xc0\x0e", 16, b"\x03one\x00\x04 two");
         record(&mut m, b"\x01b\xc0\x0e", 99, b"\x00\x01\x02");
+        record(&mut m, b"\xc0\x0e", 1, &[192, 0, 2, 1]);
+        record(&mut m, b"\xc0\x0e", 28, &[1; 16]);
         record(&mut m, b"\xc0\x0e", 2, b"\x02ns\xc0\x0e");
         record(&mut m, b"\x00", 41, b"");
         m
@@ -338,6 +355,8 @@ mod tests {
         assert_eq!(m.answers[1].data, Data::Txt(b"one two".to_vec()));
         assert_eq!(m.answers[1].name, b);
         assert_eq!(m.answers[2].data, Data::Other(99));
+        assert_eq!(m.answers[3].data, Data::Address([192, 0, 2, 1].into()));
+        assert_eq!(m.answers[4].data, Data::Address([1u8; 16].into()));
         assert_eq!(m.authority[0].data, Data::Ns(name("ns.example.com")));
     }
 
@@ -359,7 +378,9 @@ mod tests {
     #[test]
     fn data_ends_where_it_says() {
         for (kind, data) in [
-            (16, &b"\x05ab"[..]),   // a text that is longer than the record
+            (16, &b"\x05ab"[..]),      // a text that is longer than the record
+            (1, &b"\x01\x02\x03"[..]), // three quarters of an address
+            (28, &b"\x01\x02\x03\x04"[..]),
             (2, &b"\x01a"[..]),     // a name without its end
             (5, &b"\x05abcde"[..]), // its end would be in the next record
         ] {

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use cmx_core::config::{RelayConfig, RelayUrl};
+use cmx_icy::chunked::ChunkedDecoder;
 use cmx_icy::request::HeadLimits;
-use cmx_icy::response::{ResponseError, ResponseHead, parse_head};
+use cmx_icy::response::{BodyFraming, ResponseError, ResponseHead, parse_head};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -31,7 +32,7 @@ const MAX_REDIRECTS: usize = 3;
 
 /// Why there is no stream. Shown in the log: never with the query of a URL.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum Failure {
+pub(crate) enum Failure {
     #[error("cannot find the host: {0}")]
     Lookup(std::io::Error),
     #[error("cannot connect: {0}")]
@@ -309,16 +310,92 @@ async fn request(
     authorization: Option<&str>,
 ) -> Result<(Box<dyn Connection>, ResponseHead, BytesMut), Failure> {
     let login = authorization.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Castomatrix/{}\r\nAccept: */*\r\n\
-         Icy-MetaData: 1\r\n{login}Connection: close\r\n\r\n",
-        url.target(),
-        url.authority(),
-        env!("CARGO_PKG_VERSION"),
-    );
+    let request = head("GET", url, &format!("Icy-MetaData: 1\r\n{login}"));
     if !write(&mut stream, request.as_bytes()).await {
         return Err(Failure::NoAnswer);
     }
+    answer(stream).await
+}
+
+/// The head of a request; `more`: whole lines.
+fn head(method: &str, url: &RelayUrl, more: &str) -> String {
+    format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Castomatrix/{}\r\nAccept: */*\r\n\
+         {more}Connection: close\r\n\r\n",
+        url.target(),
+        url.authority(),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// The largest answer that [`fetch`] takes.
+const MAX_ANSWER: usize = 1024 * 1024;
+/// For the whole answer.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One request to a web API, with JSON or nothing as its body: the status and the body of the
+/// answer. Redirects are not followed.
+pub(crate) async fn fetch(
+    url: &RelayUrl,
+    method: &str,
+    authorization: &str,
+    body: Option<&str>,
+    authorities: &Authorities,
+) -> Result<(u16, Vec<u8>), Failure> {
+    let (mut stream, _) = open(url, authorities, true).await?;
+    let mut more = format!("Authorization: {authorization}\r\n");
+    if let Some(body) = body {
+        more += &format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+    }
+    let request = head(method, url, &more) + body.unwrap_or_default();
+    if !write(&mut stream, request.as_bytes()).await {
+        return Err(Failure::NoAnswer);
+    }
+    let (mut stream, head, mut got) = answer(stream).await?;
+    let mut decoder = ChunkedDecoder::new();
+    let mut out = BytesMut::new();
+    let read = async {
+        loop {
+            match head.body {
+                BodyFraming::Chunked => {
+                    if decoder.decode(&got.split(), &mut out).is_err() {
+                        return Err(Failure::NoAnswer);
+                    }
+                    if decoder.is_done() {
+                        return Ok(());
+                    }
+                }
+                BodyFraming::Length(n) => {
+                    out.extend_from_slice(&got.split());
+                    if out.len() as u64 >= n {
+                        return Ok(());
+                    }
+                }
+                BodyFraming::UntilClose => out.extend_from_slice(&got.split()),
+            }
+            if out.len() > MAX_ANSWER {
+                return Err(Failure::NoAnswer);
+            }
+            match stream.read_buf(&mut got).await {
+                Ok(n) if n > 0 => {}
+                Ok(_) if head.body == BodyFraming::UntilClose => return Ok(()),
+                _ => return Err(Failure::NoAnswer),
+            }
+        }
+    };
+    timeout(FETCH_TIMEOUT, read)
+        .await
+        .map_err(|_| Failure::Timeout)??;
+    Ok((head.status, out.to_vec()))
+}
+
+/// Reads the head of an answer.
+async fn answer(
+    mut stream: Box<dyn Connection>,
+) -> Result<(Box<dyn Connection>, ResponseHead, BytesMut), Failure> {
     let mut pending = BytesMut::new();
     let limits = HeadLimits::default();
     let head = timeout(ANSWER_TIMEOUT, async {

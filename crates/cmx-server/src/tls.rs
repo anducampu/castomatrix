@@ -4,6 +4,7 @@
 pub(crate) mod acme;
 pub mod cert;
 pub(crate) mod challenge;
+pub(crate) mod dns;
 mod store;
 pub(crate) mod stream;
 

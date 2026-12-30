@@ -15,7 +15,7 @@ pub fn run(data: &[u8]) {
         match &r.data {
             Data::Ns(n) | Data::Cname(n) => check(n),
             Data::Txt(t) => assert!(t.len() < data.len()),
-            Data::Soa | Data::Other(_) => {}
+            Data::Address(_) | Data::Soa | Data::Other(_) => {}
         }
     }
     if let Some((name, _)) = &m.question {

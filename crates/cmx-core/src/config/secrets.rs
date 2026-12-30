@@ -124,7 +124,7 @@ impl Config {
                 Hashed::parse(&value).map_err(|e| invalid(format!("{purpose} ({shown}): {e}")))?;
             }
         }
-        self.check_relay_passwords(&env, &|name| file.get(name).is_some())?;
+        self.check_sent_secrets(&env, &|name| file.get(name).is_some())?;
         Ok(file)
     }
 }

@@ -28,7 +28,10 @@ pub use net::{
 };
 pub use relay::{RelayConfig, RelayUrl};
 pub use secrets::SecretsFile;
-pub use tls::{AcmeChallenge, AcmeConfig, CertificateFiles, MinTls, TlsConfig};
+pub use tls::{
+    AcmeChallenge, AcmeConfig, CertificateFiles, DnsConfig, DnsProvider, KeyAlgorithm, MinTls,
+    TlsConfig,
+};
 pub use units::{ByteSize, Duration, UnitError};
 
 /// Why a config file could not be loaded.
@@ -712,6 +715,8 @@ pub enum Warning {
     },
     /// A relay's password is not in the environment, or empty: it logs in without one.
     RelayPasswordUnset { mount: String, var: String },
+    /// The secret for `[tls.acme.dns]` is not in the environment, or empty: no certificate.
+    DnsSecretUnset { var: String },
     /// A relay sends its password unencrypted.
     RelayPasswordInClear { mount: String },
     /// A public listen port that a proxied Cloudflare record cannot reach.
@@ -745,6 +750,11 @@ impl fmt::Display for Warning {
             Self::RelayPasswordUnset { mount, var } => write!(
                 f,
                 "mount {mount} relay password: the environment variable {} is not set; the relay will not log in",
+                shown_var(var)
+            ),
+            Self::DnsSecretUnset { var } => write!(
+                f,
+                "tls.acme.dns secret: the environment variable {} is not set; there will be no certificate",
                 shown_var(var)
             ),
             Self::RelayPasswordInClear { mount } => write!(
@@ -874,11 +884,11 @@ impl Config {
             tls.hsts.insert(host, age);
         }
         for name in tls.acme.iter_mut().flat_map(|a| &mut a.domains) {
-            let host = net::normalize_hostname(name)
-                .filter(|h| !h.starts_with("*.") && h.parse::<std::net::IpAddr>().is_err());
+            let host =
+                net::normalize_hostname(name).filter(|h| h.parse::<std::net::IpAddr>().is_err());
             *name = host.ok_or_else(|| {
                 ConfigError::Invalid(format!(
-                    "tls.acme: {name:?} is not a single host name (wildcards and IP addresses can't be requested)"
+                    "tls.acme: {name:?} is not a host name (IP addresses can't be requested)"
                 ))
             })?;
         }
@@ -1266,7 +1276,7 @@ impl Config {
                 }
             }
         }
-        self.relay_warnings(&env, &mut out);
+        self.sent_secret_warnings(&env, &mut out);
         for l in &self.listen {
             if let ListenAddress::Tcp(addr) = l.address
                 && l.has(Role::Listeners)
@@ -1310,6 +1320,8 @@ impl Config {
             let (port, without) = match acme.challenge {
                 AcmeChallenge::Http01 => (80, Tls::On),
                 AcmeChallenge::TlsAlpn01 => (443, Tls::Off),
+                // Nobody connects.
+                AcmeChallenge::Dns01 => (0, Tls::On),
             };
             // Open to the authority, which connects from anywhere.
             let reachable = self.listen.iter().any(|l| {
@@ -1318,7 +1330,7 @@ impl Config {
                     && l.allow_cidrs.is_empty()
                     && !l.require_trusted_proxy
             });
-            if !reachable {
+            if !reachable && port != 0 {
                 out.push(Warning::AcmeUnreachable { port });
             }
         }
@@ -2228,11 +2240,55 @@ mod tests {
             ),
             (
                 "[tls.acme]\ndomains = [\"*.a.test\"]\naccept_terms = true\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
-                "not a single host name",
+                "wildcards need challenge",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"*.a.test\", \"b.a.test\"]\nchallenge = \"dns-01\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "in the wildcard beside it",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "needs a [tls.acme.dns] block",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\n[tls.acme.dns]\nprovider = \"cloudflare\"\ntoken_env = \"T\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "is for challenge = \"dns-01\"",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[tls.acme.dns]\nprovider = \"route53\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "unknown variant",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[tls.acme.dns]\nprovider = \"cloudflare\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "dns.token_env is needed",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[tls.acme.dns]\nprovider = \"cloudflare\"\ntoken_env = \"T\"\nserver = \"ns.test\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "dns.server is not for this provider",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[tls.acme.dns]\nprovider = \"cloudflare\"\ntoken_env = \"abc-SECRET\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "not an environment variable name",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[tls.acme.dns]\nprovider = \"cloudflare\"\ntoken_env = \"T\"\nzone_id = \"example.com\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "32 characters",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[tls.acme.dns]\nprovider = \"rfc2136\"\nserver = \"ns.test\"\nkey_name = \"k\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "dns.key_secret_env is needed",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[tls.acme.dns]\nprovider = \"rfc2136\"\nserver = \"ns.test:0\"\nkey_name = \"k\"\nkey_secret_env = \"K\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "dns.server must be",
+            ),
+            (
+                "[tls.acme]\naccept_terms = true\ndomains = [\"a.test\"]\nchallenge = \"dns-01\"\n[tls.acme.dns]\nprovider = \"rfc2136\"\nserver = \"ns.test\"\nkey_name = \"a key\"\nkey_secret_env = \"K\"\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
+                "dns.key_name must be",
             ),
             (
                 "[tls.acme]\ndomains = [\"192.0.2.1\"]\naccept_terms = true\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",
-                "not a single host name",
+                "not a host name",
             ),
             (
                 "[tls.acme]\ndomains = [\"a.test\", \"A.test\"]\naccept_terms = true\n[[listen]]\naddress = \"0.0.0.0:443\"\ntls = \"on\"\n",

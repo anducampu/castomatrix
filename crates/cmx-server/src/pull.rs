@@ -25,7 +25,7 @@ use tokio::time::{Instant, sleep};
 
 mod dial;
 
-pub(crate) use dial::Authorities;
+pub(crate) use dial::{Authorities, fetch};
 use dial::{Failure, Settings, Upstream, dial};
 
 use crate::conn::Ctx;

@@ -44,7 +44,7 @@ pub fn basic(user: &str, password: &str) -> String {
 }
 
 /// Decodes standard base64 with `=` padding (padding optional). `None` on bad input.
-fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
+pub fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
     fn value(c: u8) -> Option<u32> {
         Some(u32::from(match c {
             b'A'..=b'Z' => c - b'A',

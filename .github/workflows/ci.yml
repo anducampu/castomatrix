@@ -33,13 +33,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Real ffmpeg for the end-to-end tests (crates/cmx-server/tests/ffmpeg.rs); required
       # here so a missing ffmpeg fails CI instead of silently skipping them.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg bind9
       # The end-to-end tests run with three listener shards here and with one in the job below.
-      # Likewise Pebble, the ACME test server (tests/acme.rs).
-      - run: CMX_PEBBLE=$(scripts/install-pebble.sh) cargo test --workspace --locked
+      # Likewise Pebble, the ACME test server, and BIND, a DNS server (tests/acme.rs).
+      - run: CMX_PEBBLE=$(scripts/install-pebble.sh) CMX_NAMED=$(scripts/install-bind.sh) cargo test --workspace --locked
         env:
           CMX_REQUIRE_FFMPEG: "1"
           CMX_REQUIRE_PEBBLE: "1"
+          CMX_REQUIRE_NAMED: "1"
           CMX_TEST_SHARDS: "3"
 
   # `rust-version` in Cargo.toml: the oldest compiler it builds with.
@@ -74,11 +75,12 @@ jobs:
           toolchain: "1.95.0"
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg qemu-user
-      - run: source scripts/musl-env.sh && CMX_PEBBLE=$(scripts/install-pebble.sh) cargo test --workspace --locked --target x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg bind9 qemu-user
+      - run: source scripts/musl-env.sh && CMX_PEBBLE=$(scripts/install-pebble.sh) CMX_NAMED=$(scripts/install-bind.sh) cargo test --workspace --locked --target x86_64-unknown-linux-musl
         env:
           CMX_REQUIRE_FFMPEG: "1"
           CMX_REQUIRE_PEBBLE: "1"
+          CMX_REQUIRE_NAMED: "1"
           CMX_TEST_SHARDS: "1"
       # The cryptography has assembler of its own per architecture: run it, don't only build it.
       - name: TLS handshake on aarch64, under qemu

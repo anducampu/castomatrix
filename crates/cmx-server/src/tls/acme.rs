@@ -19,11 +19,14 @@ use tokio::time::Instant;
 
 use super::cert::{CertError, Certificate, user};
 use super::challenge::{Answering, proof};
+use super::dns::{DnsError, Outside, Records};
 use super::{Tls, store};
 use crate::conn::Ctx;
 
 /// For everything one order takes, the authority's checks included.
 const ORDER_TIME: Duration = Duration::from_secs(300);
+/// The same with DNS records, which take time to be seen.
+const DNS_ORDER_TIME: Duration = Duration::from_secs(600);
 /// For the authority's checks, and again for the certificate.
 const POLL_TIME: Duration = Duration::from_secs(90);
 /// How long until the authority is asked again when to renew: what it says, within these limits.
@@ -43,8 +46,10 @@ enum AcmeError {
     Authority(#[from] instant_acme::Error),
     #[error("{0}")]
     Refused(String),
-    #[error("not finished after {} seconds", ORDER_TIME.as_secs())]
-    Timeout,
+    #[error("not finished after {} seconds", .0.as_secs())]
+    Timeout(Duration),
+    #[error(transparent)]
+    Dns(#[from] DnsError),
     #[error("cannot use {} as user {user}", .path.display())]
     Storage {
         path: PathBuf,
@@ -60,7 +65,7 @@ enum AcmeError {
 
 /// Keeps the certificate of `[tls.acme]` valid. Looks every `every` whether there is something to
 /// do; a reload is noticed the same way.
-pub(crate) async fn run(ctx: Arc<Ctx>, every: Duration) {
+pub(crate) async fn run(ctx: Arc<Ctx>, every: Duration, outside: Outside) {
     let mut keeper: Option<Keeper> = None;
     loop {
         let cfg = ctx.cfg();
@@ -70,7 +75,7 @@ pub(crate) async fn run(ctx: Arc<Ctx>, every: Duration) {
                 let mut k = keeper
                     .take()
                     .filter(|k| k.acme == *acme)
-                    .unwrap_or_else(|| Keeper::new(acme.clone(), every));
+                    .unwrap_or_else(|| Keeper::new(acme.clone(), every, outside.clone()));
                 if k.look(&ctx.tls, &cfg.tls).await {
                     let mut record =
                         Record::new(Event::CertificateRenewed).by(Who::new(Kind::Server));
@@ -92,6 +97,7 @@ struct Keeper {
     /// Nothing is requested before.
     not_before: Option<Instant>,
     renewal: Option<Renewal>,
+    outside: Outside,
 }
 
 /// When the certificate in use is renewed.
@@ -104,13 +110,14 @@ struct Renewal {
 }
 
 impl Keeper {
-    fn new(acme: AcmeConfig, every: Duration) -> Self {
+    fn new(acme: AcmeConfig, every: Duration, outside: Outside) -> Self {
         Self {
             acme,
             every,
             failures: 0,
             not_before: None,
             renewal: None,
+            outside,
         }
     }
 
@@ -135,8 +142,18 @@ impl Keeper {
         let replaces = replaces.filter(|_| self.failures == 0);
         let names = self.acme.domains.join(", ");
         tracing::info!(%names, directory = %self.acme.directory, "requesting a certificate");
-        let result = tokio::time::timeout(ORDER_TIME, issue(tls, &self.acme, replaces)).await;
-        match result.unwrap_or(Err(AcmeError::Timeout)) {
+        let limit = match self.acme.challenge {
+            AcmeChallenge::Dns01 => DNS_ORDER_TIME,
+            _ => ORDER_TIME,
+        };
+        let mut records = None;
+        let order = issue(tls, &self.acme, &self.outside, replaces, &mut records);
+        let result = tokio::time::timeout(limit, order).await;
+        // Whatever came of it.
+        if let Some(records) = &mut records {
+            records.remove_all().await;
+        }
+        match result.unwrap_or(Err(AcmeError::Timeout(limit))) {
             Ok(()) => {
                 tls.acme.issued.fetch_add(1, Ordering::Relaxed);
                 tracing::info!(%names, "certificate received");
@@ -172,7 +189,7 @@ impl Keeper {
         };
         if Instant::now() >= renewal.ask_again {
             let asked = tokio::time::timeout(POLL_TIME, advice(&self.acme, c)).await;
-            let again = match asked.unwrap_or(Err(AcmeError::Timeout)) {
+            let again = match asked.unwrap_or(Err(AcmeError::Timeout(POLL_TIME))) {
                 Ok((window, again)) => {
                     if renewal.window != Some(window) {
                         renewal.window = Some(window);
@@ -290,20 +307,39 @@ async fn advice(acme: &AcmeConfig, c: &Certificate) -> Result<(Window, Duration)
 async fn issue(
     tls: &Tls,
     acme: &AcmeConfig,
+    outside: &Outside,
     replaces: Option<CertificateIdentifier<'_>>,
+    records: &mut Option<Records>,
 ) -> Result<(), AcmeError> {
     // First: a certificate that can't be kept would only use up the authority's limits.
     on_disk(acme.folder(), store::prepare).await?;
+    // Before the authority is asked, too: mistakes in the settings show at once.
+    let records = match &acme.dns {
+        Some(dns) => {
+            let file = acme.folder().join("dns-records.json");
+            Some(records.insert(Records::new(dns, outside, file).await?))
+        }
+        None => None,
+    };
     let account = account(acme).await?;
     let names: Vec<_> = acme.domains.iter().cloned().map(Identifier::Dns).collect();
-    let mut order = NewOrder::new(&names);
-    if let Some(old) = replaces {
-        order = order.replaces(old);
+    let plain = NewOrder::new(&names);
+    let mut placed = match replaces {
+        Some(old) => {
+            account
+                .new_order(&NewOrder::new(&names).replaces(old))
+                .await
+        }
+        None => account.new_order(&plain).await,
+    };
+    // Replaced already, by a certificate that we stopped before saving.
+    if placed.as_ref().is_err_and(|e| is(e, ":alreadyReplaced")) {
+        placed = account.new_order(&plain).await;
     }
-    let mut order = match account.new_order(&order).await {
+    let mut order = match placed {
         Ok(order) => order,
         Err(e) => {
-            if is_unknown_account(&e) {
+            if is(&e, ":accountDoesNotExist") {
                 tracing::warn!(
                     "the certificate authority doesn't know our account any more; a new one is made next time"
                 );
@@ -313,6 +349,11 @@ async fn issue(
         }
     };
     let answering = Answering(Arc::clone(&tls.challenges));
+    if let Some(records) = records {
+        // All at once: the name servers need the same time for one as for many.
+        set_records(&mut order, records).await?;
+        records.spread().await?;
+    }
     answer(&mut order, acme.challenge, &answering).await?;
     let patience = RetryPolicy::new().timeout(POLL_TIME);
     if order.poll_ready(&patience).await? != OrderStatus::Ready {
@@ -340,9 +381,31 @@ async fn issue(
     .await
 }
 
-fn is_unknown_account(e: &instant_acme::Error) -> bool {
+/// Whether the authority gave this reason.
+fn is(e: &instant_acme::Error, reason: &str) -> bool {
     matches!(e, instant_acme::Error::Api(p)
-        if p.r#type.as_deref().is_some_and(|t| t.ends_with(":accountDoesNotExist")))
+        if p.r#type.as_deref().is_some_and(|t| t.ends_with(reason)))
+}
+
+/// Sets a DNS record for each name that is still to be proved.
+async fn set_records(order: &mut Order, records: &mut Records) -> Result<(), AcmeError> {
+    let mut authorizations = order.authorizations();
+    while let Some(authorization) = authorizations.next().await {
+        let mut authorization = authorization?;
+        if authorization.status != AuthorizationStatus::Pending {
+            continue;
+        }
+        // The same for a name and its wildcard; each gets a record of its own.
+        let name = authorization.identifier().to_string();
+        let Some(challenge) = authorization.challenge(ChallengeType::Dns01) else {
+            // Reported by `answer`.
+            continue;
+        };
+        let text = challenge.key_authorization().dns_value();
+        let host = name.strip_prefix("*.").unwrap_or(&name);
+        records.place(host, &text).await?;
+    }
+    Ok(())
 }
 
 /// Prepares the answer for each name and tells the authority to look.
@@ -367,6 +430,7 @@ async fn answer(
         let wanted = match kind {
             AcmeChallenge::Http01 => ChallengeType::Http01,
             AcmeChallenge::TlsAlpn01 => ChallengeType::TlsAlpn01,
+            AcmeChallenge::Dns01 => ChallengeType::Dns01,
         };
         let Some(mut challenge) = authorization.challenge(wanted) else {
             let text = format!("{name}: this authority doesn't offer the configured challenge");
@@ -381,6 +445,8 @@ async fn answer(
                     .map_err(|_| AcmeError::Refused("not a SHA-256 digest".into()))?;
                 answering.certificate(&name, proof(&name, digest)?);
             }
+            // It is there already.
+            AcmeChallenge::Dns01 => {}
         }
         challenge.set_ready().await?;
     }
