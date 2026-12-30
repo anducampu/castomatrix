@@ -84,7 +84,8 @@ fn check_output(events: &[OggEvent]) -> Found {
     let again = split([sent.as_slice()]);
     assert_eq!(again.end, Ok(()));
     assert_eq!(again.ignored, 0, "pages without a header");
-    assert_eq!(audio_pages(&again.events), audio_pages(events));
+    // New chains count time anew, so a long page that didn't add up before may now, and be cut.
+    assert!(audio_pages(&again.events) >= audio_pages(events));
     again
 }
 

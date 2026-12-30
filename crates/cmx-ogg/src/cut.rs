@@ -1,15 +1,20 @@
-//! Cuts long pages of FLAC into short ones.
+//! Cuts long pages into short ones.
 //!
-//! ffmpeg puts about 1 s of FLAC on a page. VLC 3 plays that until a new chain starts (the server's for a title, or the
-//! source's own) and then drops all sound as "too late"; with short pages it plays on (observed, `docs/COMPATIBILITY.md` note 14).
+//! ffmpeg puts about 1 s of audio on a page. When a new chain starts (the server's for a title, or the source's own), VLC 3
+//! then loses sound: about 1 s of the programme and 0.9 s of silence with Opus and Vorbis, all of it from there on with FLAC.
+//! With short pages it plays on (observed, `docs/COMPATIBILITY.md` notes 14 and 15).
 //!
-//! Packets stay as they are; only the pages around them change. A FLAC packet is one frame, and the frame's header says how many
-//! samples it holds (RFC 9639, section 9.1), which gives each new page its granule position.
+//! Packets stay as they are; only the pages around them change. Each new page needs its granule position, so the samples in
+//! each packet are counted:
+//! - FLAC: a packet is one frame, and its header says how many (RFC 9639, section 9.1).
+//! - Opus: the packet's first byte says how long its frames are and how many there are (RFC 6716, section 3).
+//! - Vorbis: a packet gives a quarter of its block and a quarter of the one before (Vorbis I, section 1.3.2). Its first bits name
+//!   its mode, and the setup header says which block size each mode has.
 
 use std::time::Duration;
 
 use crate::page::{FLAG_CONTINUED, FLAG_EOS, Page, build_page, lacing_for};
-use crate::stream::MAX_FULL_PAGE_DURATION;
+use crate::stream::{MAX_FULL_PAGE_DURATION, OggCodec};
 
 /// Pages up to this long are left alone.
 const LONG: Duration = Duration::from_millis(250);
@@ -42,91 +47,280 @@ fn frame_samples(b: &[u8]) -> Option<u64> {
     }
 }
 
-/// What goes on one new page: pieces of packets, and the samples of the frames that end in them.
+/// Samples at 48 kHz in an Opus packet (RFC 6716, sections 3.1 and 3.2); `None` if it can't be one.
+fn opus_samples(b: &[u8]) -> Option<u64> {
+    let toc = *b.first()?;
+    let config = toc >> 3;
+    let frame = match config {
+        // SILK: 10, 20, 40, 60 ms.
+        0..=11 => [480, 960, 1920, 2880][usize::from(config & 3)],
+        // Hybrid: 10, 20 ms.
+        12..=15 => 480 << (config & 1),
+        // CELT: 2.5, 5, 10, 20 ms.
+        _ => 120 << (config & 3),
+    };
+    let frames = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => u64::from(*b.get(1)? & 0x3F),
+    };
+    let samples = frame * frames;
+    (1..=5760).contains(&samples).then_some(samples)
+}
+
+/// What a Vorbis header says about the block size of a packet.
+#[derive(Debug)]
+struct Modes {
+    /// Block size of each mode.
+    blocks: Vec<u64>,
+    /// The bits of a packet's first byte that hold its mode, once the packet type is shifted out.
+    mask: u8,
+}
+
+impl Modes {
+    /// From the identification and the setup header.
+    ///
+    /// The modes are the last thing in the setup header (Vorbis I, section 4.2.4): their number less one in 6 bits, then for each 1 bit
+    /// for the block size, 16 + 16 bits that are always zero and 8 bits for the mapping (below 64), then one set bit. So
+    /// they are read from the end, without decoding the codebooks before them. In theory other bits can look like that too;
+    /// [`Cutter::cut`] therefore checks every page of Vorbis against its granule position.
+    fn read(identification: &[u8], setup: &[u8]) -> Option<Self> {
+        const MODE: usize = 1 + 16 + 16 + 8;
+        const COUNT: usize = 6;
+        let sizes = *identification.get(28)?;
+        let (short, long) = (sizes & 15, sizes >> 4);
+        if !(6..=13).contains(&short) || !(short..=13).contains(&long) {
+            return None;
+        }
+        let setup = setup.strip_prefix(b"\x05vorbis")?;
+        // Bits count from the lowest of each byte.
+        let bits = |at: usize, n: usize| {
+            (0..n).fold(0u32, |v, i| {
+                let bit = setup[(at + i) / 8] >> ((at + i) % 8) & 1;
+                v | u32::from(bit) << i
+            })
+        };
+        let last = setup.last().filter(|&&b| b != 0)?;
+        let end = setup.len() * 8 - 1 - last.leading_zeros() as usize;
+        // Fewer modes than there are can look right, as a low mapping number reads as a low count; so the most that fit.
+        (1..=64usize).rev().find_map(|n| {
+            let first = end.checked_sub(n * MODE)?;
+            let count = first.checked_sub(COUNT)?;
+            if bits(count, COUNT) as usize != n - 1 {
+                return None;
+            }
+            let blocks = (0..n).map(|i| {
+                let at = first + i * MODE;
+                let good = bits(at + 1, 32) == 0 && bits(at + 33, 8) < 64;
+                good.then(|| 1 << if bits(at, 1) == 1 { long } else { short })
+            });
+            Some(Self {
+                blocks: blocks.collect::<Option<_>>()?,
+                mask: (n.next_power_of_two() - 1) as u8,
+            })
+        })
+    }
+
+    /// The block size of an audio packet.
+    fn block(&self, packet: &[u8]) -> Option<u64> {
+        let first = *packet.first()?;
+        if first & 1 != 0 {
+            return None; // a header
+        }
+        let mode = first >> 1 & self.mask;
+        self.blocks.get(usize::from(mode)).copied()
+    }
+}
+
+/// How to count the samples in a packet.
+#[derive(Debug)]
+enum Count {
+    Flac,
+    Opus,
+    Vorbis {
+        /// `None`: a header that can't be read, so nothing is cut.
+        modes: Option<Modes>,
+        /// Block size of the packet before.
+        last: Option<u64>,
+    },
+}
+
+impl Count {
+    /// Samples in the packet that starts with `b`; to be called for every packet, in order.
+    fn samples(&mut self, b: &[u8]) -> Option<u64> {
+        match self {
+            Self::Flac => frame_samples(b),
+            Self::Opus => opus_samples(b),
+            Self::Vorbis { modes, last } => {
+                let block = modes.as_ref().and_then(|m| m.block(b));
+                let before = std::mem::replace(last, block);
+                // The first packet of a chain gives no sound by itself.
+                Some(before.map_or(0, |before| (before + block.unwrap_or(0)) / 4))
+                    .filter(|_| block.is_some())
+            }
+        }
+    }
+}
+
+/// What goes on one new page: pieces of packets, and the samples of the packets that end in them.
 type Group<'a> = (Vec<(&'a [u8], bool)>, u64);
 
-/// The pages to send instead of `page`, a page of FLAC frames at `rate` Hz; `None`: leave it, as it is short, or not
-/// what it should be. The new pages are numbered from the page's own number on.
-pub(crate) fn cut(page: &Page, rate: u32) -> Option<Vec<Page>> {
-    let end = page.granule()?;
-    let pieces = page.pieces();
-    if pieces.len() < 2 {
-        return None;
-    }
-    let samples_in = |d: Duration| u128::from(rate) * d.as_millis() / 1000;
-    let continued = page.flags() & FLAG_CONTINUED != 0;
+/// Cuts the long pages of one chain.
+#[derive(Debug)]
+pub(crate) struct Cutter {
+    count: Count,
+    rate: u32,
+    /// Samples in the packet that goes on on the next page, if known.
+    open: Option<u64>,
+}
 
-    // Groups of pieces, with the samples that end in each. The first piece of a continued page has its header on the page
-    // before, and a last one that goes on has no end yet: neither needs its length known.
-    let mut groups: Vec<Group> = Vec::new();
-    let mut total = 0u64;
-    for (i, &(piece, ends)) in pieces.iter().enumerate() {
-        if i == 0 && continued {
-            groups.push((vec![(piece, ends)], 0));
-            continue;
+impl Cutter {
+    /// For a chain at `rate` Hz with these header packets.
+    pub(crate) fn new(codec: OggCodec, rate: u32, header: &[Vec<u8>]) -> Self {
+        let count = match codec {
+            OggCodec::Flac => Count::Flac,
+            OggCodec::Opus => Count::Opus,
+            OggCodec::Vorbis => Count::Vorbis {
+                modes: match header {
+                    [identification, _, setup] => Modes::read(identification, setup),
+                    _ => None,
+                },
+                last: None,
+            },
+        };
+        Self {
+            count,
+            rate,
+            open: None,
         }
-        let samples = if ends { frame_samples(piece)? } else { 0 };
-        total += samples;
-        let own_page = i == 1 && continued;
-        match groups.last_mut() {
-            Some((group, held))
-                if !own_page && (!ends || u128::from(*held + samples) <= samples_in(TARGET)) =>
-            {
-                group.push((piece, ends));
-                *held += samples;
-            }
-            _ => groups.push((vec![(piece, ends)], samples)),
-        }
-    }
-    let length = u128::from(total);
-    if groups.len() < 2 || length <= samples_in(LONG) || length > samples_in(MAX_FULL_PAGE_DURATION)
-    {
-        return None;
     }
 
-    // Counted back from the page's own position, which holds whatever came before.
-    let mut granule = end.checked_sub(total)?;
-    let last = groups.len() - 1;
-    let mut out = Vec::with_capacity(groups.len());
-    for (i, (group, samples)) in groups.into_iter().enumerate() {
-        granule += samples;
-        let mut flags = page.flags() & !(FLAG_CONTINUED | FLAG_EOS);
-        if i == 0 {
-            flags |= page.flags() & FLAG_CONTINUED;
-        }
-        if i == last {
-            flags |= page.flags() & FLAG_EOS;
-        }
-        let mut lacing = Vec::new();
-        let mut body = Vec::new();
-        for (piece, ends) in group {
-            if ends {
-                lacing.extend(lacing_for(piece.len()));
+    /// The pages to send instead of `page`, the chain's next; `None`: leave it, as it is short, or not what it should be. The new
+    /// pages are numbered from the page's own number on. `before` is the granule position of the page before.
+    pub(crate) fn cut(&mut self, page: &Page, before: u64) -> Option<Vec<Page>> {
+        let pieces = page.pieces();
+        let continued = page.flags() & FLAG_CONTINUED != 0;
+        // Every packet is counted, whatever becomes of the page: Vorbis needs the one before.
+        let mut lengths = Vec::with_capacity(pieces.len());
+        let mut open = self.open.take().filter(|_| continued);
+        for (i, &(piece, ends)) in pieces.iter().enumerate() {
+            let samples = if i == 0 && continued {
+                open.take()
             } else {
-                lacing.resize(lacing.len() + piece.len() / 255, 255);
+                self.count.samples(piece)
+            };
+            if !ends {
+                self.open = samples;
             }
-            body.extend_from_slice(piece);
+            lengths.push(samples);
         }
-        let sequence = page.sequence().wrapping_add(i as u32);
-        out.push(Page {
-            data: build_page(
-                flags,
-                Some(granule),
-                page.serial(),
-                sequence,
-                &lacing,
-                &body,
-            )
-            .into(),
-        });
+
+        let end = page.granule()?;
+        if pieces.len() < 2 {
+            return None;
+        }
+        let rate = self.rate;
+        let samples_in = |d: Duration| u128::from(rate) * d.as_millis() / 1000;
+
+        // Groups of pieces, with the samples that end in each. The first piece of a continued page has its header on the page
+        // before, so its length may be unknown: it gets a page of its own.
+        let mut groups: Vec<Group> = Vec::new();
+        let mut total = 0u64;
+        let mut all_known = true;
+        for (i, (&(piece, ends), length)) in pieces.iter().zip(lengths).enumerate() {
+            let samples = match length {
+                _ if !ends => 0, // it counts where it ends
+                Some(n) => n,
+                None if i == 0 && continued => {
+                    all_known = false;
+                    0
+                }
+                None => return None,
+            };
+            total += samples;
+            let own_page = i == 1 && continued && ends;
+            match groups.last_mut() {
+                Some((group, held))
+                    if !own_page
+                        && (!ends || u128::from(*held + samples) <= samples_in(TARGET)) =>
+                {
+                    group.push((piece, ends));
+                    *held += samples;
+                }
+                _ => groups.push((vec![(piece, ends)], samples)),
+            }
+        }
+        let length = u128::from(total);
+        if groups.len() < 2
+            || length <= samples_in(LONG)
+            || length > samples_in(MAX_FULL_PAGE_DURATION)
+        {
+            return None;
+        }
+
+        let adds_up = all_known && before.checked_add(total) == Some(end);
+        let last_length = groups.last().map_or(0, |(_, samples)| *samples);
+        let mut granule = if page.is_eos() && all_known && before.saturating_add(total) > end {
+            // The last page may end before its last packet does, to give the stream its exact length (RFC 7845, section 4.4;
+            // Vorbis I, appendix A.2). Only the last new page may be the shorter one.
+            if before + (total - last_length) > end {
+                return None;
+            }
+            before
+        } else if adds_up || !matches!(self.count, Count::Vorbis { .. }) {
+            // Counted back from the page's own position, which holds whatever came before.
+            end.checked_sub(total)?
+        } else {
+            return None;
+        };
+        let last = groups.len() - 1;
+        let mut out = Vec::with_capacity(groups.len());
+        for (i, (group, samples)) in groups.into_iter().enumerate() {
+            // Only the page's own position is sure to be right at its end.
+            granule = if i == last { end } else { granule + samples };
+            let mut flags = page.flags() & !(FLAG_CONTINUED | FLAG_EOS);
+            if i == 0 {
+                flags |= page.flags() & FLAG_CONTINUED;
+            }
+            if i == last {
+                flags |= page.flags() & FLAG_EOS;
+            }
+            let mut lacing = Vec::new();
+            let mut body = Vec::new();
+            for (piece, ends) in group {
+                if ends {
+                    lacing.extend(lacing_for(piece.len()));
+                } else {
+                    lacing.resize(lacing.len() + piece.len() / 255, 255);
+                }
+                body.extend_from_slice(piece);
+            }
+            let sequence = page.sequence().wrapping_add(i as u32);
+            out.push(Page {
+                data: build_page(
+                    flags,
+                    Some(granule),
+                    page.serial(),
+                    sequence,
+                    &lacing,
+                    &body,
+                )
+                .into(),
+            });
+        }
+        Some(out)
     }
-    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stream::{OggEvent, OggSplitter};
+
+    /// Cuts one page of FLAC whose place in the chain isn't known.
+    fn cut(page: &Page, rate: u32) -> Option<Vec<Page>> {
+        Cutter::new(OggCodec::Flac, rate, &[]).cut(page, 0)
+    }
 
     /// A frame of 4608 samples (code 5) with `len` bytes in all.
     fn frame(number: u8, len: usize) -> Vec<u8> {
@@ -293,5 +487,184 @@ mod tests {
             let page = Page { data: page.clone() };
             assert_eq!(page.sequence(), 2 + i as u32);
         }
+    }
+
+    #[test]
+    fn opus_packet_lengths() {
+        let ms = |b: &[u8]| opus_samples(b).map(|n| n as f64 / 48.0);
+        assert_eq!(ms(&[0 << 3]), Some(10.0), "SILK");
+        assert_eq!(ms(&[11 << 3]), Some(60.0));
+        assert_eq!(ms(&[12 << 3]), Some(10.0), "hybrid");
+        assert_eq!(ms(&[15 << 3]), Some(20.0));
+        assert_eq!(ms(&[16 << 3]), Some(2.5), "CELT");
+        assert_eq!(ms(&[31 << 3]), Some(20.0));
+        assert_eq!(ms(&[31 << 3 | 1]), Some(40.0), "two frames");
+        assert_eq!(ms(&[31 << 3 | 2]), Some(40.0));
+        assert_eq!(ms(&[31 << 3 | 3, 0xC6]), Some(120.0), "six, with flags");
+        assert_eq!(ms(&[31 << 3 | 3, 7]), None, "more than 120 ms");
+        assert_eq!(ms(&[31 << 3 | 3, 0]), None, "none");
+        assert_eq!(ms(&[31 << 3 | 3]), None, "cut off");
+        assert_eq!(ms(&[]), None);
+    }
+
+    /// 50 packets of 20 ms, each different; one is a multiple of 255 long.
+    fn opus_packets() -> Vec<Vec<u8>> {
+        (0..50u8)
+            .map(|i| [vec![31 << 3], vec![i; 205 + usize::from(i)]].concat())
+            .collect()
+    }
+
+    fn granules(pages: &[Page]) -> Vec<u64> {
+        pages.iter().map(|p| p.granule().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_long_page_of_opus_becomes_ten() {
+        let mut cutter = Cutter::new(OggCodec::Opus, 48_000, &[]);
+        let out = cutter
+            .cut(&page(0, 1_048_000, 4, &opus_packets(), 0), 1_000_000)
+            .unwrap();
+        assert_eq!(packets(&out), opus_packets());
+        let expected: Vec<_> = (1..=10).map(|i| 1_000_000 + i * 4800).collect();
+        assert_eq!(granules(&out), expected);
+    }
+
+    #[test]
+    fn the_last_page_may_end_inside_its_last_packet() {
+        let last = |end| {
+            Cutter::new(OggCodec::Opus, 48_000, &[])
+                .cut(&page(FLAG_EOS, end, 4, &opus_packets(), 0), 0)
+        };
+        let out = last(48_000 - 700).unwrap();
+        assert_eq!(
+            granules(&out)[..9],
+            [
+                4800, 9600, 14_400, 19_200, 24_000, 28_800, 33_600, 38_400, 43_200
+            ]
+        );
+        assert_eq!(out[9].granule(), Some(48_000 - 700));
+        assert!(out[9].is_eos());
+        assert!(last(48_000 - 4801).is_none(), "more than one new page");
+    }
+
+    /// A Vorbis header with blocks of 256 and 2048 samples, whose modes have these block sizes (1: long) and mappings. `shift`
+    /// more bits come before them.
+    fn vorbis_header(modes: &[(u8, u8)], shift: usize) -> Vec<Vec<u8>> {
+        let mut identification = b"\x01vorbis".to_vec();
+        identification.extend([0; 21]);
+        identification.extend([0xB8, 1]);
+        let mut bits = vec![true; 100 + shift];
+        let mut put = |v: usize, n: usize| bits.extend((0..n).map(|i| v >> i & 1 == 1));
+        put(modes.len() - 1, 6);
+        for &(long, mapping) in modes {
+            put(long.into(), 1);
+            put(0, 32);
+            put(mapping.into(), 8);
+        }
+        put(1, 1);
+        let mut setup = b"\x05vorbis".to_vec();
+        setup.extend(bits.chunks(8).map(|c| {
+            c.iter()
+                .enumerate()
+                .fold(0u8, |v, (i, &b)| v | u8::from(b) << i)
+        }));
+        vec![identification, b"\x03vorbis".to_vec(), setup]
+    }
+
+    #[test]
+    fn vorbis_modes_from_the_end_of_the_setup_header() {
+        for shift in 0..8 {
+            let read = |modes: &[(u8, u8)]| {
+                let h = vorbis_header(modes, shift);
+                Modes::read(&h[0], &h[2]).map(|m| (m.blocks, m.mask))
+            };
+            assert_eq!(read(&[(0, 0), (1, 1)]), Some((vec![256, 2048], 1)));
+            assert_eq!(read(&[(1, 0)]), Some((vec![2048], 0)));
+            assert_eq!(
+                read(&[(0, 0), (1, 1), (1, 2)]),
+                Some((vec![256, 2048, 2048], 3))
+            );
+            let most = read(&[(1, 5); 64]).unwrap();
+            assert_eq!((most.0.len(), most.1), (64, 63));
+        }
+        let good = vorbis_header(&[(0, 0), (1, 1)], 0);
+        assert!(Modes::read(&good[0][..28], &good[2]).is_none());
+        for n in 0..good[2].len() - 13 {
+            Modes::read(&good[0], &good[2][..n]); // no panic
+        }
+        assert!(Modes::read(&good[0], b"\x05vorbis").is_none());
+        assert!(Modes::read(&good[0], b"\x05vorbis\0").is_none());
+        let mut odd = good[0].clone();
+        odd[28] = 0x8B;
+        assert!(Modes::read(&odd, &good[2]).is_none(), "short above long");
+    }
+
+    /// 60 packets, every sixth of a short block (first byte: mode 0), and the samples in all of them after a short one.
+    fn vorbis_packets() -> (Vec<Vec<u8>>, u64) {
+        let packets = (0..60u8).map(|i| vec![if i % 6 == 5 { 0 } else { 2 }, i, i]);
+        // In each six: four times long after long, then short after long and long after short.
+        (packets.collect(), 40 * 1024 + 20 * 576)
+    }
+
+    #[test]
+    fn long_pages_of_vorbis_are_cut_where_the_blocks_end() {
+        let (frames, samples) = vorbis_packets();
+        let header = vorbis_header(&[(0, 0), (1, 1)], 3);
+        let mut cutter = Cutter::new(OggCodec::Vorbis, 48_000, &header);
+        // The chain's first packet gives nothing.
+        let out = cutter.cut(&page(0, samples - 576, 3, &frames, 0), 0);
+        let out = out.unwrap();
+        assert_eq!(packets(&out), frames);
+        // 0 + 4 x 1024 + 576; another 576 would be more than 100 ms.
+        assert_eq!(out[0].granule(), Some(4 * 1024 + 576));
+        assert!(granules(&out).is_sorted());
+        assert_eq!(out.last().unwrap().granule(), Some(samples - 576));
+        let end = samples - 576 + samples;
+        assert!(
+            cutter
+                .cut(&page(0, end, 9, &frames, 0), samples - 576)
+                .is_some()
+        );
+        // A page that doesn't add up is left alone, and the one after it is right again.
+        assert!(
+            cutter
+                .cut(&page(0, end + 999, 9, &frames, 0), end)
+                .is_none()
+        );
+        let next = end + 999 + samples;
+        assert!(
+            cutter
+                .cut(&page(0, next, 9, &frames, 0), end + 999)
+                .is_some()
+        );
+        // Nor is anything cut without a header that can be read.
+        let mut blind = Cutter::new(OggCodec::Vorbis, 48_000, &header[..2]);
+        assert!(
+            blind
+                .cut(&page(0, samples - 576, 3, &frames, 0), 0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_vorbis_packet_on_two_pages_counts_where_it_ends() {
+        let header = vorbis_header(&[(1, 0)], 0);
+        let mut cutter = Cutter::new(OggCodec::Vorbis, 48_000, &header);
+        let whole: Vec<_> = (0..30u8).map(|i| vec![0, i]).collect();
+        let lacing: Vec<u8> = [vec![2; 30], vec![255]].concat();
+        let body = [whole.concat(), vec![0; 255]].concat();
+        let one = Page {
+            data: build_page(0, Some(29 * 1024), 9, 3, &lacing, &body).into(),
+        };
+        let out = cutter.cut(&one, 0).unwrap();
+        assert_eq!(out.last().unwrap().granule(), Some(29 * 1024));
+        let mut rest = whole.clone();
+        rest[0] = vec![9; 7]; // the end of that packet
+        let two = page(FLAG_CONTINUED, 59 * 1024, 4, &rest, 0);
+        let out = cutter.cut(&two, 29 * 1024).unwrap();
+        assert_eq!(out[0].granule(), Some(30 * 1024));
+        assert_eq!(out[0].flags(), FLAG_CONTINUED);
+        assert_eq!(packets(&out), rest);
+        assert_eq!(out.last().unwrap().granule(), Some(59 * 1024));
     }
 }

@@ -302,6 +302,11 @@ pub fn header_comments(codec: OggCodec, pages: &Bytes) -> Option<Vec<u8>> {
     Some(body.to_vec())
 }
 
+/// The packets in a chain's header pages.
+pub(crate) fn header_packets(codec: OggCodec, pages: &Bytes) -> Vec<Vec<u8>> {
+    Chain::parse(codec, 0, pages).packets
+}
+
 fn all_pages(bytes: &Bytes) -> Vec<Page> {
     let mut splitter = PageSplitter::new();
     let mut pages = Vec::new();

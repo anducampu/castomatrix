@@ -12,14 +12,14 @@
 //! pages are whole pages. A new BOS page later in the stream starts a new chain (chained Ogg,
 //! used for title changes); its headers replace the old ones.
 //!
-//! Audio pages are passed on as they came, but for long pages of FLAC, which are cut into short ones.
+//! Audio pages are passed on as they came, but for long ones, which are cut into short ones.
 
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 
-use crate::chain::rewrite;
-use crate::cut::cut;
+use crate::chain::{header_packets, rewrite};
+use crate::cut::Cutter;
 use crate::page::{Page, PageDropped, PageSplitter};
 
 /// Largest header we capture (Vorbis comments can carry cover art).
@@ -109,6 +109,7 @@ enum State {
         codec: OggCodec,
         sample_rate: u32,
         granule: u64,
+        cutter: Cutter,
         /// Pages added so far by cutting long ones; later pages are numbered on.
         added: u32,
     },
@@ -279,16 +280,14 @@ impl OggSplitter {
                 codec,
                 sample_rate,
                 granule,
+                cutter,
                 added,
             } => {
                 if page.serial() != *serial {
                     self.ignore(page);
                     return Ok(());
                 }
-                let cut = match codec {
-                    OggCodec::Flac => cut(page, *sample_rate),
-                    OggCodec::Opus | OggCodec::Vorbis => None,
-                };
+                let cut = cutter.cut(page, *granule);
                 for page in cut.as_deref().unwrap_or(std::slice::from_ref(page)) {
                     let duration = match page.granule() {
                         Some(g) => {
@@ -353,16 +352,19 @@ impl OggSplitter {
         else {
             return Ok(());
         };
+        let pages = pages.freeze();
+        let cutter = Cutter::new(codec, sample_rate, &header_packets(codec, &pages));
         out.push(OggEvent::Header {
             codec,
             sample_rate,
-            pages: pages.freeze(),
+            pages,
         });
         self.state = State::Audio {
             serial,
             codec,
             sample_rate,
             granule: 0,
+            cutter,
             added: 0,
         };
         Ok(())
@@ -448,6 +450,8 @@ pub(crate) mod tests {
     /// -frame_duration 120` sends, is audio, not a discontinuity.
     #[test]
     fn long_pages_full_of_packets_keep_their_duration() {
+        // Packets of no frames, so that the pages aren't cut.
+        let packet = [vec![0xFB, 0], vec![0; 38]].concat();
         let mut s = opus_stream(7, 0, false);
         let lacing = vec![40u8; 167];
         for i in 1..=3u64 {
@@ -457,18 +461,11 @@ pub(crate) mod tests {
                 7,
                 1 + i as u32,
                 &lacing,
-                &vec![0xF8; 167 * 40],
+                &packet.repeat(167),
             ));
         }
         // The same jump with one packet can't be real.
-        s.extend(build_page(
-            0,
-            Some(4 * 167 * 5760),
-            7,
-            5,
-            &[40],
-            &[0xF8; 40],
-        ));
+        s.extend(build_page(0, Some(4 * 167 * 5760), 7, 5, &[40], &packet));
         let (events, _) = run(&s);
         let d: Vec<Duration> = events[1..]
             .iter()

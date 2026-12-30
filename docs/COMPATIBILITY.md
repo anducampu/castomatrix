@@ -23,7 +23,7 @@ each, in Firefox, Chromium 158 (WebDriver too), mpv, VLC and ffmpeg.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | ffmpeg 6.1 (CI tests) | ✓ ICY title | ✓ (title see note 1) | ✓ across chains | ✓ across chains | ✓ across chains | ✓ | ✓ |
 | mpv 0.37 | ✓ every title | ✓ every title | ✓ every title | ✓ every title | ✓ first title only (note 2) | ✓ no title (note 3) | ✓ every title |
-| VLC 3.0.20 | ✓ every title | ✓ every title | ✓ follows chains (note 15) | ✓ follows chains | ✓ follows chains (since the fix in note 14) | ✓ no title (note 3) | ✓ every title |
+| VLC 3.0.20 | ✓ every title | ✓ every title | ✓ follows chains (since the fix in note 15) | ✓ follows chains (since the fix in note 15) | ✓ follows chains (since the fix in note 14) | ✓ no title (note 3) | ✓ every title |
 | Chromium 157/158 (`<audio>` + SSE) | ✓ SSE titles | ✓ SSE titles | ✓ SSE titles | starts after ~9–12 s (note 4) | ✓ SSE titles, a wait of up to 1 s now and then (note 4) | ✓ SSE titles (note 5) | ✓ SSE titles |
 | Firefox 161 (`<audio>` + SSE) | ✓ SSE titles | ✓ SSE titles | ✓ SSE titles, across chains (note 8) | starts after ~11 s (note 4), then ✓ (note 8) | ✓ SSE titles, across chains (note 8) | ✓ SSE titles | ✓ SSE titles |
 | Safari (macOS; no device yet, not a v0.1 blocker) | – | – | – | – | – | – | – |
@@ -130,7 +130,7 @@ The same run over plain HTTP (`PLAYERS_OVER=http`) is the comparison. The only d
 | --- | --- | --- | --- | --- | --- | --- |
 | ffmpeg 6.1 | ✓ | ✓ | ✓ across chains | ✓ across chains | ✓ across chains | ✓ |
 | mpv 0.37 | ✓ every title | ✓ every title | ✓ every title | ✓ every title | ✓ (note 2) | ✓ (note 3) |
-| VLC 3.0.20 | ✓ **no titles** (note 13) | ✓ **no titles** (note 13) | ✓ follows chains (note 15) | ✓ follows chains | ✓ follows chains (since the fix in note 14) | ✓ (note 3) |
+| VLC 3.0.20 | ✓ **no titles** (note 13) | ✓ **no titles** (note 13) | ✓ follows chains (since the fix in note 15) | ✓ follows chains (since the fix in note 15) | ✓ follows chains (since the fix in note 14) | ✓ (note 3) |
 | Chromium 159 (`<audio>` + SSE) | ✓ SSE titles | ✓ SSE titles | ✓ SSE titles | starts after ~10 s (note 4) | ✓ SSE titles | ✓ SSE titles |
 | Firefox 161 (`<audio>` + SSE) | ✓ SSE titles | ✓ SSE titles | ✓ SSE titles | starts after ~10 s (note 4) | ✓ SSE titles | ✓ SSE titles |
 
@@ -154,8 +154,23 @@ The same run over plain HTTP (`PLAYERS_OVER=http`) is the comparison. The only d
     same. The server now cuts FLAC pages longer than 250 ms into pages of up to 100 ms, or of one frame. With three title changes in 40 s VLC then
     dropped nothing, against 171 buffers before. The ✓ here before was wrong: the check counted chains, not dropped sound.
 
-15. **VLC drops up to 2 s of Opus once,** in its first seconds, with ffmpeg's pages of 1 s: about 100 buffers of 20 ms. It does so without title
-    changes too, and from a recording of the stream played as a file.
+15. **VLC lost sound at every title change on Opus and Vorbis** (found and fixed 2026-12-30). With ffmpeg's pages of 1 s, VLC 3.0.20 skipped about
+    1 s of the programme at each new chain and was then silent for 0.7 to 0.9 s. It is VLC's: files of ffmpeg joined end to end and served without
+    Castomatrix do the same, and mpv plays the same streams without a gap. The server now cuts Opus and Vorbis pages as in note 14, with the packets
+    unchanged. Measured in what VLC plays (a tone that rises steadily, so that skipped sound shows too), three to six changes in 44 to 80 s:
+
+    | VLC at a title change | Before | Now |
+    | --- | --- | --- |
+    | Opus | 1 s skipped, 0.7–0.9 s silent | up to 0.04 s silent |
+    | Vorbis | 1 s skipped, 0.9 s silent | up to 0.08 s silent |
+    | FLAC in Ogg (cut since note 14) | – | 0.12 s silent |
+
+    - **What is left on Vorbis:** VLC now starts at once instead of after about 4 s, but is silent one time for about 1.6 s soon after the start,
+      while it fills its buffer again. In both runs of `scripts/compat-https.py` it did
+      so a second time later on; in ten recordings of its sound it did not.
+    - **At the start of Opus** it used to drop about 100 buffers of 20 ms; now about 10.
+    - **Cost:** about 2 kbit/s per listener for the added page headers. Pages of 250 ms or less are left as they are.
+    - Firefox, Chromium, mpv and ffmpeg play as before; both browsers started live Vorbis about 2 s sooner in this run.
 
 16. **Firefox and VLC stopped at a move to the fallback, on Opus, Vorbis and FLAC in Ogg** (found and fixed 2026-12-29). When the encoder of a
     mount stopped, its listeners went to the fallback without the end of the old stream (its last page, with the EOS flag). Firefox 161 then goes
@@ -168,8 +183,8 @@ The same run over plain HTTP (`PLAYERS_OVER=http`) is the comparison. The only d
       back, as when an encoder drops out twice, and Firefox stops there too. This needs `ogg_chain_on_metadata` (on by default).
 
     Tried with an encoder that stops, returns, crashes and returns: Firefox, Chromium, mpv, ffmpeg and VLC play through all four switches in every
-    codec, over HTTP and HTTPS. What is left is VLC's: about 2 s of Opus lost at a move to a fallback that has been on air for a while (101 buffers
-    of 20 ms). In the same test through Icecast 2.4.4 it lost 250 of them on Opus and logged two broken streams.
+    codec, over HTTP and HTTPS. What was left is VLC's: about 2 s of Opus lost at a move to a fallback that has been on air for a while (101 buffers
+    of 20 ms; since the shorter pages of note 15 about 10). In the same test through Icecast 2.4.4 it lost 250 of them on Opus and logged two broken streams.
 
 ## Network
 

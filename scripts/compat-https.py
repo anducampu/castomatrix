@@ -199,12 +199,16 @@ def play_vlc(mount, address=None):
     icy = len(re.findall("New Icy-Title=", text))
     chains = max(0, len(re.findall("beginning of a group of logical streams", text)) - 1)
     errors = [l for l in re.findall(r".*\] [a-z0-9 _]+ error: .*", text) if "configured with" not in l and not re.search("Timestamp conversion failed|Could not convert timestamp", l)]  # "Broken Ogg stream" is one
-    # It goes on "playing" while it drops the sound. About 100 at the start of Opus is one time only (note 15).
-    # Another 100 at each move to a fallback that has been on air for a while (note 16; Icecast's listeners lose more).
+    # On Vorbis it fills its buffer again soon after the start, and rarely once more (note 15).
+    refills = [l for l in errors if "pts_delay increased" in l]
+    if mount.endswith(".ogg") and len(refills) <= 2:
+        errors = [l for l in errors if l not in refills]
+    # It goes on "playing" while it drops the sound. With the server's short pages about 10 at the start of Opus, and 10 more at
+    # each move to a fallback (notes 15 and 16).
     late = len(re.findall("buffer too late|discarded audio buffer", text))
-    most = 330 if mount == "dj.opus" else 120
+    most = 80 if mount == "dj.opus" else 40
     row("decoder" in text and p.returncode is not None and re.search(r"Stream buffering done|decoded|Received first picture|buffering done", text) and not errors and late < most, "VLC", mount,
-        f"{icy} ICY titles, {chains} new chains", f"{late} buffers dropped", *errors[:1])
+        f"{icy} ICY titles, {chains} new chains", f"{late} buffers dropped", *([f"{len(refills)} refills"] if refills else []), *errors[:1])
 
 
 PLAY = """
