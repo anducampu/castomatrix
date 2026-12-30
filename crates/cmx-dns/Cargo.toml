@@ -1,0 +1,15 @@
+[package]
+name = "cmx-dns"
+description = "The few DNS messages Castomatrix needs to prove that a name is its own (ACME DNS-01)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aws-lc-rs = { workspace = true, features = ["aws-lc-sys"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

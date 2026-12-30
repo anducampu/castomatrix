@@ -372,6 +372,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmx-dns"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "aws-lc-rs",
+ "thiserror",
+]
+
+[[package]]
 name = "cmx-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -382,6 +390,7 @@ dependencies = [
  "cmx-cli",
  "cmx-codec",
  "cmx-core",
+ "cmx-dns",
  "cmx-icy",
  "cmx-meta",
  "cmx-ogg",

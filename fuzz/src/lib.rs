@@ -16,6 +16,7 @@ pub mod chunked;
 pub mod config;
 pub mod deinterleave;
 pub mod detect;
+pub mod dns;
 pub mod flac;
 pub mod forwarded;
 pub mod icy;

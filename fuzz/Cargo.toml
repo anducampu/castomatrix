@@ -22,6 +22,7 @@ cmx-auth = { path = "../crates/cmx-auth" }
 cmx-cli = { path = "../crates/cmx-cli" }
 cmx-codec = { path = "../crates/cmx-codec" }
 cmx-core = { path = "../crates/cmx-core" }
+cmx-dns = { path = "../crates/cmx-dns" }
 cmx-icy = { path = "../crates/cmx-icy" }
 cmx-meta = { path = "../crates/cmx-meta" }
 cmx-ogg = { path = "../crates/cmx-ogg" }
@@ -177,6 +178,13 @@ bench = false
 [[bin]]
 name = "networks"
 path = "fuzz_targets/networks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
 test = false
 doc = false
 bench = false

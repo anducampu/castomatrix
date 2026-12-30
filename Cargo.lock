@@ -414,6 +414,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmx-dns"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "aws-lc-rs",
+ "thiserror",
+]
+
+[[package]]
 name = "cmx-icy"
 version = "0.2.0-alpha.1"
 dependencies = [
