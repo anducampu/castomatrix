@@ -335,7 +335,7 @@ The defaults are safe. An operator has to opt out of security, never opt in.
 - Slowloris protection: header and first-byte timeouts.
 - Bounded per-connection buffers. A `max_listeners` cap stops overload before the network saturates.
 - **Address lists (CIDR).** `limits.deny_cidrs` and `deny_cidrs_file` for every port, for new connections. `allow_cidrs` and `deny_cidrs` per mount, for its listeners, metadata channels
-  and history: deny wins, `403`, and the mount that was asked for counts. GeoIP rules later.
+  and history: deny wins, `403`, and the mount that was asked for counts. The status page and `/status-json.xsl` leave it out for the others. GeoIP rules later.
 
 ## Listener authentication and premium streams
 

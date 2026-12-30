@@ -310,7 +310,8 @@ allow_cidrs = ["192.0.2.0/24", "2001:db8:1::/48"]   # deny_cidrs: these may not,
 ```
 
 This is about listening, now-playing data and the title history; anybody else gets `403`. Encoders have their logins, and `allow_cidrs` of the `[[listen]]` block.
-What counts is the mount a listener asked for: `/live` with `/studio` as its fallback plays `/studio` to everybody. The mount still appears in `/status-json.xsl`. An address is
+What counts is the mount a listener asked for: `/live` with `/studio` as its fallback plays `/studio` to everybody. The status page and `/status-json.xsl` leave
+the mount out for those who may not listen, so put your monitoring into `allow_cidrs` too (`127.0.0.1` if it runs on the server). An address is
 no login: everybody in that network gets in.
 
 ## 5. Monitoring

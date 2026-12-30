@@ -10,6 +10,7 @@
 //! other script or style. Links are relative or `http(s):` only.
 
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::time::SystemTime;
 
 use cmx_icy::request::{Method, RequestHead};
@@ -181,8 +182,8 @@ fn card(out: &mut String, m: &MountRuntime, station: &str) {
     let _ = writeln!(out, "<p class=\"meta\">{}</p>\n</li>", facts.join(" · "));
 }
 
-/// The page body.
-pub(crate) fn render(ctx: &Ctx, nonce: &str) -> String {
+/// The page body, with the mounts that `client` may listen to.
+pub(crate) fn render(ctx: &Ctx, nonce: &str, client: Option<IpAddr>) -> String {
     let station = &ctx.cfg().server.name;
     let mut out = String::with_capacity(4096);
     let _ = write!(
@@ -197,6 +198,9 @@ pub(crate) fn render(ctx: &Ctx, nonce: &str) -> String {
         escape(station)
     );
     for m in ctx.mounts.sorted() {
+        if !crate::transport::admits(&m.config().settings, client) {
+            continue;
+        }
         card(&mut out, &m, station);
     }
     let _ = write!(
@@ -210,9 +214,9 @@ pub(crate) fn render(ctx: &Ctx, nonce: &str) -> String {
 }
 
 /// Answers `GET`/`HEAD /`.
-pub(crate) fn answer(head: &RequestHead, ctx: &Ctx) -> Vec<u8> {
+pub(crate) fn answer(head: &RequestHead, ctx: &Ctx, client: Option<IpAddr>) -> Vec<u8> {
     let nonce = crate::sessions::new_id();
-    let body = render(ctx, &nonce);
+    let body = render(ctx, &nonce, client);
     let csp = format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; \
          connect-src 'self'; img-src https: 'self' data:; base-uri 'none'; form-action 'none'; \

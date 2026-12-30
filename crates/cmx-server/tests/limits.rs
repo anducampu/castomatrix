@@ -352,7 +352,19 @@ async fn lists_say_who_may_listen() {
         for path in all {
             assert_eq!(srv.ask(from, path).await, expected, "{from} {path}");
         }
-        assert_eq!(srv.ask(from, "/status-json.xsl").await, 200);
+        // The lists of mounts say nothing about one that is not for this address.
+        for (path, here) in [
+            ("/status-json.xsl", "/live\""),
+            ("/", "data-mount=\"/live\""),
+        ] {
+            let mut s = connect(from, srv.ports[0]).await;
+            let _ = s.write_all(get(path, "").as_bytes()).await;
+            let mut all = String::new();
+            let read = timeout(Duration::from_secs(5), s.read_to_string(&mut all)).await;
+            read.expect("the server closes").unwrap();
+            assert_eq!(status(&all), 200);
+            assert_eq!(all.contains(here), expected == 200, "{from} {path}: {all}");
+        }
     }
     // The mount that was asked for counts, not the one that plays.
     assert_eq!(srv.ask("127.0.0.16", "/open").await, 200);

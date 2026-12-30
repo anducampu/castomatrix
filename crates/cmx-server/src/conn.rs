@@ -503,7 +503,7 @@ where
             https,
             client: peer.address(),
         };
-        if !way.admits(&mount.config().settings) {
+        if !crate::transport::admits(&mount.config().settings, way.client) {
             tracing::debug!(%peer, mount = %mount.path, "refused by the mount's allow_cidrs or deny_cidrs");
             ctx.gate.refused(Refused::Mount, peer.address());
         }
@@ -539,12 +539,12 @@ where
             return None;
         }
         Ok(Route::StatusPage) => {
-            let r = crate::page::answer(&head, &ctx);
+            let r = crate::page::answer(&head, &ctx, peer.address());
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }
         Ok(Route::StatusJson) => {
-            let r = crate::status::json(&head, &listen, &ctx, https);
+            let r = crate::status::json(&head, &listen, &ctx, https, peer.address());
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }

@@ -11,6 +11,7 @@
 //! Where Castomatrix differs: times are UTC (`+0000`) rather than local time, and text is
 //! always valid UTF-8 (Icecast shows mojibake or HTML entities for non-Latin titles).
 
+use std::net::IpAddr;
 use std::time::SystemTime;
 
 use cmx_core::config::{ListenAddress, ListenConfig};
@@ -76,10 +77,17 @@ struct Source<'a> {
 /// Answers `GET`/`HEAD /status-json.xsl`.
 /// `https`: the request came through a trusted proxy that says the client used HTTPS
 /// (`X-Forwarded-Proto`), so `listenurl` uses it too.
-pub(crate) fn json(head: &RequestHead, listen: &ListenConfig, ctx: &Ctx, https: bool) -> Vec<u8> {
+/// `client`: mounts whose lists keep this address out are left out.
+pub(crate) fn json(
+    head: &RequestHead,
+    listen: &ListenConfig,
+    ctx: &Ctx,
+    https: bool,
+    client: Option<IpAddr>,
+) -> Vec<u8> {
     let authority = authority(head.header_str("host"), listen);
     let scheme = if https { "https" } else { "http" };
-    let body = document(ctx, &authority, scheme);
+    let body = document(ctx, &authority, scheme, client);
     let cors = crate::cors::Cors::for_all(&ctx.cfg().mounts, head.header_str("origin"));
 
     // Headers as observed (`status-json.headers`); the status line follows the request.
@@ -102,12 +110,13 @@ pub(crate) fn json(head: &RequestHead, listen: &ListenConfig, ctx: &Ctx, https: 
 }
 
 /// The JSON text. `authority` is `host[:port]` for `host` and every `listenurl`.
-fn document(ctx: &Ctx, authority: &str, scheme: &str) -> String {
+fn document(ctx: &Ctx, authority: &str, scheme: &str, client: Option<IpAddr>) -> String {
     let cfg = ctx.cfg();
     let server = &cfg.server;
     let mounts = ctx.mounts.sorted();
     let mut sources: Vec<Source<'_>> = mounts
         .iter()
+        .filter(|m| crate::transport::admits(&m.config().settings, client))
         .filter_map(|m| source(m, authority, scheme, &server.name))
         .collect();
     let doc = Document {
