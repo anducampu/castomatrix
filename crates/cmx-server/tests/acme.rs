@@ -67,11 +67,12 @@ impl Drop for Pebble {
 impl Pebble {
     /// Its certificates are valid for `life` seconds. `None`: not installed.
     async fn start(test: &str, life: u64) -> Option<Self> {
-        Self::start_with(test, life, None).await
+        Self::start_with(test, life, None, 50).await
     }
 
-    /// `dns`: the port of a name server that it asks instead of its own.
-    async fn start_with(test: &str, life: u64, own_dns: Option<u16>) -> Option<Self> {
+    /// `own_dns`: the port of a name server that it asks instead of its own. `reuse`: how often, in
+    /// percent, a name that was proved before needn't be again.
+    async fn start_with(test: &str, life: u64, own_dns: Option<u16>, reuse: u8) -> Option<Self> {
         let Some(bin) = std::env::var_os("CMX_PEBBLE").map(PathBuf::from) else {
             assert!(
                 std::env::var_os("CMX_REQUIRE_PEBBLE").is_none(),
@@ -122,6 +123,7 @@ impl Pebble {
             .arg(dir.join("config.json"))
             .arg(format!("-dnsserver=127.0.0.1:{}", own_dns.unwrap_or(dns)))
             .env("PEBBLE_VA_NOSLEEP", "1")
+            .env("PEBBLE_AUTHZREUSE", reuse.to_string())
             .stdout(out.try_clone().unwrap())
             .stderr(out)
             .spawn()
@@ -644,9 +646,20 @@ async fn says(parts: &[&str]) {
         if text.lines().any(|l| parts.iter().all(|p| l.contains(p))) {
             return;
         }
-        let end: String = text.chars().rev().take(3000).collect();
-        let end: String = end.chars().rev().collect();
-        assert!(start.elapsed() < WAIT, "nothing about {parts:?}:\n{end}");
+        if start.elapsed() >= WAIT {
+            // Without the libraries' own lines, but the last requests to the authority.
+            let ours = |l: &&str| {
+                [" cmx_", "send frame=Headers", "received frame=Headers"]
+                    .iter()
+                    .any(|p| l.contains(p))
+            };
+            let ours: Vec<_> = text.lines().filter(ours).collect();
+            let end = ours[ours.len().saturating_sub(200)..].join("\n");
+            panic!(
+                "nothing about {parts:?} at {:?}:\n{end}",
+                std::time::SystemTime::now()
+            );
+        }
         sleep(Duration::from_millis(50)).await;
     }
 }
@@ -659,7 +672,7 @@ async fn dns_records_prove_names_and_wildcards() {
     let Some(bind) = Bind::start("dns").await else {
         return;
     };
-    let Some(pebble) = Pebble::start_with("dns", 12, Some(bind.port)).await else {
+    let Some(pebble) = Pebble::start_with("dns", 12, Some(bind.port), 0).await else {
         return;
     };
     // What a crash left behind.
@@ -737,7 +750,7 @@ async fn what_is_wrong_with_dns_is_said() {
     let Some(bind) = Bind::start("dns-faults").await else {
         return;
     };
-    let Some(pebble) = Pebble::start_with("dns-faults", 3600, Some(bind.port)).await else {
+    let Some(pebble) = Pebble::start_with("dns-faults", 3600, Some(bind.port), 0).await else {
         return;
     };
     let faults = [
@@ -895,7 +908,7 @@ async fn records_are_set_through_cloudflare() {
         return;
     };
     let bind = Arc::new(bind);
-    let Some(pebble) = Pebble::start_with("cloudflare", 3600, Some(bind.port)).await else {
+    let Some(pebble) = Pebble::start_with("cloudflare", 12, Some(bind.port), 100).await else {
         return;
     };
     let url = cloudflare(Arc::clone(&bind)).await;
@@ -919,8 +932,14 @@ async fn records_are_set_through_cloudflare() {
     let names = "\"radio.test\", \"*.radio.test\"";
     let srv = Srv::start_dns(&config(names, "TOKEN"), bind.port, &url).await;
     let client = pebble.client().await;
-    certificate(pebble.tls, &client, "x.radio.test").await;
-    one_issued(metrics).await;
+    let first = certificate(pebble.tls, &client, "x.radio.test").await;
+    // The authority remembers that the names are ours: renewed without any record.
+    let start = Instant::now();
+    while certificate(pebble.tls, &client, "x.radio.test").await == first {
+        assert!(start.elapsed() < WAIT, "not renewed\n{}", pebble.log());
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(orders(metrics).await.1, 0);
     srv.stop().await;
     assert_eq!(bind.texts("_acme-challenge.radio.test").await, [THEIRS]);
 }

@@ -243,6 +243,10 @@ impl Records {
     /// Waits until every name server of the zones has the records: the authority asks any of them,
     /// and counts failed checks.
     pub(super) async fn spread(&self) -> Result<(), DnsError> {
+        if self.placed.is_empty() {
+            // The authority remembers all names from the last time.
+            return Ok(());
+        }
         let mut servers = BTreeMap::new();
         let mut open = Vec::new();
         for p in &self.placed {
