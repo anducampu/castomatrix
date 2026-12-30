@@ -1,0 +1,382 @@
+--- Reading
+
+=== GET /admin/stats
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><modules/><authentication><role id="0" type="static" name="legacy-admin" management-url="/admin/manageauth.xsl?id=0" can-adduser="false" can-deleteuser="false" can-listuser="true"/><role id="1" type="anonymous" name="anonymous" can-adduser="false" can-deleteuser="false" can-listuser="false"/></authentication><admin>observe@localhost</admin><client_connections>3</client_connections><clients>6</clients><connections>7</connections><file_connections>0</file_connections><host>localhost</host><instance_uuid>c2d38a1a-be04-46d8-a8e4-cdfd56cefac3</instance_uuid><listener_connections>2</listener_connections><listeners>2</listeners><location>Observe</location><server_id>Icecast 2.5.0</server_id><server_start>Thu, 31 Dec 2026 00:13:11 +0200</server_start><server_start_iso8601>2026-12-31T00:13:11+0200</server_start_iso8601><source_client_connections>4</source_client_connections><source_relay_connections>0</source_relay_connections><source_total_connections>4</source_total_connections><sources>4</sources><stats>0</stats><stats_connections>0</stats_connections><source mount="/b.mp3"><allow-direct-access>true</allow-direct-access><genre>Test</genre><instance_uuid>4007282a-92e8-4b11-9526-92038b2e5c15</instance_uuid><listener_peak>0</listener_peak><listeners>0</listeners><listenurl>http://127.0.0.1:8020/b.mp3</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>audio/mpeg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent><playlist version="1" xmlns="http://xspf.org/ns/0/"><trackList/></playlist><metadata/><content-type>audio/mpeg</content-type><authentication><role id="4" type="static" name="legacy-global-source" management-url="/admin/manageauth.xsl?id=4" can-adduser="false" can-deleteuser="false" can-listuser="true"/></authentication></source><source mount="/c.opus"><allow-direct-access>true</allow-direct-access><audio_channels>1</audio_channels><audio_samplerate>48000</audio_samplerate><genre>Test</genre><instance_uuid>fd2494e8-de26-472d-b03c-d628f00fc256</instance_uuid><listener_peak>0</listener_peak><listeners>0</listeners><listenurl>http://127.0.0.1:8020/c.opus</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>application/ogg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><subtype>Opus</subtype><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent><playlist version="1" xmlns="http://xspf.org/ns/0/"><trackList><track/></trackList></playlist><metadata><encoder>Lavc60.31.102 libopus</encoder></metadata><content-type>application/ogg</content-type><authentication><role id="4" type="static" name="legacy-global-source" management-url="/admin/manageauth.xsl?id=4" can-adduser="false" can-deleteuser="false" can-listuser="true"/></authentication></source><source mount="/fb.mp3"><allow-direct-access>true</allow-direct-access><genre>Test</genre><instance_uuid>5b2eeed2-7b09-4b91-885c-cb611b0f0d4b</instance_uuid><listener_peak>0</listener_peak><listeners>0</listeners><listenurl>http://127.0.0.1:8020/fb.mp3</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>audio/mpeg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent><playlist version="1" xmlns="http://xspf.org/ns/0/"><trackList/></playlist><metadata/><content-type>audio/mpeg</content-type><authentication/></source><source mount="/live.mp3"><allow-direct-access>true</allow-direct-access><display-title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</display-title><genre>Test</genre><instance_uuid>7da28f39-0b92-4466-89f7-c18b58273303</instance_uuid><listener_peak>2</listener_peak><listeners>2</listeners><listenurl>http://127.0.0.1:8020/live.mp3</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>audio/mpeg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</title><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent><playlist version="1" xmlns="http://xspf.org/ns/0/"><trackList><track><title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</title></track></trackList></playlist><metadata><x_icy_title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</x_icy_title></metadata><content-type>audio/mpeg</content-type><authentication/></source></icestats>
+
+=== GET /admin/stats?mount=/live.mp3
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><modules/><authentication><role id="0" type="static" name="legacy-admin" management-url="/admin/manageauth.xsl?id=0" can-adduser="false" can-deleteuser="false" can-listuser="true"/><role id="1" type="anonymous" name="anonymous" can-adduser="false" can-deleteuser="false" can-listuser="false"/></authentication><admin>observe@localhost</admin><client_connections>3</client_connections><clients>6</clients><connections>7</connections><file_connections>0</file_connections><host>localhost</host><instance_uuid>c2d38a1a-be04-46d8-a8e4-cdfd56cefac3</instance_uuid><listener_connections>2</listener_connections><listeners>2</listeners><location>Observe</location><server_id>Icecast 2.5.0</server_id><server_start>Thu, 31 Dec 2026 00:13:11 +0200</server_start><server_start_iso8601>2026-12-31T00:13:11+0200</server_start_iso8601><source_client_connections>4</source_client_connections><source_relay_connections>0</source_relay_connections><source_total_connections>4</source_total_connections><sources>4</sources><stats>0</stats><stats_connections>0</stats_connections><source mount="/live.mp3"><allow-direct-access>true</allow-direct-access><display-title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</display-title><genre>Test</genre><instance_uuid>7da28f39-0b92-4466-89f7-c18b58273303</instance_uuid><listener_peak>2</listener_peak><listeners>2</listeners><listenurl>http://127.0.0.1:8020/live.mp3</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>audio/mpeg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</title><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent><playlist version="1" xmlns="http://xspf.org/ns/0/"><trackList><track><title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</title></track></trackList></playlist><metadata><x_icy_title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</x_icy_title></metadata><content-type>audio/mpeg</content-type><listener id="5"><id>5</id><ip>127.0.0.1</ip><useragent>One/1.0 &lt;x&gt; &amp; "q"</useragent><host>127.0.0.1:8020</host><connected>1</connected><role>anonymous</role><acl>anonymous</acl><tls>false</tls><protocol>http</protocol><history><mount>/live.mp3</mount></history></listener><listener id="6"><id>6</id><ip>127.0.0.1</ip><useragent>Two</useragent><host>127.0.0.1:8020</host><connected>1</connected><role>anonymous</role><acl>anonymous</acl><tls>false</tls><protocol>http</protocol><history><mount>/live.mp3</mount></history></listener><geoip><country><listeners>2</listeners><tls>0</tls><ipv6>0</ipv6></country></geoip><authentication/></source></icestats>
+
+=== GET /admin/stats?mount=/none
+HTTP/1.1 404 File Not Found
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="2f51a026-02e4-4fe4-bf9d-cc16557b3b65"><text>Source does not exist</text></state></incident></report>
+
+=== GET /admin/listmounts
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><modules/><source mount="/b.mp3"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="format-generic" maintenance-level="warning">Legacy or unsupported streaming format is used.</flag><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source><source mount="/c.opus"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>application/ogg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source><source mount="/fb.mp3"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="format-generic" maintenance-level="warning">Legacy or unsupported streaming format is used.</flag><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source><source mount="/live.mp3"><fallback>/fb.mp3</fallback><listeners>2</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type><health>red</health><maintenance comment="This is an experimental node. Do not use!"><flag value="format-generic" maintenance-level="warning">Legacy or unsupported streaming format is used.</flag><flag value="legacy-metadata" maintenance-level="error">Legacy metadata on non-legacy source received. This is likely a bug in the source client.</flag><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip><country><listeners>2</listeners><tls>0</tls><ipv6>0</ipv6></country></geoip></source></icestats>
+
+=== GET /admin/listclients?mount=/live.mp3
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><modules/><source mount="/live.mp3"><listeners>2</listeners><listener id="5"><id>5</id><ip>127.0.0.1</ip><useragent>One/1.0 &lt;x&gt; &amp; "q"</useragent><host>127.0.0.1:8020</host><connected>1</connected><role>anonymous</role><acl>anonymous</acl><tls>false</tls><protocol>http</protocol><history><mount>/live.mp3</mount></history></listener><listener id="6"><id>6</id><ip>127.0.0.1</ip><useragent>Two</useragent><host>127.0.0.1:8020</host><connected>1</connected><role>anonymous</role><acl>anonymous</acl><tls>false</tls><protocol>http</protocol><history><mount>/live.mp3</mount></history></listener><geoip><country><listeners>2</listeners><tls>0</tls><ipv6>0</ipv6></country></geoip></source></icestats>
+
+=== GET /admin/listclients?mount=/c.opus
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><modules/><source mount="/c.opus"><listeners>0</listeners><geoip/></source></icestats>
+
+=== GET /admin/listclients
+HTTP/1.1 400 Bad Request
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="cb11dc71-6149-454c-8d4e-47a3af26b03a"><text>Missing parameter</text></state></incident></report>
+
+=== GET /admin/listclients?mount=/none
+HTTP/1.1 404 File Not Found
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="2f51a026-02e4-4fe4-bf9d-cc16557b3b65"><text>Source does not exist</text></state></incident></report>
+
+=== GET /admin/nonsense
+HTTP/1.1 400 Bad Request
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="811bddac-5be5-4580-9cde-7b849e66dfe5"><text>unrecognised command</text></state></incident></report>
+
+--- Who may
+
+=== GET /admin/stats (no login)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/listclients?mount=/live.mp3 (no login)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/killclient?mount=/live.mp3&id=99999 (no login)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/killsource?mount=/none (no login)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/stats (as admin, wrong password)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/listclients?mount=/live.mp3 (as admin, wrong password)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/killclient?mount=/live.mp3&id=99999 (as admin, wrong password)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/killsource?mount=/none (as admin, wrong password)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/stats (as source)
+HTTP/1.1 401 Authentication Required
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="25387198-0643-4577-9139-7c4f24f59d4a"><text>You need to authenticate</text></state></incident></report>
+
+=== GET /admin/listclients?mount=/live.mp3 (as source)
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><modules/><source mount="/live.mp3"><listeners>2</listeners><listener id="5"><id>5</id><ip>127.0.0.1</ip><useragent>One/1.0 &lt;x&gt; &amp; "q"</useragent><host>127.0.0.1:8020</host><connected>1</connected><role>anonymous</role><acl>anonymous</acl><tls>false</tls><protocol>http</protocol><history><mount>/live.mp3</mount></history></listener><listener id="6"><id>6</id><ip>127.0.0.1</ip><useragent>Two</useragent><host>127.0.0.1:8020</host><connected>1</connected><role>anonymous</role><acl>anonymous</acl><tls>false</tls><protocol>http</protocol><history><mount>/live.mp3</mount></history></listener><geoip><country><listeners>2</listeners><tls>0</tls><ipv6>0</ipv6></country></geoip></source></icestats>
+
+=== GET /admin/killclient?mount=/live.mp3&id=99999 (as source)
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Client 99999 not found</message><return>0</return></iceresponse>
+
+=== GET /admin/killsource?mount=/none (as source)
+HTTP/1.1 404 File Not Found
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="2f51a026-02e4-4fe4-bf9d-cc16557b3b65"><text>Source does not exist</text></state></incident></report>
+
+=== POST /admin/listmounts
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><modules/><source mount="/b.mp3"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="format-generic" maintenance-level="warning">Legacy or unsupported streaming format is used.</flag><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source><source mount="/c.opus"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>application/ogg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source><source mount="/fb.mp3"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="format-generic" maintenance-level="warning">Legacy or unsupported streaming format is used.</flag><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source><source mount="/live.mp3"><fallback>/fb.mp3</fallback><listeners>2</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type><health>red</health><maintenance comment="This is an experimental node. Do not use!"><flag value="format-generic" maintenance-level="warning">Legacy or unsupported streaming format is used.</flag><flag value="legacy-metadata" maintenance-level="error">Legacy metadata on non-legacy source received. This is likely a bug in the source client.</flag><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip><country><listeners>2</listeners><tls>0</tls><ipv6>0</ipv6></country></geoip></source></icestats>
+
+=== HEAD /admin/listmounts
+HTTP/1.1 405 Method Not Allowed
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="78f590cc-8812-40d5-a4ef-17344ab75b35"><text>unknown request</text></state></incident></report>
+
+--- Ending a listener
+
+=== GET /admin/killclient?mount=/live.mp3&id=99999
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Client 99999 not found</message><return>0</return></iceresponse>
+
+=== GET /admin/killclient?mount=/live.mp3&id=abc
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Client 0 not found</message><return>0</return></iceresponse>
+
+=== GET /admin/killclient?mount=/live.mp3
+HTTP/1.1 400 Bad Request
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="cb11dc71-6149-454c-8d4e-47a3af26b03a"><text>Missing parameter</text></state></incident></report>
+
+=== GET /admin/killclient?mount=/b.mp3&id=6
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Client 6 not found</message><return>0</return></iceresponse>
+
+--- with the ID, but another mount: the listener is still there
+
+=== GET /admin/killclient?mount=/live.mp3&id=6
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Client 6 removed</message><return>1</return></iceresponse>
+
+--- after killclient the listener is gone
+
+--- Moving listeners
+
+=== GET /admin/moveclients?mount=/live.mp3
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><modules/><current_source>/live.mp3</current_source><source mount="/b.mp3"><fallback></fallback><listeners>0</listeners><Connected>4</Connected><content-type>audio/mpeg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="format-generic" maintenance-level="warning">Legacy or unsupported streaming format is used.</flag><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source><source mount="/c.opus"><fallback></fallback><listeners>0</listeners><Connected>4</Connected><content-type>application/ogg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source><source mount="/fb.mp3"><fallback></fallback><listeners>0</listeners><Connected>4</Connected><content-type>audio/mpeg</content-type><health>yellow</health><maintenance comment="This is an experimental node. Do not use!"><flag value="format-generic" maintenance-level="warning">Legacy or unsupported streaming format is used.</flag><flag value="no-aged" maintenance-level="warning">The stream did not mature yet.</flag><flag value="nolanguage" maintenance-level="info">No content language set</flag></maintenance><dumpfile_written>0</dumpfile_written><geoip/></source></icestats>
+
+=== GET /admin/moveclients?mount=/live.mp3&destination=/none
+HTTP/1.1 404 File Not Found
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="c5f1ee06-46a0-4697-9f01-6e9fc333d555"><text>No such destination</text></state></incident></report>
+
+=== GET /admin/moveclients?mount=/live.mp3&destination=/live.mp3
+HTTP/1.1 400 Bad Request
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="4be9a010-7a3f-44e4-b74d-3c6d9c4f7236"><text>supplied mountpoints are identical</text></state></incident></report>
+
+=== GET /admin/moveclients?mount=/none&destination=/b.mp3
+HTTP/1.1 404 File Not Found
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="2f51a026-02e4-4fe4-bf9d-cc16557b3b65"><text>Source does not exist</text></state></incident></report>
+
+=== GET /admin/moveclients?mount=/live.mp3&destination=/c.opus
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Clients moved from /live.mp3 to /c.opus</message><return>1</return></iceresponse>
+
+--- after the move to another format the listener is on ['/live.mp3']
+
+=== GET /admin/moveclients?mount=/live.mp3&destination=/b.mp3
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Clients moved from /live.mp3 to /b.mp3</message><return>1</return></iceresponse>
+
+--- after the move it is on ['/b.mp3']
+
+=== GET /admin/moveclients?mount=/b.mp3&destination=/live.mp3
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Clients moved from /b.mp3 to /live.mp3</message><return>1</return></iceresponse>
+
+--- back: on ['/live.mp3']. Now the source of /live.mp3 is ended, which has /fb.mp3 as its fallback
+
+=== GET /admin/killsource?mount=/live.mp3
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Source Removed</message><return>1</return></iceresponse>
+
+--- the encoder is gone, the listener on ['/fb.mp3']
+
+=== GET /admin/moveclients?mount=/fb.mp3&destination=/b.mp3
+HTTP/1.1 200 OK
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><modules/><message>Clients moved from /fb.mp3 to /b.mp3</message><return>1</return></iceresponse>
+
+--- moved to /b.mp3, whose source then left: the listener is still there
+
+=== GET /admin/killsource?mount=/none
+HTTP/1.1 404 File Not Found
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="2f51a026-02e4-4fe4-bf9d-cc16557b3b65"><text>Source does not exist</text></state></incident></report>
+
+=== GET /admin/killsource
+HTTP/1.1 400 Bad Request
+Server: Icecast 2.5.0
+Connection: Keep-Alive
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<report xmlns="http://icecast.org/specs/reportxml-0.0.1" version="0.0.1"><extension application="http://icecast.org/specs/legacy-icestats"><icestats xmlns="http://icecast.org/specs/legacystats-0.0.1"><modules/></icestats></extension><incident><state definition="cb11dc71-6149-454c-8d4e-47a3af26b03a"><text>Missing parameter</text></state></incident></report>
+

@@ -31,3 +31,13 @@ As 2.4.4 (`../icecast-2.4.4/README.md`; output in `config-behaviour.txt`), excep
 5. A `PUT` without `Expect` gets no answer before the first audio.
 6. **TLS on a socket:** `<ssl>` or `<tls>`, `1`, `yes` or `true`, with `<ssl-certificate>` or `<tls-certificate>`. A socket with `0` or `no` takes both
    plain and TLS connections if there is a certificate.
+
+## Admin endpoints (2026-12-31)
+
+As 2.4.4 (`../icecast-2.4.4/README.md`; output in `admin.txt`), except:
+
+1. **`listclients` has its names in lower case** (`<ip>`, `<useragent>`, `<connected>`, `<id>`, `<listeners>`) and `<listener id="5">`, with more values: `host`, `role`, `acl`, `tls`, `protocol`, `history`.
+2. More values in `stats` and `listmounts` (`display-title`, `content-type`, `health`, `geoip`, …), and an empty `<modules/>` in every answer.
+3. **Unknown mount: `404`.** Errors are XML in a format of their own (`<report>`).
+4. `POST` works like `GET`; `HEAD` gets `405`.
+5. A listener that was moved from a fallback to a third mount was still connected 1.5 s after that one's source left.

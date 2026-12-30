@@ -1,0 +1,360 @@
+--- Reading
+
+=== GET /admin/stats
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><admin>observe@localhost</admin><client_connections>3</client_connections><clients>6</clients><connections>7</connections><file_connections>0</file_connections><host>localhost</host><listener_connections>2</listener_connections><listeners>2</listeners><location>Observe</location><server_id>Icecast 2.4.4</server_id><server_start>Thu, 31 Dec 2026 00:13:11 +0200</server_start><server_start_iso8601>2026-12-31T00:13:11+0200</server_start_iso8601><source_client_connections>4</source_client_connections><source_relay_connections>0</source_relay_connections><source_total_connections>4</source_total_connections><sources>4</sources><stats>0</stats><stats_connections>0</stats_connections><source mount="/b.mp3"><genre>Test</genre><listener_peak>0</listener_peak><listeners>0</listeners><listenurl>http://localhost:8010/b.mp3</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>audio/mpeg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent></source><source mount="/c.opus"><genre>Test</genre><listener_peak>0</listener_peak><listeners>0</listeners><listenurl>http://localhost:8010/c.opus</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>application/ogg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><subtype>Opus</subtype><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent></source><source mount="/fb.mp3"><genre>Test</genre><listener_peak>0</listener_peak><listeners>0</listeners><listenurl>http://localhost:8010/fb.mp3</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>audio/mpeg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent></source><source mount="/live.mp3"><genre>Test</genre><listener_peak>2</listener_peak><listeners>2</listeners><listenurl>http://localhost:8010/live.mp3</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>audio/mpeg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</title><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent></source></icestats>
+
+=== GET /admin/stats?mount=/live.mp3
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><admin>observe@localhost</admin><client_connections>3</client_connections><clients>6</clients><connections>7</connections><file_connections>0</file_connections><host>localhost</host><listener_connections>2</listener_connections><listeners>2</listeners><location>Observe</location><server_id>Icecast 2.4.4</server_id><server_start>Thu, 31 Dec 2026 00:13:11 +0200</server_start><server_start_iso8601>2026-12-31T00:13:11+0200</server_start_iso8601><source_client_connections>4</source_client_connections><source_relay_connections>0</source_relay_connections><source_total_connections>4</source_total_connections><sources>4</sources><stats>0</stats><stats_connections>0</stats_connections><source mount="/live.mp3"><genre>Test</genre><listener_peak>2</listener_peak><listeners>2</listeners><listenurl>http://localhost:8010/live.mp3</listenurl><max_listeners>unlimited</max_listeners><public>0</public><server_description>Unspecified description</server_description><server_name>A &amp; &lt;B&gt;</server_name><server_type>audio/mpeg</server_type><slow_listeners>0</slow_listeners><source_ip>127.0.0.1</source_ip><stream_start>Thu, 31 Dec 2026 00:13:13 +0200</stream_start><stream_start_iso8601>2026-12-31T00:13:13+0200</stream_start_iso8601><title>A &amp; B - &lt;C&gt; &#xC8;&#x99;</title><total_bytes_read>0</total_bytes_read><total_bytes_sent>0</total_bytes_sent><user_agent>Lavf/60.16.100</user_agent></source></icestats>
+
+=== GET /admin/stats?mount=/none
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Source does not exist</b></body></html>
+
+=== GET /admin/listmounts
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><source mount="/b.mp3"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type></source><source mount="/c.opus"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>application/ogg</content-type></source><source mount="/fb.mp3"><fallback></fallback><listeners>0</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type></source><source mount="/live.mp3"><fallback>/fb.mp3</fallback><listeners>2</listeners><Connected>3</Connected><content-type>audio/mpeg</content-type></source></icestats>
+
+=== GET /admin/listclients?mount=/live.mp3
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><source mount="/live.mp3"><Listeners>2</Listeners><listener><IP>127.0.0.1</IP><UserAgent>One/1.0 &lt;x&gt; &amp; "q"</UserAgent><Connected>1</Connected><ID>5</ID></listener><listener><IP>127.0.0.1</IP><UserAgent>Two</UserAgent><Connected>1</Connected><ID>6</ID></listener></source></icestats>
+
+=== GET /admin/listclients?mount=/c.opus
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><source mount="/c.opus"><Listeners>0</Listeners></source></icestats>
+
+=== GET /admin/listclients
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Unknown admin request</b></body></html>
+
+=== GET /admin/listclients?mount=/none
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Source does not exist</b></body></html>
+
+=== GET /admin/nonsense
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Unrecognised command</b></body></html>
+
+--- Who may
+
+=== GET /admin/stats (no login)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/listclients?mount=/live.mp3 (no login)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/killclient?mount=/live.mp3&id=99999 (no login)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/killsource?mount=/none (no login)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/stats (as admin, wrong password)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/listclients?mount=/live.mp3 (as admin, wrong password)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/killclient?mount=/live.mp3&id=99999 (as admin, wrong password)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/killsource?mount=/none (as admin, wrong password)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/stats (as source)
+HTTP/1.0 401 Authentication Required
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/plain; charset=utf-8
+WWW-Authenticate: Basic realm="Icecast2 Server"
+
+You need to authenticate
+
+=== GET /admin/listclients?mount=/live.mp3 (as source)
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><source mount="/live.mp3"><Listeners>2</Listeners><listener><IP>127.0.0.1</IP><UserAgent>One/1.0 &lt;x&gt; &amp; "q"</UserAgent><Connected>1</Connected><ID>5</ID></listener><listener><IP>127.0.0.1</IP><UserAgent>Two</UserAgent><Connected>1</Connected><ID>6</ID></listener></source></icestats>
+
+=== GET /admin/killclient?mount=/live.mp3&id=99999 (as source)
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Client 99999 not found</message><return>0</return></iceresponse>
+
+=== GET /admin/killsource?mount=/none (as source)
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Source does not exist</b></body></html>
+
+=== POST /admin/listmounts
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - unknown request</b></body></html>
+
+=== HEAD /admin/listmounts
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - unknown request</b></body></html>
+
+--- Ending a listener
+
+=== GET /admin/killclient?mount=/live.mp3&id=99999
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Client 99999 not found</message><return>0</return></iceresponse>
+
+=== GET /admin/killclient?mount=/live.mp3&id=abc
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Client 0 not found</message><return>0</return></iceresponse>
+
+=== GET /admin/killclient?mount=/live.mp3
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Missing parameter</b></body></html>
+
+=== GET /admin/killclient?mount=/b.mp3&id=6
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Client 6 not found</message><return>0</return></iceresponse>
+
+--- with the ID, but another mount: the listener is still there
+
+=== GET /admin/killclient?mount=/live.mp3&id=6
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Client 6 removed</message><return>1</return></iceresponse>
+
+--- after killclient the listener is gone
+
+--- Moving listeners
+
+=== GET /admin/moveclients?mount=/live.mp3
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<icestats><current_source>/live.mp3</current_source><source mount="/b.mp3"><fallback></fallback><listeners>0</listeners><Connected>4</Connected><content-type>audio/mpeg</content-type></source><source mount="/c.opus"><fallback></fallback><listeners>0</listeners><Connected>4</Connected><content-type>application/ogg</content-type></source><source mount="/fb.mp3"><fallback></fallback><listeners>0</listeners><Connected>4</Connected><content-type>audio/mpeg</content-type></source></icestats>
+
+=== GET /admin/moveclients?mount=/live.mp3&destination=/none
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - No such destination</b></body></html>
+
+=== GET /admin/moveclients?mount=/live.mp3&destination=/live.mp3
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - supplied mountpoints are identical</b></body></html>
+
+=== GET /admin/moveclients?mount=/none&destination=/b.mp3
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Source does not exist</b></body></html>
+
+=== GET /admin/moveclients?mount=/live.mp3&destination=/c.opus
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Clients moved from /live.mp3 to /c.opus</message><return>1</return></iceresponse>
+
+--- after the move to another format the listener is on ['/live.mp3']
+
+=== GET /admin/moveclients?mount=/live.mp3&destination=/b.mp3
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Clients moved from /live.mp3 to /b.mp3</message><return>1</return></iceresponse>
+
+--- after the move it is on ['/b.mp3']
+
+=== GET /admin/moveclients?mount=/b.mp3&destination=/live.mp3
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Clients moved from /b.mp3 to /live.mp3</message><return>1</return></iceresponse>
+
+--- back: on ['/live.mp3']. Now the source of /live.mp3 is ended, which has /fb.mp3 as its fallback
+
+=== GET /admin/killsource?mount=/live.mp3
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Source Removed</message><return>1</return></iceresponse>
+
+--- the encoder is gone, the listener on ['/fb.mp3']
+
+=== GET /admin/moveclients?mount=/fb.mp3&destination=/b.mp3
+HTTP/1.0 200 OK
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/xml; charset=utf-8
+
+<?xml version="1.0"?>
+<iceresponse><message>Clients moved from /fb.mp3 to /b.mp3</message><return>1</return></iceresponse>
+
+--- moved to /b.mp3, whose source then left: the listener is gone
+
+=== GET /admin/killsource?mount=/none
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Source does not exist</b></body></html>
+
+=== GET /admin/killsource
+HTTP/1.0 400 Bad Request
+Server: Icecast 2.4.4
+Connection: Close
+Content-Type: text/html; charset=utf-8
+
+<html><head><title>Error 400</title></head><body><b>400 - Unknown admin request</b></body></html>
+

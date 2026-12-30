@@ -141,3 +141,20 @@ Requests with `curl --interface 127.x.y.z` to servers with files written for it.
 2. **Who is refused gets no answer:** the connection is closed. That goes for sources too, also with the right password.
 3. **With both files,** only addresses in `allow-ip` that are not in `deny-ip` get in.
 4. **A changed file counts by itself** after about 10 s.
+
+## Admin endpoints (2026-12-31)
+
+`scripts/observe-admin.py` connects sources and listeners and asks; its output is `admin.txt`. The HTML pages (`/admin/`, `*.xsl`) were not looked at.
+
+1. **`stats`, `listmounts`, `listclients`** are one line of XML after the declaration. `stats` has the server's values, then a `<source mount="…">` for each mount on air, sorted by
+   mount; with `mount=` only that one. The values are in alphabetical order.
+2. **Numbers come late:** `total_bytes_read` and `total_bytes_sent` were `0` for the first seconds.
+3. **Who may:** the admin login. The source login may also use everything that has a `mount=` (list and end listeners, end the source), but not `stats`. Else `401`.
+4. **Only `GET`:** `POST` and `HEAD` get `400`. So changes go by `GET` too.
+5. **IDs are small numbers.** Text instead of one is taken as `0`. An unknown one, or one on another mount, is `200` with `<return>0</return>`, "Client 6 not found".
+6. **Unknown mount:** `400`, "Source does not exist"; no `mount=`: `400`. Errors are HTML.
+7. **`moveclients`** without `destination` lists the other mounts. To the same mount or an unknown one: `400`.
+   - **To a mount of another format it reports success and moves nobody.**
+   - A listener that was moved is listed on the new mount, and its connection ends when that one's source leaves.
+8. **A listener that hears a fallback is listed on the fallback,** no longer on the mount it asked for.
+9. **`killsource`** closes the encoder's connection; the fallback goes on as when it leaves by itself.
