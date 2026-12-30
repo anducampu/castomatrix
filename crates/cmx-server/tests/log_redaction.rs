@@ -158,7 +158,8 @@ metadata_password_env = "META"
         _ => None,
     })
     .await
-    .unwrap();
+    .unwrap()
+    .audit_counts_every(Duration::from_millis(100), Duration::from_millis(100));
     let ListenAddress::Tcp(addr) = server.local_addresses()[0] else {
         panic!("tcp expected");
     };
@@ -250,6 +251,11 @@ metadata_password_env = "META"
             "SOURCE /live HTTP/1.0\r\nAuthorization: {}\r\n\r\n",
             basic("source", WRONG_PW)
         ),
+        // Typed into the wrong field.
+        format!(
+            "PUT /live HTTP/1.1\r\nAuthorization: {}\r\n\r\n",
+            basic(SOURCE_PW, SOURCE_PW)
+        ),
         get(&format!("{updinfo}&pass={WRONG_PW}"), ""),
         post(format!("Bearer {WRONG_PW}")),
         post(format!("Bearer {META_PW}")),
@@ -277,7 +283,27 @@ metadata_password_env = "META"
     drop(src);
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let mut log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    // The audit log is searched with it.
+    let mut audited = String::new();
+    for file in std::fs::read_dir(state.join("audit")).unwrap() {
+        audited += &std::fs::read_to_string(file.unwrap().path()).unwrap();
+    }
+    for expected in [
+        "source_connected",
+        "source_disconnected",
+        "wrong_password",
+        "unknown_token",
+        "not_allowed",
+        "locked_out",
+        "token_used",
+    ] {
+        assert!(
+            audited.contains(expected),
+            "{expected:?} not in:\n{audited}"
+        );
+    }
+    log += &audited;
     // The run did what it should: things were logged, including refusals and the lockout.
     for expected in [
         "source connected",

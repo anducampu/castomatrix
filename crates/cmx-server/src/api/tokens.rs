@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use cmx_api::answers::{self, NewToken, TokenChange, TokenRevoked};
+use cmx_audit::Event;
 use cmx_auth::{ChangeError, Token, Tokens, unix_now};
 use cmx_icy::request::RequestHead;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -107,7 +108,22 @@ where
         priority: new.priority,
     };
     let by = who.token();
-    let made = tokio::task::spawn_blocking(move || tokens.create_for(by.as_deref(), new, now))
+    let (audit, mut record) = (Arc::clone(&ctx.audit), who.record(Event::TokenCreated, ctx));
+    // Written down there: the token is made even if nobody waits for the answer any more.
+    let make = move || {
+        let made = tokens.create_for(by.as_deref(), new, now);
+        if let Ok((t, _)) = &made {
+            record.at = cmx_audit::time::now();
+            record.token = Some(crate::audit::token(t));
+            record.role = Some(t.role.as_str());
+            record.mounts.clone_from(&t.mounts);
+            record.priority = t.role.publishes().then(|| t.priority());
+            record.expires = t.expires.map(|s| s.saturating_mul(1000));
+            audit.record(record);
+        }
+        made
+    };
+    let made = tokio::task::spawn_blocking(make)
         .await
         .unwrap_or(Err(ChangeError::Failed));
     match made {
@@ -141,8 +157,13 @@ where
     };
     let id = id.to_owned();
     let by = who.token();
+    let (audit, mut record) = (Arc::clone(&ctx.audit), who.record(Event::TokenChanged, ctx));
     let changed = tokio::task::spawn_blocking(move || {
-        tokens.set_priority_for(by.as_deref(), &id, change.priority, unix_now())
+        let t = tokens.set_priority_for(by.as_deref(), &id, change.priority, unix_now())?;
+        record.token = Some(crate::audit::token(&t));
+        record.priority = Some(t.priority());
+        audit.record(record);
+        Ok(t)
     })
     .await
     .unwrap_or(Err(ChangeError::Failed));
@@ -160,7 +181,8 @@ pub(super) async fn revoke(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -
         Ok(tokens) => tokens,
         Err(answer) => return answer,
     };
-    match crate::access::revoke(ctx, tokens, id, who).await {
+    let record = who.record(Event::TokenRevoked, ctx);
+    match crate::access::revoke(ctx, tokens, id, who, record).await {
         Ok(sources_ended) => ok(head, &TokenRevoked { id, sources_ended }),
         Err(e) => failed(head, &e),
     }
@@ -179,6 +201,9 @@ pub(super) async fn backup(head: &RequestHead, ctx: &Ctx) -> Vec<u8> {
     match copy {
         Ok(copy) => {
             tracing::info!(bytes = copy.len(), "state file copied");
+            let mut record = Who::Local.record(Event::StateCopied, ctx);
+            record.bytes = Some(copy.len() as u64);
+            ctx.audit.record(record);
             crate::response::with_bytes(head.version, "application/octet-stream", &copy)
         }
         Err(e) => failed(head, &e),

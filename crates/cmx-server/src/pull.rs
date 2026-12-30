@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cmx_audit::{self as audit, Record};
 use cmx_core::config::{Config, RelayConfig, RelayUrl};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -107,6 +108,7 @@ impl Pulls {
                         until: None,
                         retry: MIN_RETRY,
                         trouble: None,
+                        recorded: None,
                     };
                     self.tasks.spawn(task.run());
                     Pull { mount, settings }
@@ -114,6 +116,13 @@ impl Pulls {
             };
             self.running.insert(m.path.clone(), pull);
         }
+    }
+}
+
+impl Pulls {
+    /// Ends every relay, and waits until their ends are in the audit log.
+    pub(crate) async fn stop(mut self) {
+        self.tasks.shutdown().await;
     }
 }
 
@@ -131,6 +140,8 @@ struct Task {
     retry: Duration,
     /// Since when there is no stream.
     trouble: Option<Instant>,
+    /// For the audit log, from its first audio until it gives the mount up.
+    recorded: Option<crate::audit::OnAir>,
 }
 
 /// How a wait of the relay ended.
@@ -267,6 +278,8 @@ impl Task {
         if !relay.reconnect_grace.is_zero() {
             self.held = Some(slot);
             self.until = Some(Instant::now() + relay.reconnect_grace.as_std());
+        } else {
+            self.recorded = None;
         }
     }
 
@@ -274,6 +287,7 @@ impl Task {
     fn release(&mut self) {
         self.held = None;
         self.until = None;
+        self.recorded = None;
     }
 
     /// Notes a failure and returns how long to wait. Only the first one in a row is a warning.
@@ -298,6 +312,14 @@ impl Task {
     fn on_air(&mut self, url: &RelayUrl) {
         self.until = None;
         self.mount.metrics().relay.on_air(true);
+        if self.recorded.is_none() {
+            let mut started = Record::new(audit::Event::RelayStarted)
+                .on(&self.mount.path)
+                .by(audit::Who::new(audit::Kind::Relay));
+            started.url = Some(url.to_string());
+            let audit = &self.ctx.audit;
+            self.recorded = Some(audit.on_air(started, audit::Event::RelayStopped));
+        }
         let mount = &self.mount.path;
         match self.trouble.take() {
             Some(since) => {

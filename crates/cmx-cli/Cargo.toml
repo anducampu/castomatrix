@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+cmx-audit.workspace = true
 cmx-core.workspace = true
 cmx-server.workspace = true
 roxmltree.workspace = true

@@ -78,7 +78,7 @@ fn priority() -> clap::builder::RangedI64ValueParser<u8> {
     clap::value_parser!(u8).range(i64::from(least)..=i64::from(most))
 }
 
-fn parse_time(text: &str) -> Result<Duration, String> {
+pub(crate) fn parse_time(text: &str) -> Result<Duration, String> {
     let hours = |unit| match unit {
         'h' => Some(1),
         'd' => Some(24),
@@ -221,14 +221,19 @@ fn table(tokens: &Value) -> String {
             day(&t["last_used"]).unwrap_or_else(|| "never".to_owned()),
         ]);
     }
-    let mut widths = [0; 7];
-    for row in &rows {
+    lined_up(&rows)
+}
+
+/// The rows as text, with columns of one width.
+pub(crate) fn lined_up<const N: usize>(rows: &[[String; N]]) -> String {
+    let mut widths = [0; N];
+    for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = cell.chars().count().max(*width);
         }
     }
     let mut out = String::new();
-    for row in &rows {
+    for row in rows {
         let mut line = String::new();
         for (width, cell) in widths.iter().zip(row) {
             line += &format!("{cell:<width$}  ");
@@ -240,7 +245,12 @@ fn table(tokens: &Value) -> String {
 }
 
 /// One request; the JSON answer.
-fn request(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+pub(crate) fn request(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value> {
     let answer = exchange(socket, method, path, body)?;
     serde_json::from_slice(&answer).context("the server's answer is not JSON")
 }

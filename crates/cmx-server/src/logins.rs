@@ -154,10 +154,16 @@ impl Logins {
         candidate: &[u8],
         may: Permission<'_>,
     ) -> (Login, Option<Arc<Token>>) {
+        let mount = match may {
+            Permission::Publish(m) | Permission::SetMetadata(m) if !m.is_empty() => Some(m),
+            _ => None,
+        };
         match access::check(ctx, candidate, may) {
             Some(Answer::Ok(token)) => return (Login::Ok, Some(token)),
             Some(Answer::Unusable) => return (Login::Busy, None),
-            Some(Answer::Refused) => {
+            Some(Answer::Refused(why, token)) => {
+                ctx.audit
+                    .refused(peer, mount, access::reason(why), token.as_deref());
                 ctx.lockout.failed(peer);
                 ctx.metrics.auth_failed(kind);
                 return (Login::Wrong, None);
@@ -166,6 +172,7 @@ impl Logins {
         }
         let login = ctx.logins.run(&ctx.lockout, peer, secrets, candidate).await;
         if login == Login::Wrong {
+            ctx.audit.refused(peer, mount, "wrong_password", None);
             ctx.metrics.auth_failed(kind);
         }
         (login, None)

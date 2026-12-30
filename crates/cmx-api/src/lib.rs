@@ -13,7 +13,7 @@ pub use endpoint::{Endpoint, NO_MOUNT_SUFFIX, Need, mount_url};
 
 /// The OpenAPI 3.1 description, as `GET /api/v1/openapi.json` answers it.
 pub const OPENAPI: &str = include_str!("../openapi.json");
-/// Listeners in one answer, at most.
+/// Listeners or audit events in one answer, at most.
 pub const MAX_PAGE: usize = 1000;
-/// Listeners in one answer, if the request doesn't say.
+/// Listeners or audit events in one answer, if the request doesn't say.
 pub const DEFAULT_PAGE: usize = 100;

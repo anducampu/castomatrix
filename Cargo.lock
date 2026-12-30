@@ -352,6 +352,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmx-audit"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "boon",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "cmx-auth"
 version = "0.2.0-alpha.1"
 dependencies = [
@@ -371,6 +381,7 @@ version = "0.2.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
+ "cmx-audit",
  "cmx-core",
  "cmx-server",
  "roxmltree",
@@ -448,6 +459,7 @@ dependencies = [
  "boon",
  "bytes",
  "cmx-api",
+ "cmx-audit",
  "cmx-auth",
  "cmx-codec",
  "cmx-core",

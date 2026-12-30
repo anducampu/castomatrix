@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use cmx_api::{Endpoint, Need};
+use cmx_audit::{Event, Record};
 use cmx_auth::{Permission, Token};
 use cmx_icy::auth::parse_basic;
 use cmx_icy::request::{Method, RequestHead};
@@ -25,6 +26,7 @@ use crate::metrics::AuthKind;
 use crate::mounts::MountRuntime;
 use crate::response;
 
+mod audit;
 mod metadata;
 mod people;
 mod reload;
@@ -36,21 +38,33 @@ mod tokens;
 enum Who {
     /// Root or the server's user, through the control socket.
     Local,
-    Token(Arc<Token>),
+    Token(Arc<Token>, Peer),
 }
 
 impl Who {
+    /// For the audit log: what they did, and from where.
+    fn record(&self, event: Event, ctx: &Ctx) -> Record {
+        let mut record = Record::new(event).by(match self {
+            Self::Local => cmx_audit::Who::new(cmx_audit::Kind::Local),
+            Self::Token(t, _) => crate::audit::who(t),
+        });
+        if let Self::Token(_, peer) = self {
+            record.address = ctx.audit.address(*peer);
+        }
+        record
+    }
+
     fn may(&self, permission: Permission<'_>) -> bool {
         match self {
             Self::Local => true,
-            Self::Token(t) => t.allows(permission),
+            Self::Token(t, _) => t.allows(permission),
         }
     }
 
     fn token(&self) -> Option<Arc<Token>> {
         match self {
             Self::Local => None,
-            Self::Token(t) => Some(Arc::clone(t)),
+            Self::Token(t, _) => Some(Arc::clone(t)),
         }
     }
 }
@@ -60,7 +74,7 @@ impl std::fmt::Display for Who {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Local => "local",
-            Self::Token(t) => &t.id,
+            Self::Token(t, _) => &t.id,
         })
     }
 }
@@ -155,12 +169,33 @@ where
         }
         Need::View | Need::Operate | Need::Administer => {
             match login(head, peer, need, &endpoint, private, ctx) {
-                Ok(token) => Who::Token(token),
+                Ok(token) => Who::Token(token, peer),
                 Err(answer) => return answer,
             }
         }
     };
-    answer(stream, head, body, &endpoint, &who, ctx).await
+    let answer = answer(stream, head, body, &endpoint, &who, ctx).await;
+    if let Who::Token(token, _) = &who
+        && let Some(what) = used_for(&endpoint, head.method, &answer)
+    {
+        ctx.audit.used(peer, token, what, endpoint.mount());
+    }
+    answer
+}
+
+/// What a request used its token for, if it changed nothing: a change has a line of its own.
+fn used_for(endpoint: &Endpoint<'_>, method: Method, answer: &[u8]) -> Option<&'static str> {
+    if matches!(method, Method::Get | Method::Head) {
+        return Some(match endpoint {
+            Endpoint::Listeners(_) => "listeners",
+            Endpoint::Tokens => "tokens",
+            Endpoint::Audit => "audit",
+            _ => "view",
+        });
+    }
+    // `HTTP/1.1 200 OK`. A reload says itself what came of it.
+    let done = answer.get(9) == Some(&b'2');
+    (!done && *endpoint != Endpoint::Reload).then_some("failed_change")
 }
 
 /// On the control socket, a copy of the state file.
@@ -218,7 +253,10 @@ fn login(
     let token = match crate::access::identify(ctx, candidate) {
         Identity::Known(token) => token,
         Identity::Unusable => return Err(crate::logins::busy(head.version)),
-        Identity::Refused => {
+        Identity::Refused(why, token) => {
+            let mount = known_mount(endpoint, ctx);
+            let reason = crate::access::reason(why);
+            ctx.audit.refused(peer, mount, reason, token.as_deref());
             ctx.lockout.failed(peer);
             ctx.metrics.auth_failed(AuthKind::Api);
             return Err(challenge(head, BEARER, "not a valid access token"));
@@ -229,6 +267,8 @@ fn login(
     if permission.is_some_and(|p| token.role_allows(p)) {
         return Ok(token);
     }
+    let mount = known_mount(endpoint, ctx);
+    ctx.audit.refused(peer, mount, "not_allowed", Some(&token));
     tracing::info!(token = %token.id, role = %token.role, %peer, "API refused: the role does not allow it");
     let detail = format!(
         "this needs the role {}; the token has the role {}",
@@ -236,6 +276,11 @@ fn login(
         token.role
     );
     Err(error(head, 403, "Forbidden", "forbidden", &detail))
+}
+
+/// The endpoint's mount if there is one of that name: anything else is whatever the client sent.
+fn known_mount<'a>(endpoint: &Endpoint<'a>, ctx: &Ctx) -> Option<&'a str> {
+    endpoint.mount().filter(|m| ctx.mounts.get(m).is_some())
 }
 
 /// What nobody needs a login for.
@@ -280,12 +325,13 @@ where
         (Endpoint::Mounts, ..) => json(head, 200, "OK", &show::mounts(ctx)),
         (Endpoint::Mount(_), _, Some(m)) => json(head, 200, "OK", &show::mount(&m, ctx)),
         (Endpoint::Source(_), Method::Get | Method::Head, Some(m)) => show::source(head, &m),
-        (Endpoint::Source(_), _, Some(m)) => people::end_source(head, &m, who),
+        (Endpoint::Source(_), _, Some(m)) => people::end_source(head, &m, who, ctx),
         (Endpoint::Listeners(_), _, Some(m)) => people::list(head, &m, who, ctx).await,
         (Endpoint::Listener(id), ..) => people::disconnect(head, id, who, ctx),
         (Endpoint::Metadata(_), _, Some(m)) => {
             metadata::apply_metadata(stream, head, body, &m, who.token().as_deref(), ctx).await
         }
+        (Endpoint::Audit, ..) => audit::list(head, ctx).await,
         (Endpoint::Certificates, ..) => ok(head, &show::certificates(ctx)),
         (Endpoint::Tokens, Method::Post, _) => tokens::create(stream, head, body, who, ctx).await,
         (Endpoint::Tokens, ..) => tokens::list(head, ctx),

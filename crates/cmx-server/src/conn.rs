@@ -46,6 +46,8 @@ pub(crate) struct Ctx {
     pub(crate) push_per_ip: Arc<crate::sse::PerIp>,
     /// For the listeners with `tls`.
     pub(crate) tls: crate::tls::Tls,
+    /// Who did what.
+    pub(crate) audit: Arc<crate::audit::Audit>,
     /// Asks the main loop for a config reload.
     pub(crate) reloads: crate::reload::Reloads,
     /// Starting, ready or stopping (`/readyz`).

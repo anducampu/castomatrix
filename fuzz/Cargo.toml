@@ -17,6 +17,7 @@ cargo-fuzz = true
 [dependencies]
 bytes = "1"
 cmx-api = { path = "../crates/cmx-api" }
+cmx-audit = { path = "../crates/cmx-audit" }
 cmx-auth = { path = "../crates/cmx-auth" }
 cmx-cli = { path = "../crates/cmx-cli" }
 cmx-codec = { path = "../crates/cmx-codec" }
@@ -29,6 +30,7 @@ libfuzzer-sys = "=0.4.13"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio = { version = "1", features = ["io-util"] }
+serde_json = { version = "1", features = ["raw_value"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -161,6 +163,13 @@ bench = false
 [[bin]]
 name = "api_path"
 path = "fuzz_targets/api_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit"
+path = "fuzz_targets/audit.rs"
 test = false
 doc = false
 bench = false

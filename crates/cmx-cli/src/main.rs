@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cmx_cli::{hash_password, import, token};
+use cmx_cli::{audit, hash_password, import, token};
 use cmx_core::config::{Config, Warning};
 use logging::LogFormat;
 
@@ -53,6 +53,8 @@ enum Command {
     Import(import::Args),
     /// Make, list and revoke access tokens on the running server (as root).
     Token(token::Args),
+    /// Show the audit log: who was on air, who changed what, refused logins (as root).
+    Audit(audit::Args),
 }
 
 fn main() -> Result<()> {
@@ -77,6 +79,16 @@ fn main() -> Result<()> {
                     warnings += 1;
                 }
             }
+            if let Some(dir) = &cfg.server.state_dir
+                && cfg.audit.enabled
+                && !dir.is_dir()
+            {
+                tracing::warn!(
+                    "server.state_dir {} is not there: no audit log can be written, and no access tokens",
+                    dir.display()
+                );
+                warnings += 1;
+            }
             if print_effective {
                 print!("{}", cfg.to_printable_toml()?);
             } else {
@@ -99,6 +111,7 @@ fn main() -> Result<()> {
         Command::HashPassword { name, generate } => hash_password::run(name.as_deref(), generate),
         Command::Import(args) => import::run(&args),
         Command::Token(args) => token::run(args),
+        Command::Audit(args) => audit::run(args),
     }
 }
 
@@ -108,10 +121,13 @@ async fn run(path: PathBuf, cfg: Config) -> Result<()> {
     tracing::info!(mounts = cfg.mounts.len(), "config loaded");
     // Before anything else: an unhandled SIGHUP would end the process.
     let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(reload_on_sighup(path.clone(), reload_tx)?);
+    let hangup = hangup_signal()?;
+    let config = path.clone();
     let server = cmx_server::Server::bind(cfg)
         .await?
         .with_loader(move || load_checked(&path).map_err(|e| format!("{e:#}")));
+    let refused = server.reload_refused();
+    tokio::spawn(reload_on_sighup(hangup, config, reload_tx, refused));
     let shutdown = shutdown_signal()?;
     server.run_with_reload(shutdown, reload_rx).await;
     Ok(())
@@ -152,52 +168,57 @@ fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+/// From now on `SIGHUP` waits for its handler and doesn't end the process.
+fn hangup_signal() -> Result<tokio::signal::unix::Signal> {
+    use tokio::signal::unix::{SignalKind, signal};
+    signal(SignalKind::hangup()).context("installing the SIGHUP handler")
+}
+
 /// On each `SIGHUP` (`systemctl reload`): re-reads and validates the config file and hands
 /// it to the server, which applies what it can live and reports each change. A file that
 /// doesn't load is reported and the running config stays.
-fn reload_on_sighup(
+async fn reload_on_sighup(
+    mut hup: tokio::signal::unix::Signal,
     path: PathBuf,
     tx: tokio::sync::mpsc::Sender<cmx_server::ReloadRequest>,
-) -> Result<impl std::future::Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut hup = signal(SignalKind::hangup()).context("installing the SIGHUP handler")?;
-    Ok(async move {
-        while hup.recv().await.is_some() {
-            tracing::info!(config = %path.display(), "SIGHUP: reloading the config");
-            let cfg = match load_checked(&path) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    tracing::error!("reload refused, the running config stays: {e:#}");
-                    continue;
-                }
-            };
-            let (reply, answer) = tokio::sync::oneshot::channel();
-            if tx
-                .send(cmx_server::ReloadRequest { config: cfg, reply })
-                .await
-                .is_err()
-            {
-                return;
+    refused: impl Fn(&str),
+) {
+    while hup.recv().await.is_some() {
+        tracing::info!(config = %path.display(), "SIGHUP: reloading the config");
+        let cfg = match load_checked(&path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                tracing::error!("reload refused, the running config stays: {e:#}");
+                refused(&format!("{e:#}"));
+                continue;
             }
-            match answer.await {
-                Ok(Ok(changes)) if changes.is_empty() => tracing::info!("reload: nothing changed"),
-                Ok(Ok(changes)) => {
-                    // The server logged the plan before applying it; here, what didn't apply.
-                    for c in changes.iter().filter(|c| !c.applied) {
-                        tracing::warn!(setting = %c.what, change = %c.detail, "reload: not applied");
-                    }
-                    let pending = changes.iter().filter(|c| !c.applied).count();
-                    tracing::info!(
-                        changes = changes.len(),
-                        not_applied = pending,
-                        "reload done"
-                    );
-                }
-                Ok(Err(e)) => tracing::error!("reload refused, the running config stays: {e}"),
-                Err(_) => return,
-            }
+        };
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        if tx
+            .send(cmx_server::ReloadRequest { config: cfg, reply })
+            .await
+            .is_err()
+        {
+            return;
         }
-    })
+        match answer.await {
+            Ok(Ok(changes)) if changes.is_empty() => tracing::info!("reload: nothing changed"),
+            Ok(Ok(changes)) => {
+                // The server logged the plan before applying it; here, what didn't apply.
+                for c in changes.iter().filter(|c| !c.applied) {
+                    tracing::warn!(setting = %c.what, change = %c.detail, "reload: not applied");
+                }
+                let pending = changes.iter().filter(|c| !c.applied).count();
+                tracing::info!(
+                    changes = changes.len(),
+                    not_applied = pending,
+                    "reload done"
+                );
+            }
+            Ok(Err(e)) => tracing::error!("reload refused, the running config stays: {e}"),
+            Err(_) => return,
+        }
+    }
 }
 
 /// Logs every config warning. Secret values are never part of a warning. Fails if the secrets

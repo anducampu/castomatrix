@@ -12,6 +12,7 @@ description = "Modern, secure, Icecast-compatible audio streaming server"
 
 [workspace.dependencies]
 cmx-api = { path = "crates/cmx-api", version = "0.2.0-alpha.1" }
+cmx-audit = { path = "crates/cmx-audit", version = "0.2.0-alpha.1" }
 cmx-auth = { path = "crates/cmx-auth", version = "0.2.0-alpha.1" }
 cmx-codec = { path = "crates/cmx-codec", version = "0.2.0-alpha.1" }
 cmx-core = { path = "crates/cmx-core", version = "0.2.0-alpha.1" }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use cmx_api::answers::{Listener, ListenerEnded, Listeners, SourceEnded};
+use cmx_audit::Event;
 use cmx_auth::Permission;
 use cmx_icy::query;
 use cmx_icy::request::RequestHead;
@@ -89,6 +90,10 @@ pub(super) fn disconnect(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -> 
         }
         tracing::info!(%mount, listener = id, connections, by = %who, "listener disconnected");
         disconnected += connections;
+        let mut record = who.record(Event::ListenerEnded, ctx).on(mount);
+        record.listener = Some(id.to_owned());
+        record.connections = Some(*connections);
+        ctx.audit.record(record);
     }
     let answer = ListenerEnded {
         id,
@@ -98,10 +103,13 @@ pub(super) fn disconnect(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -> 
     ok(head, &answer)
 }
 
-pub(super) fn end_source(head: &RequestHead, m: &MountRuntime, who: &Who) -> Vec<u8> {
+pub(super) fn end_source(head: &RequestHead, m: &MountRuntime, who: &Who, ctx: &Ctx) -> Vec<u8> {
     match m.end_source() {
         EndSource::Ended(source) => {
             tracing::info!(mount = %m.path, %source, by = %who, "source ended");
+            let mut record = who.record(Event::SourceEnded, ctx).on(&m.path);
+            record.source = Some(crate::audit::holder(&source));
+            ctx.audit.record(record);
             let answer = SourceEnded {
                 mount: &m.path,
                 ended: true,

@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use cmx_api::answers::{Change, Reload, ReloadRefused, Reloaded};
+use cmx_audit::Event;
 use cmx_icy::request::RequestHead;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{Who, done, error, ok, read_json};
 use crate::conn::Ctx;
-use crate::reload::{Failed, Mode, Outcome};
+use crate::reload::{Failed, Mode, Outcome, refused};
 
 pub(super) async fn reload<S>(
     stream: &mut S,
@@ -40,9 +41,15 @@ where
         dry_run,
         allow_drops,
     };
-    match ctx.reloads.ask(mode).await {
+    let record = who.record(Event::Reloaded, ctx);
+    match ctx.reloads.ask(mode, record.clone()).await {
         Ok(Outcome::Done(changes)) => ok(head, &answer(true, changes)),
-        Ok(Outcome::Planned(changes)) => ok(head, &answer(false, changes)),
+        Ok(Outcome::Planned(changes)) => {
+            if let Who::Token(token, peer) = who {
+                ctx.audit.used(*peer, token, "view", None);
+            }
+            ok(head, &answer(false, changes))
+        }
         Ok(Outcome::Refused(changes)) => {
             let refused = ReloadRefused {
                 error: "would_disconnect",
@@ -51,8 +58,12 @@ where
             };
             done(head, 409, "Conflict", &refused)
         }
-        Err(Failed::Config(why)) => {
+        Err(Failed::Config { why, applying }) => {
             tracing::error!(by = %who, "reload refused, the running config stays: {why}");
+            // One that the main loop refused is written down there.
+            if !dry_run && !applying {
+                ctx.audit.record(refused(record, "invalid_config", &why));
+            }
             error(head, 400, "Bad Request", "invalid_config", &why)
         }
         Err(Failed::Busy) => {

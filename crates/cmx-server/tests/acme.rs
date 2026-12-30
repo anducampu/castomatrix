@@ -297,7 +297,10 @@ async fn issued_renewed_kept_and_used_while_the_authority_is_down() {
     };
     let metrics = free_port();
     let acme = pebble.acme("\"a.radio.test\", \"b.radio.test\"", "http-01");
-    let config = acme + &listeners(&pebble, metrics);
+    let state = pebble.dir.join("audited");
+    std::fs::create_dir(&state).unwrap();
+    let server = format!("[server]\nstate_dir = {state:?}\n");
+    let config = server + &acme + &listeners(&pebble, metrics);
     let srv = Srv::start(&config).await;
     let client = pebble.client().await;
     // One certificate for both names, by a listener that answers other host names only.
@@ -387,6 +390,17 @@ async fn issued_renewed_kept_and_used_while_the_authority_is_down() {
     assert_eq!(CertificateDer::from_pem_slice(&served).unwrap(), second);
     playing.abort();
     srv.stop().await;
+    let lines: String = std::fs::read_dir(state.join("audit"))
+        .unwrap()
+        .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+        .collect();
+    let renewed: Vec<_> = lines
+        .lines()
+        .filter(|l| l.contains("certificate_renewed"))
+        .collect();
+    assert_eq!(renewed.len(), 2, "{lines}");
+    let names = r#""names":["a.radio.test","b.radio.test"]"#;
+    assert!(renewed.iter().all(|l| l.contains(names)), "{lines}");
 }
 
 #[tokio::test]

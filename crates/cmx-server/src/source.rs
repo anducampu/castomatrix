@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
+use cmx_audit::{Event, Record};
 use cmx_auth::Permission;
 use cmx_icy::auth::parse_basic;
 use cmx_icy::request::{RequestHead, Version};
@@ -113,6 +114,12 @@ pub(crate) async fn serve<S>(
     let slot = match mount.take_over(TAKEOVER_WAIT, new.clone(), takeover).await {
         Ok(slot) => slot,
         Err(why) => {
+            let (reason, on_air) = match &why {
+                Busy::Stays(on_air) => ("mount_in_use", Some(on_air)),
+                Busy::Stuck => ("no_answer", None),
+                Busy::Removed => ("mount_removed", None),
+            };
+            ctx.audit.source_refused(peer, &path, &new, on_air, reason);
             match why {
                 Busy::Stays(on_air) => {
                     tracing::info!(mount = %path, %peer, source = %new, %on_air, "source refused: mount is busy");
@@ -137,7 +144,15 @@ pub(crate) async fn serve<S>(
         }
     };
     slot.set_from(peer);
+    let record = |event| {
+        let mut record = Record::new(event).on(&path).by(crate::audit::holder(&new));
+        record.address = ctx.audit.address(peer);
+        record
+    };
     if let Some(replaced) = slot.replaced() {
+        let mut replacing = record(Event::SourceReplaced);
+        replacing.source = Some(crate::audit::holder(replaced));
+        ctx.audit.record(replacing);
         tracing::info!(mount = %path, %peer, source = %new, %replaced, "source took over from the connected one");
     }
     if let Some(token) = &token {
@@ -163,6 +178,9 @@ pub(crate) async fn serve<S>(
     }
     let name = token.as_ref().map_or("-", |t| &*t.id);
     tracing::info!(mount = %path, %peer, token = name, priority = new.priority(), "source connected");
+    let mut connected = record(Event::SourceConnected);
+    connected.priority = Some(new.priority());
+    let on_air = ctx.audit.on_air(connected, Event::SourceDisconnected);
     // Those that asked for `100 Continue` get the `200` with their first body bytes.
     let ok = expect_continue.then_some(SOURCE_OK);
     let end = session
@@ -170,6 +188,7 @@ pub(crate) async fn serve<S>(
         .await;
     session.finish(writer);
     let s = session.summary();
+    on_air.end(end.code(), s.bytes, s.codec.clone());
     tracing::info!(
         mount = %path,
         %peer,

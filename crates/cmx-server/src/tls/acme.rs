@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
+use cmx_audit::{Event, Kind, Record, Who};
 use cmx_core::config::{AcmeChallenge, AcmeConfig, TlsConfig};
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, CertificateIdentifier, ChallengeType,
@@ -70,7 +71,12 @@ pub(crate) async fn run(ctx: Arc<Ctx>, every: Duration) {
                     .take()
                     .filter(|k| k.acme == *acme)
                     .unwrap_or_else(|| Keeper::new(acme.clone(), every));
-                k.look(&ctx.tls, &cfg.tls).await;
+                if k.look(&ctx.tls, &cfg.tls).await {
+                    let mut record =
+                        Record::new(Event::CertificateRenewed).by(Who::new(Kind::Server));
+                    record.names.clone_from(&acme.domains);
+                    ctx.audit.record(record);
+                }
                 keeper = Some(k);
             }
             _ => keeper = None,
@@ -108,9 +114,10 @@ impl Keeper {
         }
     }
 
-    async fn look(&mut self, tls: &Tls, cfg: &TlsConfig) {
+    /// True if there is a new certificate.
+    async fn look(&mut self, tls: &Tls, cfg: &TlsConfig) -> bool {
         if self.not_before.is_some_and(|t| Instant::now() < t) {
-            return;
+            return false;
         }
         let file = self.acme.certificate_file();
         let all = tls.certificates();
@@ -118,7 +125,7 @@ impl Keeper {
         let replaces = match current {
             Some(c) if self.acme.domains.iter().all(|d| c.names().contains(d)) => {
                 if !self.is_due(c).await {
-                    return;
+                    return false;
                 }
                 CertificateIdentifier::try_from(c.first()).ok()
             }
@@ -136,6 +143,7 @@ impl Keeper {
                 self.failures = 0;
                 self.not_before = Some(Instant::now() + self.every * BETWEEN);
                 tls.check_files(cfg).await;
+                true
             }
             Err(e) => {
                 tls.acme.failed.fetch_add(1, Ordering::Relaxed);
@@ -143,6 +151,7 @@ impl Keeper {
                 self.failures = self.failures.saturating_add(1);
                 self.not_before = Some(Instant::now() + wait);
                 tracing::warn!(%names, error = %reason(&e), retry_in_s = wait.as_secs(), "could not get a certificate; the one in use, if any, stays");
+                false
             }
         }
     }

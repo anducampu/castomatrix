@@ -1,0 +1,20 @@
+[package]
+name = "cmx-audit"
+description = "Castomatrix audit log: its records, the files they are kept in, and reading them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Checks records against docs/schema/audit-v1.json.
+boon = "0.6"
+
+[lints]
+workspace = true

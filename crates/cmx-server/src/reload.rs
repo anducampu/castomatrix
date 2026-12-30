@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use cmx_audit::{Event, Record};
 use cmx_core::config::Config;
 use cmx_core::config::reload::Change;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -39,7 +40,11 @@ pub(crate) enum Outcome {
 #[derive(Debug)]
 pub(crate) enum Failed {
     /// What is wrong with the config, or with a file it names.
-    Config(String),
+    Config {
+        why: String,
+        /// The main loop had it already.
+        applying: bool,
+    },
     /// Another one is running.
     Busy,
     /// There is no config file.
@@ -50,7 +55,46 @@ pub(crate) enum Failed {
 pub(crate) struct Wanted {
     pub(crate) config: Config,
     pub(crate) mode: Mode,
+    /// For the audit log: who asked.
+    pub(crate) record: Record,
     pub(crate) reply: oneshot::Sender<Result<Outcome, String>>,
+}
+
+/// The record of a reload that changed nothing.
+pub(crate) fn refused(mut record: Record, reason: &'static str, why: &str) -> Record {
+    record.event = Event::ReloadRefused;
+    record.at = cmx_audit::time::now();
+    record.reason = Some(reason);
+    record.detail = Some(why.to_owned());
+    record
+}
+
+/// The record of a reload that the main loop did; `None` if it was only a look.
+pub(crate) fn outcome(mut record: Record, result: &Result<Outcome, String>) -> Option<Record> {
+    let changes = |changes: &[Change]| {
+        let one = |c: &Change| cmx_audit::Change {
+            setting: c.what.clone(),
+            detail: c.detail.clone(),
+            applied: c.applied,
+            drops: c.drops,
+        };
+        changes.iter().map(one).collect()
+    };
+    match result {
+        Ok(Outcome::Planned(_)) => None,
+        Ok(Outcome::Done(done)) => {
+            record.at = cmx_audit::time::now();
+            record.changes = changes(done);
+            Some(record)
+        }
+        Ok(Outcome::Refused(planned)) => {
+            let mut record = refused(record, "would_disconnect", "");
+            record.detail = None;
+            record.changes = changes(planned);
+            Some(record)
+        }
+        Err(why) => Some(refused(record, "invalid_config", why)),
+    }
 }
 
 /// How the API reaches the main loop.
@@ -81,23 +125,31 @@ impl Reloads {
         let _ = self.loader.set(loader);
     }
 
-    pub(crate) async fn ask(&self, mode: Mode) -> Result<Outcome, Failed> {
+    pub(crate) async fn ask(&self, mode: Mode, record: Record) -> Result<Outcome, Failed> {
         let loader = Arc::clone(self.loader.get().ok_or(Failed::NoFile)?);
         let _one = self.one.try_acquire().map_err(|_| Failed::Busy)?;
-        let broke_off = |_| Failed::Config("the reload broke off; see the log".to_owned());
+        let read = |why| Failed::Config {
+            why,
+            applying: false,
+        };
+        let broke_off = |_| read("the reload broke off; see the log".to_owned());
         let config = tokio::task::spawn_blocking(move || loader())
             .await
             .map_err(broke_off)?
-            .map_err(Failed::Config)?;
+            .map_err(read)?;
         let (reply, answer) = oneshot::channel();
         let wanted = Wanted {
             config,
             mode,
+            record,
             reply,
         };
         // Neither fails but when the server stops.
         self.wanted.send(wanted).await.map_err(|_| Failed::Busy)?;
         let outcome = answer.await.map_err(|_| Failed::Busy)?;
-        outcome.map_err(Failed::Config)
+        outcome.map_err(|why| Failed::Config {
+            why,
+            applying: true,
+        })
     }
 }

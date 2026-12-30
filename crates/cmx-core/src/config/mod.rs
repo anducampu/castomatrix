@@ -118,6 +118,9 @@ pub struct Config {
     /// `[api]`: the REST API.
     #[serde(skip_serializing_if = "ApiConfig::is_default")]
     pub api: ApiConfig,
+    /// `[audit]`: the audit log.
+    #[serde(skip_serializing_if = "AuditConfig::is_default")]
+    pub audit: AuditConfig,
     /// `[tls]`: certificates, for the listeners with `tls`.
     #[serde(skip_serializing_if = "TlsConfig::is_default")]
     pub tls: TlsConfig,
@@ -196,6 +199,62 @@ impl Default for ApiConfig {
 impl ApiConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// `[audit]`: who was on air, who changed what and which logins were refused, in files of their own
+/// under `server.state_dir` (docs/SPEC.md "Security model").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuditConfig {
+    /// On where there is a state directory.
+    pub enabled: bool,
+    /// Older days are deleted.
+    pub keep_days: u32,
+    /// Of all files together. The oldest go first.
+    pub max_size: ByteSize,
+    /// How much of a client's address is kept.
+    pub addresses: Addresses,
+}
+
+/// How much of an address goes into the audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Addresses {
+    Full,
+    /// Its network: the first 24 bits of an IPv4 address, 48 of an IPv6 address.
+    Short,
+    Off,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keep_days: 90,
+            max_size: ByteSize::from_bytes(100_000_000),
+            addresses: Addresses::Full,
+        }
+    }
+}
+
+impl AuditConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn problem(&self) -> Option<String> {
+        if !(1..=3650).contains(&self.keep_days) {
+            return Some(format!(
+                "audit.keep_days must be 1 to 3650, not {}",
+                self.keep_days
+            ));
+        }
+        // Less would not hold a day; the rest of the disk is not checked.
+        if !(1_000_000..=1 << 40).contains(&self.max_size.as_bytes()) {
+            return Some("audit.max_size must be 1MB to 1024GiB".to_owned());
+        }
+        None
     }
 }
 
@@ -587,6 +646,8 @@ struct RawConfig {
     #[serde(default)]
     api: ApiConfig,
     #[serde(default)]
+    audit: AuditConfig,
+    #[serde(default)]
     tls: TlsConfig,
     #[serde(default)]
     listen: Vec<ListenConfig>,
@@ -774,6 +835,7 @@ impl Config {
             server: raw.server,
             limits,
             api: raw.api,
+            audit: raw.audit,
             tls,
             listen,
             mounts,
@@ -789,7 +851,7 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
-        if let Some(problem) = self.tls.problem() {
+        if let Some(problem) = self.tls.problem().or_else(|| self.audit.problem()) {
             return invalid(problem);
         }
         for (name, path) in [
@@ -2312,5 +2374,37 @@ mod tests {
             })
             .collect();
         assert_eq!(found, ["/radio/source", "/a/history"]);
+    }
+
+    #[test]
+    fn the_audit_log_has_limits() {
+        let parse = |audit: &str| {
+            Config::parse(&format!(
+                "[[listen]]\naddress = \"127.0.0.1:80\"\n[audit]\n{audit}"
+            ))
+        };
+        let c = parse("").unwrap();
+        assert_eq!(c.audit, AuditConfig::default());
+        assert!(!c.to_effective_toml().unwrap().contains("audit"));
+        let c = parse("enabled = false\nkeep_days = 7\nmax_size = \"5MB\"\naddresses = \"short\"");
+        let c = c.unwrap();
+        let expected = AuditConfig {
+            enabled: false,
+            keep_days: 7,
+            max_size: ByteSize::from_bytes(5_000_000),
+            addresses: Addresses::Short,
+        };
+        assert_eq!(c.audit, expected);
+        assert_eq!(Config::parse(&c.to_effective_toml().unwrap()).unwrap(), c);
+        for bad in [
+            "keep_days = 0",
+            "keep_days = 3651",
+            "max_size = \"999KB\"",
+            "max_size = \"2000GiB\"",
+            "addresses = \"none\"",
+            "days = 5",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 }

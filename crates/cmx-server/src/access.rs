@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use cmx_audit::{Record, TokenRef};
 use cmx_auth::store::FILE;
 use cmx_auth::{ChangeError, Permission, Presented, Refused, Store, Token, Tokens, unix_now};
 
@@ -32,7 +33,8 @@ pub(crate) struct Access(RwLock<State>);
 /// What came of a token.
 pub(crate) enum Answer {
     Ok(Arc<Token>),
-    Refused,
+    /// With the token, if the client showed all of it.
+    Refused(Refused, Option<Arc<Token>>),
     /// Whether it is right can't be said now.
     Unusable,
 }
@@ -128,16 +130,34 @@ pub(crate) fn is_revoked(ctx: &Ctx, token: &Token) -> bool {
 /// Whose token it is.
 pub(crate) enum Identity {
     Known(Arc<Token>),
-    Refused,
+    /// With the token, if the client showed all of it.
+    Refused(Refused, Option<Arc<Token>>),
     /// The state file can't be used, so nobody can say.
     Unusable,
+}
+
+/// The refused token, unless the client only knew its ID.
+fn shown(tokens: &Tokens, why: Refused, id: &str) -> Option<Arc<Token>> {
+    match why {
+        Refused::Unknown => None,
+        Refused::Expired | Refused::NotAllowed => tokens.get(id),
+    }
+}
+
+/// For the audit log.
+pub(crate) fn reason(why: Refused) -> &'static str {
+    match why {
+        Refused::Unknown => "unknown_token",
+        Refused::Expired => "expired_token",
+        Refused::NotAllowed => "not_allowed",
+    }
 }
 
 /// Finds out whose token `candidate` is, whatever it allows.
 pub(crate) fn identify(ctx: &Ctx, candidate: &[u8]) -> Identity {
     let tokens = match ctx.access.state() {
         State::On(tokens) => tokens,
-        State::Off(_) => return Identity::Refused,
+        State::Off(_) => return Identity::Refused(Refused::Unknown, None),
         State::Unusable(_) => return Identity::Unusable,
     };
     match tokens.identify(candidate, unix_now()) {
@@ -146,7 +166,7 @@ pub(crate) fn identify(ctx: &Ctx, candidate: &[u8]) -> Identity {
             // Without the ID only if it hasn't one: it could be a password.
             let id = Presented::parse(candidate).map_or("-", |p| p.id());
             tracing::info!(token = id, reason = %why, "token refused");
-            Identity::Refused
+            Identity::Refused(why, shown(&tokens, why, id))
         }
     }
 }
@@ -177,7 +197,7 @@ pub(crate) fn check(ctx: &Ctx, candidate: &[u8], permission: Permission<'_>) -> 
         return Some(Answer::Ok(token));
     }
     tracing::info!(token = id, reason = %why, "token refused");
-    Some(Answer::Refused)
+    Some(Answer::Refused(why, shown(&tokens, why, id)))
 }
 
 /// Revokes a token and ends the sources that logged in with it. Returns the mounts of those.
@@ -186,8 +206,10 @@ pub(crate) async fn revoke(
     tokens: Arc<Tokens>,
     id: &str,
     by: &(dyn std::fmt::Display + Sync),
+    mut record: Record,
 ) -> Result<Vec<String>, ChangeError> {
     let owned = id.to_owned();
+    let name = tokens.get(id).map_or(String::new(), |t| t.name.clone());
     let result = tokio::task::spawn_blocking(move || tokens.revoke(&owned))
         .await
         .unwrap_or(Err(ChangeError::Failed));
@@ -202,5 +224,10 @@ pub(crate) async fn revoke(
         }
     }
     tracing::info!(token = id, sources = ended.len(), %by, "token revoked");
+    record.token = Some(TokenRef::new(id, &name));
+    record.mounts.clone_from(&ended);
+    // It is refused all the same, until the server starts again.
+    record.reason = result.is_err().then_some("not_saved");
+    ctx.audit.record(record);
     result.map(|_| ended)
 }

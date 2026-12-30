@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod hash_password;
 pub mod import;
 pub mod token;

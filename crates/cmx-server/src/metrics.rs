@@ -408,6 +408,20 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     let _ = writeln!(out, "castomatrix_logins_refused_busy_total {n}");
     header(
         &mut out,
+        "castomatrix_audit_lines_total",
+        "counter",
+        "Lines written to the audit log.",
+    );
+    let _ = writeln!(out, "castomatrix_audit_lines_total {}", ctx.audit.written());
+    header(
+        &mut out,
+        "castomatrix_audit_lost_total",
+        "counter",
+        "Lines missing in the audit log because the disk was full or too slow.",
+    );
+    let _ = writeln!(out, "castomatrix_audit_lost_total {}", ctx.audit.lost());
+    header(
+        &mut out,
         "castomatrix_proxy_header_errors_total",
         "counter",
         "Connections closed for a missing or bad PROXY protocol header.",

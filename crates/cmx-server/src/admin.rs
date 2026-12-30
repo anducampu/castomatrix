@@ -120,7 +120,7 @@ pub(crate) async fn metadata(head: &RequestHead, peer: Peer, ctx: &Ctx) -> Vec<u
     // An access token goes with any user name.
     let may = Permission::SetMetadata(mount.as_ref().map_or("", |m| &*m.path));
     let secrets = secret.as_slice();
-    let (login, _) = Logins::check(ctx, peer, AuthKind::Admin, secrets, &password, may).await;
+    let (login, token) = Logins::check(ctx, peer, AuthKind::Admin, secrets, &password, may).await;
     match login {
         Login::LockedOut(left) => return crate::lockout::too_many(head.version, left),
         Login::Busy => return crate::logins::busy(head.version),
@@ -131,6 +131,10 @@ pub(crate) async fn metadata(head: &RequestHead, peer: Peer, ctx: &Ctx) -> Vec<u
         let mount = mount.as_ref().map_or("-", |m| &*m.path);
         tracing::info!(mount, %peer, "updinfo refused: bad credentials");
         return unauthorized(head);
+    }
+    if let Some(token) = &token {
+        ctx.audit
+            .used(peer, token, "titles", mount.as_ref().map(|m| &*m.path));
     }
 
     if param("mode") != Some(b"updinfo".as_slice()) {

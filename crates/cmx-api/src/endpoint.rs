@@ -28,6 +28,8 @@ pub enum Endpoint<'a> {
     Tokens,
     /// `/tokens/{id}`
     Token(&'a str),
+    /// `/audit`
+    Audit,
     /// `/certificates`
     Certificates,
     /// `/reload`
@@ -92,7 +94,7 @@ const PARTS: [(&str, Part); 4] = [
 
 impl<'a> Endpoint<'a> {
     /// Every kind, with example values, and its path in the description.
-    pub const ALL: [(Endpoint<'static>, &'static str); 13] = [
+    pub const ALL: [(Endpoint<'static>, &'static str); 14] = [
         (Endpoint::Description, "/openapi.json"),
         (Endpoint::Server, "/server"),
         (Endpoint::Mounts, "/mounts"),
@@ -104,6 +106,7 @@ impl<'a> Endpoint<'a> {
         (Endpoint::Listener("0123456789abcdef"), "/listeners/{id}"),
         (Endpoint::Tokens, "/tokens"),
         (Endpoint::Token("7KQ2M9XA"), "/tokens/{id}"),
+        (Endpoint::Audit, "/audit"),
         (Endpoint::Certificates, "/certificates"),
         (Endpoint::Reload, "/reload"),
     ];
@@ -119,6 +122,7 @@ impl<'a> Endpoint<'a> {
             "server" => Self::Server,
             "mounts" => Self::Mounts,
             "tokens" => Self::Tokens,
+            "audit" => Self::Audit,
             "certificates" => Self::Certificates,
             "reload" => Self::Reload,
             _ => {
@@ -160,6 +164,7 @@ impl<'a> Endpoint<'a> {
                 (Method::Patch, Need::Administer),
                 (Method::Delete, Need::Administer),
             ],
+            Self::Audit => &[(Method::Get, Need::Administer)],
             Self::Reload => &[(Method::Post, Need::Administer)],
         }
     }

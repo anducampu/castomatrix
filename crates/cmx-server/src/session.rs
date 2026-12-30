@@ -66,6 +66,27 @@ pub(crate) enum End {
 }
 
 impl End {
+    /// For the audit log.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::BodyComplete => "complete",
+            Self::IdleTimeout => "idle",
+            Self::NoAudio => "no_audio",
+            Self::UnknownFormat | Self::Unsupported => "unsupported_format",
+            Self::OggHeaderTooLarge
+            | Self::BadFlacHeader
+            | Self::LostSync
+            | Self::NoOggHeader
+            | Self::BadChunking => "bad_stream",
+            Self::ReadError | Self::WriteError => "connection_error",
+            Self::TakenOver => "replaced",
+            Self::MountRemoved => "mount_removed",
+            Self::TokenRevoked => "token_revoked",
+            Self::ByOperator => "ended",
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Closed => "source closed the connection",

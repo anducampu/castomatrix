@@ -103,6 +103,127 @@
         }
       }
     },
+    "/audit": {
+      "get": {
+        "operationId": "listAudit",
+        "summary": "The audit log, the newest event first",
+        "tags": [
+          "server"
+        ],
+        "x-role": "admin",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Not older than this: a day or a time in UTC, such as 2027-01-04 or 2027-01-04T19:58:02Z.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Older than this, written the same way.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "query",
+            "description": "Only what happened on this mount, such as /live.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "description": "Only what the token with this ID did, or what was done to it.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event",
+            "in": "query",
+            "description": "Only this event, such as source_connected.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "server_started",
+                "server_stopped",
+                "source_connected",
+                "source_disconnected",
+                "source_replaced",
+                "source_refused",
+                "source_ended",
+                "relay_started",
+                "relay_stopped",
+                "listener_ended",
+                "token_created",
+                "token_changed",
+                "token_revoked",
+                "token_used",
+                "state_copied",
+                "reloaded",
+                "reload_refused",
+                "certificate_renewed",
+                "login_refused",
+                "locked_out",
+                "lines_lost"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many, at most. There may be fewer although next is not null.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Go on where an answer ended (its next). Keep the other parameters.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A part of the log.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Audit"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/certificates": {
       "get": {
         "operationId": "listCertificates",
@@ -2084,6 +2205,312 @@
             "items": {
               "$ref": "#/components/schemas/MetadataEvent"
             }
+          }
+        }
+      },
+      "Audit": {
+        "type": "object",
+        "description": "Events of the audit log.",
+        "required": [
+          "events",
+          "next",
+          "unreadable"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEvent"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ask again with cursor set to this. null: there are no more."
+          },
+          "unreadable": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Damaged lines that were passed over for this answer."
+          }
+        }
+      },
+      "AuditEvent": {
+        "type": "object",
+        "description": "One line of the audit log: a file per day in <state_dir>/audit, and events in GET /api/v1/audit. Fields without a value are left out. New fields, events and reasons may be added within v1, so ignore those you don't know.",
+        "required": [
+          "v",
+          "at",
+          "event"
+        ],
+        "properties": {
+          "v": {
+            "const": 1,
+            "description": "Format version."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "description": "When. Of something counted: the last time."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "description": "Of something counted: the first time."
+          },
+          "event": {
+            "type": "string",
+            "description": "What happened. Later versions may have more.",
+            "examples": [
+              "server_started",
+              "server_stopped",
+              "source_connected",
+              "source_disconnected",
+              "source_replaced",
+              "source_refused",
+              "source_ended",
+              "relay_started",
+              "relay_stopped",
+              "listener_ended",
+              "token_created",
+              "token_changed",
+              "token_revoked",
+              "token_used",
+              "state_copied",
+              "reloaded",
+              "reload_refused",
+              "certificate_renewed",
+              "login_refused",
+              "locked_out",
+              "lines_lost"
+            ]
+          },
+          "mount": {
+            "type": "string",
+            "description": "The mount's path.",
+            "pattern": "^/"
+          },
+          "by": {
+            "type": "object",
+            "description": "Who did it.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "description": "How they were known: with a token or a password; local: root or the server's user, through the control socket; signal: SIGHUP; relay: the mount's relay; server: the server itself.",
+                "enum": [
+                  "token",
+                  "password",
+                  "local",
+                  "signal",
+                  "relay",
+                  "server"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "description": "The token's ID."
+              },
+              "name": {
+                "type": "string",
+                "description": "The token's name when it happened."
+              }
+            }
+          },
+          "address": {
+            "type": "string",
+            "description": "Where they connected from. With audit.addresses = \"short\" only the network, such as 203.0.113.0/24. Missing: through a Unix socket, or addresses are not kept."
+          },
+          "token": {
+            "type": "object",
+            "description": "The token that was made, changed or revoked.",
+            "required": [
+              "id",
+              "name"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Its ID."
+              },
+              "name": {
+                "type": "string",
+                "description": "Its name."
+              }
+            }
+          },
+          "source": {
+            "type": "object",
+            "description": "The source that was replaced or ended, or that has the mount.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "description": "How they were known: with a token or a password; local: root or the server's user, through the control socket; signal: SIGHUP; relay: the mount's relay; server: the server itself.",
+                "enum": [
+                  "token",
+                  "password",
+                  "local",
+                  "signal",
+                  "relay",
+                  "server"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "description": "The token's ID."
+              },
+              "name": {
+                "type": "string",
+                "description": "The token's name when it happened."
+              }
+            }
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, as a word for programs. Later versions may have more.",
+            "examples": [
+              "wrong_password",
+              "unknown_token",
+              "expired_token",
+              "not_allowed",
+              "mount_in_use",
+              "closed",
+              "idle",
+              "replaced",
+              "token_revoked",
+              "ended",
+              "server_stopped",
+              "invalid_config",
+              "would_disconnect",
+              "others"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "description": "Why, for people."
+          },
+          "used_for": {
+            "type": "string",
+            "description": "What a token was used for, in token_used.",
+            "examples": [
+              "view",
+              "listeners",
+              "tokens",
+              "audit",
+              "titles",
+              "failed_change"
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How often, in token_used and login_refused and for repeated source_refused. In lines_lost: how many lines are missing."
+          },
+          "lockouts": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "With reason others: how many addresses were locked out that have no line of their own."
+          },
+          "role": {
+            "type": "string",
+            "description": "Of a new token."
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Of a source or a token."
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The mounts of a new token, or those whose source a revocation ended."
+          },
+          "expires": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "description": "When a new token expires."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How long a source or relay was on air."
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "What a source sent, or the size of the copy in state_copied."
+          },
+          "codec": {
+            "type": "string",
+            "description": "Of a source."
+          },
+          "url": {
+            "type": "string",
+            "description": "The relayed stream, without its query."
+          },
+          "listener": {
+            "type": "string",
+            "description": "The ID of a listener that was disconnected."
+          },
+          "connections": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Connections that had this ID."
+          },
+          "changes": {
+            "type": "array",
+            "description": "What a reload changed, or would have.",
+            "items": {
+              "type": "object",
+              "required": [
+                "setting",
+                "detail",
+                "applied",
+                "drops"
+              ],
+              "properties": {
+                "setting": {
+                  "type": "string",
+                  "description": "Such as limits.max_listeners."
+                },
+                "detail": {
+                  "type": "string",
+                  "description": "old → new"
+                },
+                "applied": {
+                  "type": "boolean",
+                  "description": "false: it needs a restart, or failed."
+                },
+                "drops": {
+                  "type": "boolean",
+                  "description": "It disconnected whoever was there."
+                }
+              }
+            }
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Of a certificate."
+          },
+          "version": {
+            "type": "string",
+            "description": "The server's."
           }
         }
       }

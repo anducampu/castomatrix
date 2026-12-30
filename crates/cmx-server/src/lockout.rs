@@ -144,6 +144,8 @@ pub(crate) struct Lockout {
     lockouts: std::sync::atomic::AtomicU64,
     /// Whether a lockout is worth a line in the log.
     logged: bool,
+    /// Told of each lockout.
+    audit: Option<std::sync::Arc<crate::audit::Audit>>,
 }
 
 #[derive(Debug)]
@@ -246,10 +248,19 @@ impl Lockout {
             hasher: RandomState::new(),
             lockouts: std::sync::atomic::AtomicU64::new(0),
             logged: true,
+            audit: None,
             state: Mutex::new(State {
                 v4: Table::new(),
                 v6: Table::new(),
             }),
+        }
+    }
+
+    /// Has lockouts written to the audit log.
+    pub(crate) fn with_audit(self, audit: std::sync::Arc<crate::audit::Audit>) -> Self {
+        Self {
+            audit: Some(audit),
+            ..self
         }
     }
 
@@ -271,6 +282,9 @@ impl Lockout {
         if self.failed_at(Key::of(peer), Instant::now()) {
             self.lockouts
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(audit) = &self.audit {
+                audit.locked_out(peer);
+            }
         }
     }
 

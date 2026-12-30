@@ -121,6 +121,9 @@ where
         tracing::info!(mount = %path, %peer, "metadata API refused: bad credentials");
         return unauthorized(head, "wrong credentials");
     }
+    if let Some(token) = &token {
+        ctx.audit.used(peer, token, "titles", Some(path));
+    }
     apply_metadata(stream, head, buf, mount, token.as_deref(), ctx).await
 }
 

@@ -6,6 +6,7 @@
 mod access;
 mod admin;
 mod api;
+mod audit;
 mod conn;
 pub mod control;
 mod cors;
@@ -47,6 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cmx_audit::{Event, Kind, Record, Who};
 use cmx_core::config::{Config, ListenAddress, ListenConfig, SecretsFile};
 use cmx_icy::request::HeadLimits;
 use thiserror::Error;
@@ -222,6 +224,8 @@ impl Server {
         let (state, socket) = (&cfg.server.state_dir, &cfg.server.control_socket);
         if defaults || state.is_some() {
             self.ctx.access.open(state.as_deref());
+            let dir = state.as_deref().unwrap_or(Path::new(access::STATE_DIR));
+            self.ctx.audit.open(dir, state.is_some());
         }
         if defaults || socket.is_some() {
             self.control = control::bind(socket.as_deref())?;
@@ -276,11 +280,13 @@ impl Server {
             &lookup(&secrets, &env),
         );
         let (reloads, wanted) = reload::Reloads::new();
+        let audit = Arc::new(audit::Audit::new(cfg.audit));
         Ok(Self {
             ctx: Arc::new(Ctx {
                 access: access::Access::off(),
                 logins: logins::Logins::new(&cfg.limits),
-                lockout: lockout::Lockout::new(&cfg.limits),
+                lockout: lockout::Lockout::new(&cfg.limits).with_audit(Arc::clone(&audit)),
+                audit,
                 started: std::time::SystemTime::now(),
                 readiness: health::Readiness::default(),
                 reloads,
@@ -329,6 +335,15 @@ impl Server {
         self
     }
 
+    /// Writes refused logins and uses of tokens into the audit log this often instead of once a minute
+    /// and once an hour (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn audit_counts_every(self, refused: Duration, used: Duration) -> Self {
+        self.ctx.audit.set_periods(audit::Periods { refused, used });
+        self
+    }
+
     /// Relays that run on demand go on this long without listeners instead of 30 s (for tests).
     #[doc(hidden)]
     #[must_use]
@@ -343,6 +358,16 @@ impl Server {
     pub fn trust_for_relays(mut self, root: rustls::pki_types::CertificateDer<'static>) -> Self {
         self.authorities.extra.push(root);
         self
+    }
+
+    /// Writes a line into the audit log when a `SIGHUP` came to nothing because the config file can't
+    /// be used; takes what is wrong with it.
+    pub fn reload_refused(&self) -> impl Fn(&str) + Send + Sync + 'static {
+        let ctx = Arc::clone(&self.ctx);
+        move |why| {
+            let record = reload::refused(by_signal(), "invalid_config", why);
+            ctx.audit.record(record);
+        }
     }
 
     /// Runtime state of every mount (stats for status pages, metrics and tests).
@@ -430,6 +455,7 @@ impl Server {
         let mut pulls = pull::Pulls::new(authorities, relay_linger);
         pulls.apply(&ctx, &ctx.cfg(), &*env);
         ctx.readiness.set_ready();
+        ctx.audit.record(by_server(Event::ServerStarted));
         let notifier = systemd::Notifier::from_env();
         if let Some(n) = &notifier {
             n.notify(&format!(
@@ -489,17 +515,17 @@ impl Server {
         let mut shutdown = shutdown;
         let mut reloads_open = true;
         loop {
-            let (config, mode, reply) = tokio::select! {
+            let (config, mode, record, reply) = tokio::select! {
                 () = &mut shutdown => break,
                 req = reloads.recv(), if reloads_open => {
                     let Some(req) = req else {
                         reloads_open = false;
                         continue;
                     };
-                    (req.config, reload::Mode::SIGNAL, Reply::Signal(req.reply))
+                    (req.config, reload::Mode::SIGNAL, by_signal(), Reply::Signal(req.reply))
                 }
                 // The other end is in `ctx`, so this never ends.
-                Some(w) = wanted.recv() => (w.config, w.mode, Reply::Api(w.reply)),
+                Some(w) = wanted.recv() => (w.config, w.mode, w.record, Reply::Api(w.reply)),
             };
             let notifier = notifier.as_ref().filter(|_| !mode.dry_run);
             if let Some(n) = notifier {
@@ -518,6 +544,9 @@ impl Server {
                 &expected,
             )
             .await;
+            if let Some(record) = reload::outcome(record, &result) {
+                ctx.audit.record(record);
+            }
             if !mode.dry_run {
                 pulls.apply(&ctx, &ctx.cfg(), &*env);
             }
@@ -539,13 +568,14 @@ impl Server {
             }
         }
         tracing::info!("shutting down");
+        ctx.audit.stopping();
         if let Some(n) = &notifier {
             n.notify("STOPPING=1");
         }
         if let Some(w) = watchdog {
             w.abort();
         }
-        drop(pulls);
+        pulls.stop().await;
         certificates.abort();
         acme.abort();
         token_use.abort();
@@ -559,7 +589,21 @@ impl Server {
         // Last: nothing hands listeners over any more.
         shards.stop().await;
         ctx.access.save_use().await;
+        ctx.audit.record(by_server(Event::ServerStopped));
+        ctx.audit.close().await;
     }
+}
+
+/// For the audit log: the server itself did it.
+fn by_server(event: Event) -> Record {
+    let mut record = Record::new(event).by(Who::new(Kind::Server));
+    record.version = Some(env!("CARGO_PKG_VERSION"));
+    record
+}
+
+/// For the audit log: a reload by `SIGHUP`.
+fn by_signal() -> Record {
+    Record::new(Event::Reloaded).by(Who::new(Kind::Signal))
 }
 
 /// Listener shards for `cfg` on this machine.
@@ -843,6 +887,7 @@ fn apply_settings(
     // a 404).
     ctx.mounts.apply(cfg, secret);
     ctx.set_cfg(Arc::new(cfg.clone()));
+    ctx.audit.set_config(cfg.audit);
     ctx.lockout.set_limits(&cfg.limits);
     ctx.logins.set_limits(&cfg.limits);
     ctx.push_per_ip.set_max(cfg.limits.max_push_per_ip);
