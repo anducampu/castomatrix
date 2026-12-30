@@ -4,8 +4,9 @@
 //! - Nobody waits for the disk: lines go through a bounded queue to a thread that writes them. What
 //!   doesn't fit is counted, and the next line that can be written says how many are missing.
 //! - What can come often is counted here and written once per period: refused logins per minute, uses
-//!   of a token per hour. So nobody without a login can fill the disk, and a dashboard doesn't fill
-//!   the log.
+//!   of a token per hour. A dashboard doesn't fill the log.
+//! - Files go when there are too many, so whoever can write lines at will could push out older ones.
+//!   Everything that others than an admin can cause has a limit, after which it is only counted.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -27,10 +28,18 @@ use crate::turn::Holder;
 const QUEUE: usize = 1000;
 /// Lines about refused logins in one period; the rest share one more.
 const REFUSED_LINES: usize = 100;
+/// Such lines in one day (UTC). After that there is one line per period, with the number.
+const REFUSED_LINES_A_DAY: usize = 2000;
 /// Different refused logins counted apart in one period.
 const REFUSED_KEYS: usize = 1000;
 /// Different uses counted apart in one period.
 const USED_KEYS: usize = 10_000;
+/// Of these, for one holder. After that their addresses are no longer told apart.
+const USED_KEYS_EACH: usize = 100;
+/// Lines of one kind that one holder causes on one mount in one period; the rest is counted.
+const LINES_EACH: u32 = 30;
+/// A source that was on air this long has a line for its end in any case.
+const LONG: Duration = Duration::from_secs(60);
 /// Reading for one request ends after this, with what was found.
 const READ_BUDGET: Duration = Duration::from_secs(2);
 /// How long the server waits for the last lines when it stops.
@@ -113,6 +122,15 @@ impl Key {
         }
     }
 
+    /// Without the address, which a client can change.
+    fn of(record: &Record) -> Self {
+        Self {
+            mount: record.mount.clone(),
+            by: record.by.clone(),
+            ..Self::new(record.event)
+        }
+    }
+
     fn record(self, count: &Count) -> Record {
         let used = self.event == Event::TokenUsed;
         Record {
@@ -162,13 +180,17 @@ impl Count {
 #[derive(Debug, Default)]
 struct Tally {
     counts: HashMap<Key, Count>,
+    /// Keys of each holder.
+    held: HashMap<Option<Who>, usize>,
+    /// Lines written at once in this period, by event, mount and holder.
+    spent: HashMap<Key, u32>,
     /// Those that got no place, and how many of them were [`Event::LockedOut`].
     others: Count,
     lockouts: u64,
 }
 
 impl Tally {
-    /// True if `key` is new in this period.
+    /// Counts it. True if `key` is new in this period.
     fn add(&mut self, key: Key, most: usize) -> bool {
         let now = time::now();
         if let Some(count) = self.counts.get_mut(&key) {
@@ -187,6 +209,28 @@ impl Tally {
         count.add(now);
         self.counts.insert(key, count);
         true
+    }
+
+    /// Counts what somebody with a login did. The count, if it is new in this period.
+    fn add_held(&mut self, mut key: Key) -> Option<&mut Count> {
+        if !self.counts.contains_key(&key) {
+            let held = self.held.entry(key.by.clone()).or_default();
+            if *held < USED_KEYS_EACH {
+                *held += 1;
+            } else {
+                (key.address, key.source) = (None, None);
+            }
+        }
+        let new = self.add(key.clone(), USED_KEYS);
+        self.counts.get_mut(&key).filter(|_| new)
+    }
+
+    /// Whether there may be one more line of this kind, by this holder on this mount.
+    fn spend(&mut self, record: &Record) -> bool {
+        let spent = self.spent.entry(Key::of(record)).or_default();
+        let may = *spent < LINES_EACH;
+        *spent += u32::from(may);
+        may
     }
 
     /// Counts it with the others.
@@ -304,6 +348,7 @@ impl Audit {
             files: Files::new(dir.clone(), self.shared.limits()),
             shared: Arc::clone(&self.shared),
             trouble: false,
+            refused_today: (0, 0),
         };
         let started = std::thread::Builder::new()
             .name("audit".to_owned())
@@ -416,7 +461,7 @@ impl Audit {
             what: Some(used_for),
             ..Key::new(Event::TokenUsed)
         };
-        lock(&self.shared.used).add(key, USED_KEYS);
+        lock(&self.shared.used).add_held(key);
     }
 
     /// A source that may not have the mount now. An encoder tries again every few seconds, for as long
@@ -442,23 +487,44 @@ impl Audit {
         };
         let first = {
             let mut used = lock(&self.shared.used);
-            let first = used.add(key.clone(), USED_KEYS);
-            if first && let Some(count) = used.counts.get_mut(&key) {
-                count.n = 0;
-            }
-            first
-        };
-        if first {
-            let mut record = key.record(&Count::default());
+            let mut record = key.clone().record(&Count::default());
             (record.at, record.since, record.count) = (time::now(), None, None);
+            let may = !used.counts.contains_key(&key) && used.spend(&record);
+            match used.add_held(key) {
+                Some(count) if may => {
+                    count.n = 0;
+                    Some(record)
+                }
+                _ => None,
+            }
+        };
+        if let Some(record) = first {
             self.record(record);
         }
     }
 
-    /// Writes `started`, and `event` when the returned value is ended or dropped.
+    /// Writes a line about something that its holder can do again and again; after [`LINES_EACH`] in a
+    /// period it is only counted. True if it was written.
+    pub(crate) fn often(&self, record: Record) -> bool {
+        if !self.is_on() {
+            return false;
+        }
+        {
+            let mut used = lock(&self.shared.used);
+            if !used.spend(&record) {
+                used.add(Key::of(&record), USED_KEYS);
+                return false;
+            }
+        }
+        self.record(record);
+        true
+    }
+
+    /// Writes `started`, and `event` when the returned value is ended or dropped. Of a source that comes
+    /// back too often only long sessions have that second line.
     pub(crate) fn on_air(self: &Arc<Self>, started: Record, event: Event) -> OnAir {
-        self.record(started.clone());
         OnAir {
+            written: self.often(started.clone()),
             audit: Arc::clone(self),
             end: Some(Record { event, ..started }),
             since: Instant::now(),
@@ -533,6 +599,8 @@ pub(crate) enum NotRead {
 pub(crate) struct OnAir {
     audit: Arc<Audit>,
     end: Option<Record>,
+    /// Its start has a line.
+    written: bool,
     since: Instant,
 }
 
@@ -546,6 +614,9 @@ impl OnAir {
     }
 
     fn write(&self, mut r: Record) {
+        if !self.written && self.since.elapsed() < LONG {
+            return;
+        }
         r.at = time::now();
         r.duration_ms = u64::try_from(self.since.elapsed().as_millis()).ok();
         r.priority = None;
@@ -591,6 +662,8 @@ struct Writer {
     shared: Arc<Shared>,
     /// The last try failed.
     trouble: bool,
+    /// Day since 1970, and its lines about refused logins.
+    refused_today: (u64, usize),
 }
 
 impl Writer {
@@ -632,7 +705,7 @@ impl Writer {
             if last || now >= refused {
                 refused = now + periods.refused;
                 let tally = std::mem::take(&mut *lock(&self.shared.refused));
-                counted.extend(tally.lines(Event::LoginRefused, REFUSED_LINES));
+                counted.extend(self.refused_lines(tally));
                 self.tidy();
             }
             if last || now >= used {
@@ -649,6 +722,17 @@ impl Writer {
                 return;
             }
         }
+    }
+
+    fn refused_lines(&mut self, tally: Tally) -> Vec<Record> {
+        let today = time::now() / time::DAY_MS;
+        if self.refused_today.0 != today {
+            self.refused_today = (today, 0);
+        }
+        let left = REFUSED_LINES_A_DAY.saturating_sub(self.refused_today.1);
+        let lines = tally.lines(Event::LoginRefused, REFUSED_LINES.min(left));
+        self.refused_today.1 += lines.len();
+        lines
     }
 
     fn tidy(&mut self) {

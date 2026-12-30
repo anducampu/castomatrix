@@ -191,8 +191,10 @@ TIME (UTC)           EVENT                MOUNT  BY                       ADDRES
 - **What is in it:** sources that connect, disconnect, replace another one or find the mount in use; relays that start or stop; tokens made, changed and revoked; copies of
   the state file; sources and listeners that somebody ended; reloads with each changed setting; new certificates; the server's start and stop; refused logins and lockouts.
 - **What is not:** passwords, tokens (only their public ID and name), the user names sent with a login, listeners who come and go, and titles.
-- **Counted, not listed one by one:** refused logins, in one line per address, mount and reason each minute, at most 100 a minute and one for all the others; and uses of a token
+- **Counted, not listed one by one:** refused logins, in one line per address, mount and reason each minute, at most 100 a minute and 2,000 a day, and one for all the others; and uses of a token
   that change nothing, such as a dashboard's, in one line per token, address and kind each hour. An encoder that keeps trying while the mount is in use is one line at once, and a count each hour.
+- **Nobody can push out older lines** by making many: a source that connects more than 30 times in an hour is only counted for the rest of it, except for sessions of a minute or longer. The
+  same goes for sources and listeners that a token ends. Only admins have no such limit.
 - **Where:** `/var/lib/castomatrix/audit/2027-01-04.jsonl` (in `state_dir`), one file per day in UTC, one JSON object per line
   ([format](schema/audit-v1.json)), only for the service's own user. A large day has several files.
 - **How long:** 90 days, at most 100 MB; the oldest go first. `[audit] keep_days` and `max_size` change that, on a reload too.

@@ -138,20 +138,26 @@ async fn a_disk_that_hangs_stops_nobody() {
     let started = Instant::now();
     audit.close().await;
     assert!(started.elapsed() < CLOSE_WAIT + Duration::from_secs(1));
-    // It answers again: what waited is written, and how many are missing.
-    let read = std::thread::spawn(move || {
-        let mut text = String::new();
-        std::io::Read::read_to_string(&mut std::fs::File::open(file).unwrap(), &mut text).unwrap();
-        text
+    // It answers again: what waited is written, and how many are missing. The pipe is open for writing
+    // here too, so that it has no end between two batches.
+    let pipe = std::fs::File::options().read(true).write(true).open(file);
+    let pipe = std::io::BufReader::new(pipe.unwrap());
+    let (told, all_told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Some can be missing already when the first lines are taken from the queue.
+        let mut missing = 0;
+        for line in std::io::BufRead::lines(pipe) {
+            let line: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if line["event"] == "lines_lost" {
+                missing += line["count"].as_u64().unwrap();
+            }
+            if missing >= lost {
+                let _ = told.send(());
+                return;
+            }
+        }
     });
-    drop(audit);
-    let text = read.join().unwrap();
-    let lines: Vec<Value> = text
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    // A pipe can't be flushed to a disk, so every batch "fails" after it was written.
-    assert!(lines.iter().any(|l| l["event"] == "lines_lost"));
+    all_told.recv_timeout(Duration::from_secs(10)).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -166,6 +172,11 @@ async fn a_full_disk_is_counted_and_told_later() {
     for _ in 0..7 {
         audit.record(Record::new(Event::TokenChanged));
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while audit.lost() < 7 {
+        assert!(Instant::now() < end, "{}", audit.lost());
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!((audit.lost(), audit.written()), (7, 0));
     std::fs::remove_file(&file).unwrap();
@@ -235,4 +246,106 @@ fn addresses() {
         assert_eq!(shown(ip, Addresses::Short).unwrap(), short);
         assert_eq!(shown(ip, Addresses::Off), None);
     }
+}
+
+fn a_token(name: &str) -> Arc<Token> {
+    let new = cmx_auth::NewToken {
+        name: name.into(),
+        role: cmx_auth::Role::Source,
+        mounts: vec!["/live".into()],
+        expires: None,
+        priority: None,
+    };
+    Arc::new(Token::create(new, 1).unwrap().0)
+}
+
+fn connected(by: &Holder) -> Record {
+    Record::new(Event::SourceConnected)
+        .on("/live")
+        .by(holder(by))
+}
+
+/// Otherwise a source could push older lines out of the files.
+#[tokio::test]
+async fn a_source_that_comes_and_goes_is_counted_after_a_while() {
+    let dir = temp("churn");
+    let audit = audit(&dir);
+    let ana = Holder::Token(a_token("Ana"));
+    for n in 0..500 {
+        let mut started = connected(&ana);
+        // Another address each time doesn't help.
+        started.address = audit.address(peer(n));
+        let on_air = audit.on_air(started, Event::SourceDisconnected);
+        on_air.end("closed", 1, "mp3".into());
+    }
+    // A long one is not missed, and neither is anybody else.
+    let mut long = audit.on_air(connected(&ana), Event::SourceDisconnected);
+    long.since = Instant::now().checked_sub(LONG).unwrap();
+    long.end("ended", 1, "mp3".into());
+    let other = audit.on_air(connected(&Holder::Password), Event::SourceDisconnected);
+    other.end("closed", 1, "mp3".into());
+    audit.close().await;
+    let lines = lines(&dir);
+    assert_eq!(lines.len(), 30 * 2 + 1 + 2 + 1, "{lines:?}");
+    assert_eq!(sum(&lines, "source_connected", "count"), 471);
+    assert_eq!(lines.iter().filter(|l| l["reason"] == "ended").count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn one_token_from_many_addresses_leaves_room_for_the_others() {
+    let dir = temp("addresses");
+    let audit = audit(&dir);
+    let (ana, bob) = (a_token("Ana"), a_token("Bob"));
+    for n in 0..20_000 {
+        audit.used(peer(n), &ana, "view", Some("/live"));
+        audit.source_refused(
+            peer(n),
+            "/live",
+            &Holder::Token(ana.clone()),
+            None,
+            "mount_in_use",
+        );
+    }
+    audit.used(peer(1), &bob, "view", None);
+    audit.close().await;
+    let lines = lines(&dir);
+    assert!(lines.len() <= 100 + 30 + 2 + 1, "{}", lines.len());
+    assert_eq!(sum(&lines, "token_used", "count"), 20_001);
+    let refused = lines.iter().filter(|l| l["event"] == "source_refused");
+    let refused: u64 = refused.map(|l| l["count"].as_u64().unwrap_or(1)).sum();
+    assert_eq!(refused, 20_000);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["by"]["name"] == "Bob" && l["count"] == 1)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Refused logins of a whole day leave room for 90 days of everything.
+#[test]
+fn refused_logins_have_a_limit_per_day() {
+    let audit = Audit::new(AuditConfig::default());
+    let mut writer = Writer {
+        files: Files::new(PathBuf::new(), audit.shared.limits()),
+        shared: Arc::clone(&audit.shared),
+        trouble: false,
+        refused_today: (0, 0),
+    };
+    let (mut lines, mut count) = (0, 0);
+    for _ in 0..1440 {
+        let mut tally = Tally::default();
+        for n in 0..150 {
+            let mut key = Key::new(Event::LoginRefused);
+            key.address = Some(n.to_string());
+            tally.add(key, REFUSED_KEYS);
+        }
+        let of_minute = writer.refused_lines(tally);
+        lines += of_minute.len();
+        count += of_minute.iter().filter_map(|r| r.count).sum::<u64>();
+    }
+    // Midnight may pass.
+    assert!(lines <= 2 * (REFUSED_LINES_A_DAY + 1) + 1440, "{lines}");
+    assert_eq!(count, 1440 * 150);
 }

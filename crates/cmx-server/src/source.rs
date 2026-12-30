@@ -152,7 +152,7 @@ pub(crate) async fn serve<S>(
     if let Some(replaced) = slot.replaced() {
         let mut replacing = record(Event::SourceReplaced);
         replacing.source = Some(crate::audit::holder(replaced));
-        ctx.audit.record(replacing);
+        ctx.audit.often(replacing);
         tracing::info!(mount = %path, %peer, source = %new, %replaced, "source took over from the connected one");
     }
     if let Some(token) = &token {

@@ -93,7 +93,7 @@ pub(super) fn disconnect(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -> 
         let mut record = who.record(Event::ListenerEnded, ctx).on(mount);
         record.listener = Some(id.to_owned());
         record.connections = Some(*connections);
-        ctx.audit.record(record);
+        ctx.audit.often(record);
     }
     let answer = ListenerEnded {
         id,
@@ -109,7 +109,7 @@ pub(super) fn end_source(head: &RequestHead, m: &MountRuntime, who: &Who, ctx: &
             tracing::info!(mount = %m.path, %source, by = %who, "source ended");
             let mut record = who.record(Event::SourceEnded, ctx).on(&m.path);
             record.source = Some(crate::audit::holder(&source));
-            ctx.audit.record(record);
+            ctx.audit.often(record);
             let answer = SourceEnded {
                 mount: &m.path,
                 ended: true,

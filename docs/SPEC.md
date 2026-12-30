@@ -310,7 +310,7 @@ The defaults are safe. An operator has to opt out of security, never opt in.
 - **Audit log.** Records every admin action, token use, refused login and source connect/disconnect, apart from the server's log (`schema/audit-v1.json`):
   - JSON lines in `<state_dir>/audit/`, a file per day (UTC), mode 0600; kept for `audit.keep_days` (90) and up to `audit.max_size` (100 MB). On wherever there is a state directory.
   - Never passwords, tokens or sent user names. Addresses in full, as networks, or not at all (`audit.addresses`).
-  - What can come often is counted: uses of a token per hour, refused logins per minute and at most 100 lines of them. So nobody without a login can fill the disk.
+  - What can come often is counted: uses of a token per hour, refused logins per minute and at most 100 lines of them, 2,000 a day. One holder has at most 30 lines of a kind per mount and hour, then a count. So nobody but an admin can fill the log and push out older lines.
   - A bounded queue to one writing thread: a full or hanging disk never holds up a source, a listener or a change. Lost lines are counted, and the log says so itself.
   - Only admins read it, and nobody can delete lines before their time. It is no proof against root on the same machine.
 

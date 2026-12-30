@@ -177,7 +177,7 @@
     "count": {
       "type": "integer",
       "minimum": 0,
-      "description": "How often, in token_used and login_refused and for repeated source_refused. In lines_lost: how many lines are missing."
+      "description": "How often: in token_used and login_refused, and in other events that came too often for a line each. In lines_lost: how many lines are missing."
     },
     "lockouts": {
       "type": "integer",

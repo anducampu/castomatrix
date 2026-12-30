@@ -525,6 +525,14 @@ async fn logins_and_uses_are_counted() {
         )
         .await;
     assert_eq!(status, 404);
+    // Invented mounts are not told apart.
+    for n in 0..7 {
+        let path = format!("/api/v1/mounts/no-such-{n}/listeners");
+        let (status, _) = srv
+            .ask("127.0.0.33", "GET", &path, &bearer(&admin), "")
+            .await;
+        assert_eq!(status, 404);
+    }
     // Titles, through both ways.
     for n in 0..3 {
         let path = "/api/v1/mounts/live/metadata";
@@ -590,6 +598,7 @@ async fn logins_and_uses_are_counted() {
         json!({ "event": "token_used", "by": by(&id, "Panel"), "address": "127.0.0.30", "used_for": "listeners", "mount": "/live", "count": 1 }),
         json!({ "event": "token_used", "by": by(&id, "Panel"), "address": "127.0.0.30", "used_for": "audit", "count": 1 }),
         json!({ "event": "token_used", "by": by(&id, "Panel"), "address": "127.0.0.31", "used_for": "failed_change", "mount": "/live", "count": 1 }),
+        json!({ "event": "token_used", "by": by(&id, "Panel"), "address": "127.0.0.33", "used_for": "listeners", "count": 7 }),
         json!({ "event": "token_used", "by": by(&dj, "DJ"), "address": "127.0.0.32", "used_for": "titles", "mount": "/live", "count": 6 }),
         json!({ "event": "login_refused", "address": "127.0.0.40", "mount": "/live", "reason": "wrong_password", "count": 3 }),
         json!({ "event": "login_refused", "address": "127.0.0.41", "mount": "/other", "reason": "not_allowed", "by": by(&dj, "DJ"), "count": 1 }),

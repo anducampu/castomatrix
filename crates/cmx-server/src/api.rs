@@ -178,7 +178,9 @@ where
     if let Who::Token(token, _) = &who
         && let Some(what) = used_for(&endpoint, head.method, &answer)
     {
-        ctx.audit.used(peer, token, what, endpoint.mount());
+        // An invented mount would be a line of its own.
+        ctx.audit
+            .used(peer, token, what, known_mount(&endpoint, ctx));
     }
     answer
 }
