@@ -28,42 +28,45 @@ use crate::response;
 
 mod audit;
 mod metadata;
-mod people;
+pub(crate) mod people;
 mod reload;
 mod show;
 mod tokens;
 
 /// Who asks.
 #[derive(Debug, Clone)]
-enum Who {
+pub(crate) enum Who {
     /// Root or the server's user, through the control socket.
     Local,
     Token(Arc<Token>, Peer),
+    /// The admin password, at Icecast's admin endpoints ([`crate::admin`]).
+    Password(Peer),
 }
 
 impl Who {
     /// For the audit log: what they did, and from where.
-    fn record(&self, event: Event, ctx: &Ctx) -> Record {
+    pub(crate) fn record(&self, event: Event, ctx: &Ctx) -> Record {
         let mut record = Record::new(event).by(match self {
             Self::Local => cmx_audit::Who::new(cmx_audit::Kind::Local),
             Self::Token(t, _) => crate::audit::who(t),
+            Self::Password(_) => cmx_audit::Who::new(cmx_audit::Kind::Password),
         });
-        if let Self::Token(_, peer) = self {
+        if let Self::Token(_, peer) | Self::Password(peer) = self {
             record.address = ctx.audit.address(*peer);
         }
         record
     }
 
-    fn may(&self, permission: Permission<'_>) -> bool {
+    pub(crate) fn may(&self, permission: Permission<'_>) -> bool {
         match self {
-            Self::Local => true,
+            Self::Local | Self::Password(_) => true,
             Self::Token(t, _) => t.allows(permission),
         }
     }
 
     fn token(&self) -> Option<Arc<Token>> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::Password(_) => None,
             Self::Token(t, _) => Some(Arc::clone(t)),
         }
     }
@@ -75,6 +78,7 @@ impl std::fmt::Display for Who {
         f.write_str(match self {
             Self::Local => "local",
             Self::Token(t, _) => &t.id,
+            Self::Password(_) => "admin password",
         })
     }
 }

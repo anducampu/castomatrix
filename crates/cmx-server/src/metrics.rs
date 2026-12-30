@@ -97,6 +97,8 @@ impl RelayMetrics {
 pub(crate) struct MountMetrics {
     /// What listeners add to on every write, by [`Lane`]; `/metrics` sums them.
     lanes: [LaneCounters; LANES],
+    /// Received from its sources and its relay.
+    pub(crate) ingress_bytes: AtomicU64,
     /// Metadata changes applied, per origin (api, updinfo, inband, server).
     meta_updates: [AtomicU64; 4],
     pub(crate) distance: Histogram,
@@ -180,6 +182,10 @@ pub(crate) enum AuthKind {
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
     auth_failures: [AtomicU64; 3],
+    /// Connections so far; of those, encoders that got on a mount. And streams of relays.
+    pub(crate) connections: AtomicU64,
+    pub(crate) sources: AtomicU64,
+    pub(crate) relays: AtomicU64,
     proxy_header_errors: AtomicU64,
     handshakes: [AtomicU64; 3],
 }
@@ -320,6 +326,16 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         "counter",
         "Bytes sent to the mount's listeners.",
         &|m| m.metrics().egress_bytes().to_string(),
+    );
+    per_mount(
+        &mut out,
+        "castomatrix_ingress_bytes_total",
+        "counter",
+        "Bytes received from the mount's sources or its relay.",
+        &|m| {
+            let n = m.metrics().ingress_bytes.load(Ordering::Relaxed);
+            n.to_string()
+        },
     );
     per_mount(
         &mut out,

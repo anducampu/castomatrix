@@ -10,6 +10,7 @@
 //! What happens to the body is in [`crate::session`].
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -178,6 +179,7 @@ pub(crate) async fn serve<S>(
     }
     let name = token.as_ref().map_or("-", |t| &*t.id);
     tracing::info!(mount = %path, %peer, token = name, priority = new.priority(), "source connected");
+    ctx.metrics.sources.fetch_add(1, Ordering::Relaxed);
     let mut connected = record(Event::SourceConnected);
     connected.priority = Some(new.priority());
     let on_air = ctx.audit.on_air(connected, Event::SourceDisconnected);

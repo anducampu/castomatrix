@@ -155,7 +155,11 @@ impl Logins {
         may: Permission<'_>,
     ) -> (Login, Option<Arc<Token>>) {
         let mount = match may {
-            Permission::Publish(m) | Permission::SetMetadata(m) if !m.is_empty() => Some(m),
+            Permission::Publish(m) | Permission::SetMetadata(m) | Permission::Operate(m)
+                if !m.is_empty() =>
+            {
+                Some(m)
+            }
             _ => None,
         };
         match access::check(ctx, candidate, may) {

@@ -74,42 +74,59 @@ pub(super) async fn list(
     }
 }
 
-pub(super) fn disconnect(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -> Vec<u8> {
-    let may = |mount: &str| who.may(Permission::Operate(mount));
+/// Ends the listeners with this ID on the mounts that `may` allows: how many on each.
+pub(crate) fn end_listener(
+    id: &str,
+    may: impl Fn(&str) -> bool,
+    who: &Who,
+    ctx: &Ctx,
+) -> Vec<(Arc<str>, u32)> {
     let told = ctx.sessions.disconnect(id, may);
-    if told.is_empty() {
-        // Also if it is on a mount that isn't this token's: it doesn't learn what else there is.
-        let detail = "no listener has this ID now";
-        return error(head, 404, "Not Found", "unknown_listener", detail);
-    }
-    let mut disconnected = 0;
     for (mount, connections) in &told {
         // Whichever mount of the chain they hear.
         for m in ctx.mounts.chain(mount) {
             m.ring().nudge();
         }
         tracing::info!(%mount, listener = id, connections, by = %who, "listener disconnected");
-        disconnected += connections;
         let mut record = who.record(Event::ListenerEnded, ctx).on(mount);
         record.listener = Some(id.to_owned());
         record.connections = Some(*connections);
         ctx.audit.often(record);
     }
+    told
+}
+
+pub(super) fn disconnect(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -> Vec<u8> {
+    let may = |mount: &str| who.may(Permission::Operate(mount));
+    let told = end_listener(id, may, who, ctx);
+    if told.is_empty() {
+        // Also if it is on a mount that isn't this token's: it doesn't learn what else there is.
+        let detail = "no listener has this ID now";
+        return error(head, 404, "Not Found", "unknown_listener", detail);
+    }
     let answer = ListenerEnded {
         id,
         mounts: told.iter().map(|(m, _)| &**m).collect(),
-        disconnected,
+        disconnected: told.iter().map(|(_, n)| n).sum(),
     };
     ok(head, &answer)
 }
 
+/// Asks the source of `m` to leave.
+pub(crate) fn stop_source(m: &MountRuntime, who: &Who, ctx: &Ctx) -> EndSource {
+    let ended = m.end_source();
+    if let EndSource::Ended(source) = &ended {
+        tracing::info!(mount = %m.path, %source, by = %who, "source ended");
+        let mut record = who.record(Event::SourceEnded, ctx).on(&m.path);
+        record.source = Some(crate::audit::holder(source));
+        ctx.audit.often(record);
+    }
+    ended
+}
+
 pub(super) fn end_source(head: &RequestHead, m: &MountRuntime, who: &Who, ctx: &Ctx) -> Vec<u8> {
-    match m.end_source() {
-        EndSource::Ended(source) => {
-            tracing::info!(mount = %m.path, %source, by = %who, "source ended");
-            let mut record = who.record(Event::SourceEnded, ctx).on(&m.path);
-            record.source = Some(crate::audit::holder(&source));
-            ctx.audit.often(record);
+    match stop_source(m, who, ctx) {
+        EndSource::Ended(_) => {
             let answer = SourceEnded {
                 mount: &m.path,
                 ended: true,

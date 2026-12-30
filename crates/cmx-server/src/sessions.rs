@@ -202,6 +202,8 @@ pub(crate) struct Shown {
     pub(crate) https: bool,
     /// Connected with this ID; the rest is about the newest.
     pub(crate) connections: u32,
+    /// See [`Sessions::by_number`].
+    pub(crate) number: u64,
 }
 
 /// Listeners that were told to leave and have not done so yet.
@@ -295,6 +297,8 @@ pub(crate) struct Sessions {
     /// Woken on every registration (an SSE client may be waiting for its session).
     registered: Notify,
     began: Instant,
+    /// Makes the numbers of [`Self::by_number`].
+    numbers: std::hash::RandomState,
     /// Long lists are put together one at a time: listeners that come and go wait for that.
     listing: Arc<Semaphore>,
 }
@@ -329,6 +333,7 @@ impl Sessions {
             inner: Mutex::default(),
             registered: Notify::new(),
             began,
+            numbers: std::hash::RandomState::new(),
             listing: Arc::new(Semaphore::new(1)),
         })
     }
@@ -467,8 +472,42 @@ impl Sessions {
             since: SystemTime::UNIX_EPOCH + Duration::from_secs(e.since.into()),
             https: e.https,
             connections: e.connected,
+            number: self.number(id),
         };
         (found.into_iter().map(shown).collect(), more)
+    }
+
+    /// The ID as a number, for Icecast's admin endpoints: the same until the server restarts, and at
+    /// most 2^53, which every language can hold. Made with a secret, so nobody can choose an ID that
+    /// has somebody else's number.
+    fn number(&self, id: &Key) -> u64 {
+        (self.numbers.hash_one(id) >> 11).max(1)
+    }
+
+    /// The ID of the listener on `mount` with this [`Shown::number`]. Looks at every listener, so
+    /// not on the runtime's thread.
+    pub(crate) async fn by_number(
+        self: &Arc<Self>,
+        mount: Arc<str>,
+        number: u64,
+    ) -> Option<String> {
+        let turn = Arc::clone(&self.listing).acquire_owned().await;
+        let sessions = Arc::clone(self);
+        let find = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let inner = sessions.lock();
+            let mount = inner.mount(&mount)?;
+            let mut there = inner.map.iter().filter(|(p, e)| {
+                e.connected > 0 && p.mount == mount && sessions.number(&p.id) == number
+            });
+            there.next().map(|(p, _)| p.id.id())
+        });
+        find.await.ok().flatten()
+    }
+
+    /// Listeners so far.
+    pub(crate) fn so_far(&self) -> u64 {
+        self.lock().joined
     }
 
     /// Tells the listeners connected with this ID to leave, on every mount that `may` allows, and

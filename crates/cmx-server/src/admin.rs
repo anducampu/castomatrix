@@ -6,26 +6,38 @@
 //! admin credentials are both accepted; success answers an `iceresponse` XML document. Where
 //! Icecast refuses Opus and FLAC mounts while still reporting success, Castomatrix accepts
 //! every codec and reports failures as failures.
+//!
+//! The others ([`answer`]) are for existing tools; the REST API does more. Observed on 2.4.4, whose
+//! format they have (`tests/fixtures/observed/icecast-2.4.4/README.md`, "Admin endpoints"). Unlike
+//! there, a source password opens none of them: who sends would see the addresses of who listens.
+
+use std::sync::Arc;
 
 use cmx_auth::Permission;
+use cmx_core::config::ListenConfig;
 use cmx_icy::auth::parse_basic;
 use cmx_icy::query;
 use cmx_icy::request::RequestHead;
 use cmx_meta::Metadata;
 
+use crate::api::{Who, people};
 use crate::conn::{Ctx, Peer};
 use crate::logins::{Login, Logins};
 use crate::metrics::AuthKind;
-use crate::mounts::MetadataUpdate;
+use crate::mounts::{EndSource, MetadataUpdate, MountRuntime};
 use crate::response;
+
+mod show;
+pub(crate) mod xml;
 
 /// `iceresponse` XML, the body shape Icecast encoders expect.
 fn ice_response(head: &RequestHead, status: u16, reason: &str, message: &str, ok: bool) -> Vec<u8> {
-    // `message` is one of our own fixed strings, never user input, so it needs no escaping.
-    let body = format!(
-        "<?xml version=\"1.0\"?>\n<iceresponse><message>{message}</message><return>{}</return></iceresponse>\n",
-        u8::from(ok)
-    );
+    let mut x = xml::Xml::new();
+    x.open("iceresponse");
+    x.text("message", message);
+    x.number("return", u8::from(ok));
+    x.close("iceresponse");
+    let body = x.finish();
     response::with_type(
         head.version,
         status,
@@ -183,4 +195,153 @@ pub(crate) async fn metadata(head: &RequestHead, peer: Peer, ctx: &Ctx) -> Vec<u
         }
     }
     ice_response(head, 200, "OK", "Metadata update successful", true)
+}
+
+/// A request to an admin endpoint, and what is known about its connection.
+pub(crate) struct Request<'a> {
+    pub(crate) head: &'a RequestHead,
+    /// What follows `/admin/`.
+    pub(crate) endpoint: &'a str,
+    pub(crate) peer: Peer,
+    pub(crate) listen: &'a ListenConfig,
+    pub(crate) https: bool,
+    /// See [`crate::api::is_private`].
+    pub(crate) private: bool,
+}
+
+/// Handles the endpoints other than `metadata`.
+pub(crate) async fn answer(r: Request<'_>, ctx: &Ctx) -> Vec<u8> {
+    let (head, peer) = (r.head, r.peer);
+    let pairs = query::parse(head.query.as_deref().unwrap_or(""));
+    let param = |k: &str| query::get(&pairs, k).map(String::from_utf8_lossy);
+    let changes = matches!(r.endpoint, "killclient" | "killsource");
+    if !changes && !matches!(r.endpoint, "stats" | "listmounts" | "listclients") {
+        let head_only = head.method == cmx_icy::request::Method::Head;
+        return response::simple(
+            head.version,
+            404,
+            "Not Found",
+            &[],
+            "not found\n",
+            head_only,
+        );
+    }
+    let bad = |why: &str| ice_response(head, 400, "Bad Request", why, false);
+    // These change something with a `GET`, which any page can make a browser send.
+    if changes && from_another_site(head) {
+        tracing::info!(%peer, endpoint = r.endpoint, "admin request refused: sent by a page on another web site");
+        let why = "Not accepted from another web site";
+        return ice_response(head, 403, "Forbidden", why, false);
+    }
+    let name = param("mount");
+    let mount = name.as_deref().and_then(|m| ctx.mounts.get(m));
+    // An unknown mount is nobody's: a token for some mounts doesn't learn which there are.
+    let may = match r.endpoint {
+        "stats" | "listmounts" => Permission::View,
+        _ => Permission::Operate(mount.as_ref().map_or("", |m| &*m.path)),
+    };
+    let who = match login(&r, may, ctx).await {
+        Ok(who) => who,
+        Err(answer) => return answer,
+    };
+    let unknown = || bad("Source does not exist");
+    let missing = || bad("Missing parameter");
+    let body = match (r.endpoint, &name, &mount) {
+        ("stats", Some(_), _) if mount.as_ref().is_none_or(|m| m.live_info().is_none()) => {
+            return unknown();
+        }
+        ("stats", ..) => show::stats(head, r.listen, r.https, mount.as_ref(), &who, ctx),
+        ("listmounts", ..) => show::mounts(None, ctx),
+        (_, None, _) => return missing(),
+        (_, _, None) => return unknown(),
+        ("listclients", _, Some(m)) => {
+            tracing::info!(mount = %m.path, by = %who, "list of listeners shown");
+            show::listeners(m, ctx).await
+        }
+        ("killclient", _, Some(m)) => {
+            let Some(id) = param("id") else {
+                return missing();
+            };
+            // Observed: what is no number is taken as 0, which nobody has.
+            let number = id.parse().unwrap_or(0);
+            let (message, ok) = end_listener(m, number, &who, ctx).await;
+            return ice_response(head, 200, "OK", &message, ok);
+        }
+        (_, _, Some(m)) => {
+            return match people::stop_source(m, &who, ctx) {
+                EndSource::Ended(_) => ice_response(head, 200, "OK", "Source Removed", true),
+                EndSource::None => unknown(),
+                EndSource::Relay => {
+                    let why = "The mount plays its relay, which would connect again; remove it from the config file";
+                    ice_response(head, 200, "OK", why, false)
+                }
+            };
+        }
+    };
+    if let Who::Token(token, _) = &who {
+        let what = if r.endpoint == "listclients" {
+            "listeners"
+        } else {
+            "view"
+        };
+        ctx.audit
+            .used(peer, token, what, mount.as_ref().map(|m| &*m.path));
+    }
+    response::with_type(
+        head.version,
+        200,
+        "OK",
+        "text/xml; charset=utf-8",
+        &[("Cache-Control", "no-store")],
+        &body,
+    )
+}
+
+/// The admin password as `admin`, or an access token with any user name. The error is the answer.
+async fn login(r: &Request<'_>, may: Permission<'_>, ctx: &Ctx) -> Result<Who, Vec<u8>> {
+    let (head, peer) = (r.head, r.peer);
+    if let Err(left) = ctx.lockout.check(peer) {
+        tracing::debug!(%peer, "admin request refused: address locked out");
+        return Err(crate::lockout::too_many(head.version, left));
+    }
+    let Some(given) = head.header("authorization").and_then(parse_basic) else {
+        return Err(unauthorized(head));
+    };
+    // Old tools know only plain HTTP, so the password is taken there. A token can do as much here as
+    // in the API, and has the same rule.
+    let token = given.password.starts_with(cmx_auth::PREFIX.as_bytes());
+    if token && !r.private && ctx.cfg().api.require_tls {
+        let why = "Access tokens must not travel unencrypted: use https://, or see [api] require_tls. Revoke this one";
+        return Err(ice_response(head, 403, "Forbidden", why, false));
+    }
+    let password = ctx
+        .admin_password
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .filter(|_| given.user == b"admin");
+    let secrets = password.as_slice();
+    let checked = Logins::check(ctx, peer, AuthKind::Admin, secrets, &given.password, may).await;
+    match checked {
+        (Login::Ok, Some(token)) => Ok(Who::Token(token, peer)),
+        (Login::Ok, None) => Ok(Who::Password(peer)),
+        (Login::Wrong, _) => {
+            tracing::info!(%peer, endpoint = r.endpoint, "admin request refused: bad credentials");
+            Err(unauthorized(head))
+        }
+        (Login::LockedOut(left), _) => Err(crate::lockout::too_many(head.version, left)),
+        (Login::Busy, _) => Err(crate::logins::busy(head.version)),
+    }
+}
+
+/// The message, and whether somebody was disconnected.
+async fn end_listener(m: &Arc<MountRuntime>, number: u64, who: &Who, ctx: &Ctx) -> (String, bool) {
+    let id = ctx.sessions.by_number(Arc::clone(&m.path), number).await;
+    let there = |mount: &str| *mount == *m.path;
+    let ended = id.is_some_and(|id| !people::end_listener(&id, there, who, ctx).is_empty());
+    if ended {
+        (format!("Client {number} removed"), true)
+    } else {
+        (format!("Client {number} not found"), false)
+    }
 }

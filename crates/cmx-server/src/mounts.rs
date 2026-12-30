@@ -296,6 +296,8 @@ pub(crate) struct SourceInfo {
     pub(crate) public: bool,
     /// kbit/s, from `ice-bitrate`/`ice-audio-info`, or the MP3 frame headers.
     pub(crate) bitrate: Option<u32>,
+    /// The program (`User-Agent`).
+    pub(crate) agent: Option<String>,
 }
 
 /// How a mount describes itself to listeners (`icy-*` headers) and in status JSON: the mount
@@ -480,6 +482,12 @@ impl SourceSlot {
     /// Notes where the source connected from.
     pub(crate) fn set_from(&self, peer: Peer) {
         self.mount.lock_source().from = Some(peer);
+    }
+
+    /// Counts what the source sent.
+    pub(crate) fn received(&self, bytes: u64) {
+        let count = &self.mount.metrics.ingress_bytes;
+        count.fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Notes that something arrived from the source.

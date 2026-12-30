@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use cmx_audit::{self as audit, Record};
@@ -348,6 +349,7 @@ impl Task {
         let Some(writer) = slot.writer() else {
             return Event::Stop;
         };
+        self.ctx.metrics.relays.fetch_add(1, Ordering::Relaxed);
         let head = &upstream.head;
         let mut session = Session::of_relay(&self.mount, head, upstream.metaint, explicit_before);
         let mut live = self.mount.live();

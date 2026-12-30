@@ -12,7 +12,8 @@ mod tokens;
 
 pub use store::{Store, StoreError};
 pub use token::{
-    DEFAULT_PRIORITY, NewToken, PRIORITIES, Permission, Presented, Role, Secret, Token, TokenError,
+    DEFAULT_PRIORITY, NewToken, PREFIX, PRIORITIES, Permission, Presented, Role, Secret, Token,
+    TokenError,
 };
 pub use tokens::{ChangeError, Refused, Tokens};
 

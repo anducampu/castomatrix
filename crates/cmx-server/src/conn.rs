@@ -533,8 +533,17 @@ where
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }
-        Ok(Route::Admin { .. }) => {
-            let r = response::simple(version, 404, "Not Found", &[], "not found\n", head_only);
+        Ok(Route::Admin { endpoint }) => {
+            let direct = (named.is_none() && !trust.trusts_peer(proxy_peer)).then_some(proxy_peer);
+            let request = crate::admin::Request {
+                head: &head,
+                endpoint: &endpoint,
+                peer,
+                listen: &listen,
+                https,
+                private: crate::api::is_private(https, direct, &head),
+            };
+            let r = Box::pin(crate::admin::answer(request, &ctx)).await;
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }

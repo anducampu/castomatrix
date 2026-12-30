@@ -54,23 +54,24 @@ enum Sources<'a> {
     Many(Vec<Source<'a>>),
 }
 
+/// A mount on air, also for `/admin/stats`.
 #[derive(Serialize)]
-struct Source<'a> {
-    genre: String,
-    listener_peak: usize,
-    listeners: usize,
-    listenurl: String,
-    server_description: String,
-    server_name: String,
-    server_type: String,
+pub(crate) struct Source<'a> {
+    pub(crate) genre: String,
+    pub(crate) listener_peak: usize,
+    pub(crate) listeners: usize,
+    pub(crate) listenurl: String,
+    pub(crate) server_description: String,
+    pub(crate) server_name: String,
+    pub(crate) server_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    server_url: Option<String>,
-    stream_start: String,
-    stream_start_iso8601: String,
+    pub(crate) server_url: Option<String>,
+    pub(crate) stream_start: String,
+    pub(crate) stream_start_iso8601: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    subtype: Option<&'a str>,
+    pub(crate) subtype: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     dummy: (),
 }
 
@@ -141,7 +142,7 @@ fn document(ctx: &Ctx, authority: &str, scheme: &str, client: Option<IpAddr>) ->
 }
 
 /// One live mount, or `None` while it has no source.
-fn source<'a>(
+pub(crate) fn source<'a>(
     m: &'a MountRuntime,
     authority: &str,
     scheme: &str,
@@ -175,7 +176,7 @@ fn source<'a>(
 /// `host[:port]` the client used, if the `Host` header is a plain host name, IPv4 or bracketed
 /// IPv6 address with an optional port; otherwise the listener's own address. Anything else
 /// (spaces, quotes, `/`, `@`) never reaches the document.
-fn authority(host: Option<&str>, listen: &ListenConfig) -> String {
+pub(crate) fn authority(host: Option<&str>, listen: &ListenConfig) -> String {
     if let Some(h) = host.filter(|h| valid_authority(h)) {
         return h.to_ascii_lowercase();
     }
@@ -227,7 +228,7 @@ pub(crate) fn valid_authority(h: &str) -> bool {
 }
 
 /// The host part of a valid authority (`[::1]:8080` → `[::1]`, `radio.example:80` → `radio.example`).
-fn host_only(authority: &str) -> &str {
+pub(crate) fn host_only(authority: &str) -> &str {
     if authority.starts_with('[') {
         return authority.find(']').map_or(authority, |i| &authority[..=i]);
     }

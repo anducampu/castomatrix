@@ -1239,6 +1239,9 @@ async fn accept_loop(
         if public {
             ctx.gate.entered();
         }
+        ctx.metrics
+            .connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut place = Place {
             _permit: permit,
             _open: Open::new(&ctx.open_connections),

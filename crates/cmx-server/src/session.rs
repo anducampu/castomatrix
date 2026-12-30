@@ -498,6 +498,7 @@ impl Session {
         writer: &RingWriter,
     ) -> Option<End> {
         self.bytes_in += pending.len() as u64;
+        slot.received(pending.len() as u64);
         let done = match &mut self.body {
             Body::Raw { remaining } => {
                 let take = match remaining {
@@ -985,6 +986,7 @@ fn source_info(headers: &Headers) -> SourceInfo {
         }),
         public: ice_text(headers, &["ice-public", "icy-pub"]).is_some_and(|v| v == "1"),
         bitrate,
+        agent: ice_text(headers, &["user-agent"]),
     }
 }
 
