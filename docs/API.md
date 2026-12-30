@@ -42,6 +42,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | `GET /mounts/{mount}/source` | who is on air, from where, since when | `operator` |
 | `DELETE /mounts/{mount}/source` | ends the source; listeners move to the fallback | `operator` |
 | `GET /mounts/{mount}/listeners` | who listens: address, player, since when | `operator` |
+| `PATCH /mounts/{mount}/listeners` | moves them to another mount, without a new connection | `operator` of both |
 | `DELETE /listeners/{id}` | disconnects a listener | `operator` |
 | `GET /mounts/{mount}/history` | the last titles | none |
 | `POST /mounts/{mount}/metadata` | sets the title | a token or password for titles, also over HTTP |
@@ -58,6 +59,17 @@ Mounts and settings are made in the config file only. The API shows them, and re
 
 **Mount names** are written as they are: `/radio/hi` is `/api/v1/mounts/radio/hi`. A mount whose name ends in `/source`,
 `/listeners` or `/history` needs `/-` after it: `/api/v1/mounts/radio/source/-`. `castomatrix check-config` tells you about those.
+
+## Moving listeners
+
+```console
+$ curl -H "$AUTH" -H 'Content-Type: application/json' -X PATCH -d '{"mount":"/backup"}' \
+    https://stream.example.com/api/v1/mounts/live/listeners
+{"mount":"/live","to":"/backup","moved":412,"stayed":3}
+```
+
+From then on they are listeners of `/backup`, as if they had asked for it: they don't come back by themselves. `stayed` counts those that this can't be done with:
+the other mount has another format, no room, or isn't for them (`allow_cidrs`, `transport`), or they took no audio for two seconds.
 
 ## Titles
 
@@ -134,3 +146,30 @@ $ curl -H "$AUTH" "https://stream.example.com/api/v1/audit?mount=/live&since=202
 - **It can only look.** `{"dry_run": true}` answers with what would change. It doesn't try new listen addresses.
 
 A file with a mistake changes nothing: `400 invalid_config` says what is wrong.
+
+## Icecast's admin endpoints
+
+For tools that were made for Icecast, in the format of Icecast 2.4.4 (XML). For anything new, use the API above.
+
+| Address | What it does | Role |
+| --- | --- | --- |
+| `/admin/stats`, `/admin/stats?mount=/live` | numbers of the server and of each mount on air | `viewer` |
+| `/admin/listmounts` | the mounts on air | `viewer` |
+| `/admin/listclients?mount=/live` | who listens, with IDs | `operator` |
+| `/admin/killclient?mount=/live&id=…` | disconnects a listener | `operator` |
+| `/admin/killsource?mount=/live` | ends the source | `operator` |
+| `/admin/moveclients?mount=/live&destination=/backup` | moves the listeners | `operator` of both |
+| `/admin/metadata?mode=updinfo&mount=/live&song=…` | sets the title | see [Titles](#titles) |
+
+They ask for a user name and password: `admin` with the admin password, or any name with an access token as the password. A token must come over HTTPS, as in the API.
+Without the `admin` role on a `[[listen]]` block they aren't there.
+
+What differs from Icecast:
+
+- **A source password doesn't open them.** On Icecast every DJ can list and disconnect listeners. Use a token with the role `operator` for the mount.
+- **`moveclients` says how many were moved.** `return` is `1` only if nobody stayed; Icecast reports success also when it moved nobody.
+- **Who hears a fallback is listed on the mount they asked for,** not on the fallback.
+- **Errors are XML too,** with the same status as on Icecast (`400` for an unknown mount). An unknown address is `404`.
+- **IDs are large numbers,** up to 2^53, and new ones after a restart.
+- **A request from a page on another web site is refused** (`403`) if it would change something, even if your browser knows the password.
+- Times are UTC, and the server's name in `server_id` is Castomatrix.

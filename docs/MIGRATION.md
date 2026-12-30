@@ -119,5 +119,6 @@ If some players already use port 8080, add a second `[[listen]]` block with it t
 
 - Give weak passwords a new value (`castomatrix hash-password`); the import has listed them.
 - Turn on HTTPS (`docs/DEPLOY.md`, section 9), and separate the encoders' port from the listeners' (section 2).
+- Tools that read or use `/admin/stats`, `listclients` and the like go on working with the admin password; [API.md](API.md#icecasts-admin-endpoints) lists what differs.
 - Watch `/metrics` and the journal for the first days (section 5).
 - Uninstall Icecast when you no longer need the way back.

@@ -255,7 +255,7 @@ A station can move from Icecast to Castomatrix by changing a hostname, without t
 | `/admin/metadata?mode=updinfo` | Same parameters and auth, but accepted on **every** codec, UTF-8 by default, and failures are reported as failures | v0.1 |
 | `/status-json.xsl` | Same JSON shape, generated natively, not by XSLT: no `source` key with 0 sources, an object with 1, an array with 2 or more (observed, 2.4.4). Text is always valid UTF-8 | v0.1 |
 | `HEAD /<mount>` | Same headers as `GET`, no body (Icecast 2.4.4 answers `400`) | v0.1 |
-| `/admin/stats`, `/admin/listclients` (XML) | Compatible subset for existing dashboards | v0.3 |
+| `/admin/stats`, `listmounts`, `listclients`, `killclient`, `killsource`, `moveclients` (XML) | Same elements as 2.4.4, for the admin password or an access token, not for source passwords. `moveclients` reports how many were moved | v0.3 |
 | `<fallback-mount>`, `<fallback-override>` | Mapped to the fallback chain | v0.1 |
 | `<relay>` | Mapped to relay pull | v0.2 |
 | `<master-server>` | The import reports it (`--relay-from` with named mounts replaces it); the edge role | v0.5 |
@@ -272,7 +272,7 @@ The XSL web pages and the XSLT templating engine are not reproduced. A modern ad
 | Built-in TLS | `tls = on/auto`, ACME | v0.2 |
 | Relays, master/slave | Relay pull, edge role | v0.2 |
 | Listener authentication | Tokens, keys, URL auth backend, Basic | v0.3 |
-| Admin endpoints (`stats`, `listclients`, `killsource`, `killclient`, `moveclients`) | Compatible subset plus the REST API | v0.3 |
+| Admin endpoints (`stats`, `listclients`, `killsource`, `killclient`, `moveclients`) | The same endpoints plus the REST API | v0.3 |
 | Its config file | `castomatrix import icecast.xml` | v0.2 |
 | YP directory listing | Off by default | v0.4 |
 | A file as fallback, intro files | File sources | v0.4 |

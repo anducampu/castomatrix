@@ -320,7 +320,7 @@ no login: everybody in that network gets in.
   start of shutdown) on every listener. Use them for load balancers and probes.
 - **Prometheus:** `/metrics` on a `[[listen]]` block with `roles = ["metrics"]`, ideally bound to
   `127.0.0.1` (the example config does this). It covers listeners, egress, distance from live,
-  slow-client skips, source state, relays, refused connections, auth failures, TLS handshakes and when each certificate expires.
+  slow-client skips, source state, relays, bytes received per mount, refused connections, auth failures, TLS handshakes and when each certificate expires.
 - **Status:** `/status-json.xsl` in Icecast's JSON shape for existing dashboards, plus the status
   page at `/`.
 - **Logs:** to the journal (`journalctl -u castomatrix`). `--log-format json` gives one JSON object

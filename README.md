@@ -27,7 +27,7 @@ origin/edge scaling, deep per-mount configuration, and a modern security and ope
   step by step.
 - **Import:** `castomatrix import icecast.xml` writes the config, hashes the passwords and lists what needs a look;
   [`docs/MIGRATION.md`](docs/MIGRATION.md) goes through the move.
-- **Operations:** `/status-json.xsl` in Icecast's shape, a status page, `/healthz` and `/readyz`,
+- **Operations:** a REST API ([`docs/API.md`](docs/API.md)), Icecast's `/admin/` endpoints for existing tools, `/status-json.xsl` in Icecast's shape, a status page, `/healthz` and `/readyz`,
   Prometheus `/metrics`, config reload without dropping listeners, a hardened systemd unit with
   socket activation, real client IPs behind Cloudflare and reverse proxies.
 - **Security:** memory-safe Rust without `unsafe`, passwords as Argon2id hashes or from the environment, weak ones
