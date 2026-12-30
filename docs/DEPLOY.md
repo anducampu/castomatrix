@@ -279,13 +279,47 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 ```
 
+### Floods and unwanted listeners
+
+One address may have **500 connections open**, and once it has opened that many, **50 new ones a second**. So a single computer can't take all places, and
+500 people behind one address still get in, also when all come back at once after a network failure. IPv6 counts per `/64`, and a `/48` gets four times as much.
+
+- **Behind a proxy on another machine or in a container, set `trusted_proxies`** (sections 6 and 7). Otherwise all listeners come from the proxy's address and
+  the 501st is refused. The log then says: "this address sends X-Forwarded-For". A proxy on the same machine that connects through `127.0.0.1` isn't counted.
+- **More than 500 listeners behind one address** (a large company, a venue, a whole mobile network): put it into `limits.no_ip_limits`, or raise
+  `max_connections_per_ip`. Your own relays and monitoring belong into `no_ip_limits` too.
+- **Encoders have a count of their own** if they have a `[[listen]]` block without the role `listeners`, as in section 2.
+- **Who is refused gets no answer,** which costs the server next to nothing: 8,600 connections a second from one address took 18% of a core. A client of a trusted proxy gets `429`.
+- **To see it:** `castomatrix_connections_refused_total` by reason, and at most one line a minute in the journal with the address that was refused most.
+
+During an attack:
+
+1. The journal names the address: `sudo journalctl -u castomatrix | grep 'connections refused'`.
+2. Put it, or its network, into `limits.deny_cidrs` or into the file of `deny_cidrs_file` (one per line, `#` for comments), and `sudo systemctl reload castomatrix`.
+   This is for new connections; `DELETE /api/v1/listeners/{id}` ends one that is open ([API.md](API.md)).
+3. If many addresses connect at once, `max_new_connections = 500` keeps the server usable: whatever comes faster waits in the kernel's queue. After a restart real listeners wait too, so
+   take it out again.
+4. A flood that fills the line itself can only be stopped before the server: by the provider, or by Cloudflare (section 6).
+
+**A mount for some networks only,** or for all but some:
+
+```toml
+[[mount]]
+path = "/studio"
+allow_cidrs = ["192.0.2.0/24", "2001:db8:1::/48"]   # deny_cidrs: these may not, also if allow_cidrs has them
+```
+
+This is about listening, now-playing data and the title history; anybody else gets `403`. Encoders have their logins, and `allow_cidrs` of the `[[listen]]` block.
+What counts is the mount a listener asked for: `/live` with `/studio` as its fallback plays `/studio` to everybody. The mount still appears in `/status-json.xsl`. An address is
+no login: everybody in that network gets in.
+
 ## 5. Monitoring
 
 - **Health:** `/healthz` (the process is alive) and `/readyz` (`503` while starting and from the
   start of shutdown) on every listener. Use them for load balancers and probes.
 - **Prometheus:** `/metrics` on a `[[listen]]` block with `roles = ["metrics"]`, ideally bound to
   `127.0.0.1` (the example config does this). It covers listeners, egress, distance from live,
-  slow-client skips, source state, relays, auth failures, TLS handshakes and when each certificate expires.
+  slow-client skips, source state, relays, refused connections, auth failures, TLS handshakes and when each certificate expires.
 - **Status:** `/status-json.xsl` in Icecast's JSON shape for existing dashboards, plus the status
   page at `/`.
 - **Logs:** to the journal (`journalctl -u castomatrix`). `--log-format json` gives one JSON object
@@ -585,6 +619,7 @@ curl -s http://localhost:8000/status-json.xsl |
 
 - **Mounts must be named here.** Icecast opens any mount an encoder asks for, so many files list none. `--status` adds those on air at the moment,
   `--mount /live` (as often as needed) any other.
+- **`deny-ip`** becomes `limits.deny_cidrs_file`, with the same file. It has to be there, or the server doesn't start, and a change in it counts after a reload, not by itself. `allow-ip` isn't converted.
 - **Mounts with a listener login are left out,** as this version can't ask for it: they would be open to everybody.
 - **Encoders keep their settings** (user `source`, same password), unless the report names them. A well-known default such as `hackme` isn't
   kept: a new password is made and shown once.
@@ -600,7 +635,8 @@ curl -s http://localhost:8000/status-json.xsl |
 - Sources and admin on their own `[[listen]]` block, limited to known addresses (`allow_cidrs`) if
   you can, and never through a CDN.
 - `/metrics` bound to `127.0.0.1`.
-- Every mount is open to all listeners until v0.3. Don't put a private stream on a public address.
+- Behind a proxy: `trusted_proxies`, so that the limits per address are about listeners (section 4).
+- Every mount is open to all listeners until v0.3, unless it has `allow_cidrs`. Don't put a private stream on a public address.
 - Relays with a login: `https://` only (section 10).
 - Wrong logins lock the client IP out: 5 within 10 minutes, by default (`[limits]`).
 - `systemd-analyze security castomatrix.service` shows what the hardened unit restricts.

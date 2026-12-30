@@ -327,10 +327,15 @@ The defaults are safe. An operator has to opt out of security, never opt in.
 
 **Abuse resistance**
 
-- Limits per IP and globally: connections, new connections per second, listeners per mount.
+- **Limits per IP and globally:** connections, new connections per second, listeners per mount.
+  - One IP: 500 open connections (`max_connections_per_ip`); once it has opened that many, 50 a second (`max_new_connections_per_ip`). IPv6 per `/64`, and four times that per `/48`.
+  - Counted apart on `[[listen]]` blocks without the `listeners` role. Not counted: loopback, Unix sockets, `no_ip_limits`, trusted proxies (their clients are).
+  - Beyond that, a direct connection is closed before TLS, without an answer; a trusted proxy's client gets `429`. Neither is logged one by one.
+  - Everybody together: `max_new_connections` per second (off by default) makes connections wait in the kernel's queue, and refuses none.
 - Slowloris protection: header and first-byte timeouts.
 - Bounded per-connection buffers. A `max_listeners` cap stops overload before the network saturates.
-- Optional allow and deny lists (CIDR) and GeoIP rules per mount.
+- **Address lists (CIDR).** `limits.deny_cidrs` and `deny_cidrs_file` for every port, for new connections. `allow_cidrs` and `deny_cidrs` per mount, for its listeners, metadata channels
+  and history: deny wins, `403`, and the mount that was asked for counts. GeoIP rules later.
 
 ## Listener authentication and premium streams
 
@@ -677,7 +682,7 @@ Castomatrix is written in Rust. It has no garbage-collection pauses, has compile
 | Listener tokens (JWT, EdDSA/ES256 only) | `jsonwebtoken` | MIT |
 | HMAC and SHA-2 (webhook signatures, key hashes) | `hmac`, `sha2` | MIT / Apache-2.0 |
 | Embedded state (keys, revocations, sessions; v0.3) | `redb` | MIT / Apache-2.0 |
-| Rate limiting | `governor` | MIT |
+| Rate limiting | own code (`cmx-server`, `gate.rs`): open connections and rate in one entry per address, in a table that open connections bound | |
 | Metrics, logs | `metrics` + Prometheus exporter, `tracing` | MIT |
 | Admin UI | TypeScript SPA embedded in the binary | MIT |
 

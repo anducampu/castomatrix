@@ -26,7 +26,7 @@ sudo castomatrix import /etc/icecast2/icecast.xml --status status.json --out fin
 Add a mount that isn't on air now with `--mount /name`, to both commands.
 If the commands show a new password, because the old one was a well-known default, note the one of the **first** command.
 
-**On a new server,** copy `icecast.xml` and `status.json` there, and give `--relay-from` the old server's **IP address**, not its name: the name will
+**On a new server,** copy `icecast.xml`, the file of its `deny-ip` if it has one, and `status.json` there, and give `--relay-from` the old server's **IP address**, not its name: the name will
 point to the new server later, and the relay would then play itself.
 
 ## 2. Run both side by side
