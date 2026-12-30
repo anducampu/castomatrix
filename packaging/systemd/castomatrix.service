@@ -37,7 +37,8 @@ DynamicUser=yes
 ConfigurationDirectory=castomatrix
 RuntimeDirectory=castomatrix
 RuntimeDirectoryMode=0750
-# /var/lib/castomatrix: access tokens (state.redb); the ACME account, certificate and key ([tls.acme]).
+# /var/lib/castomatrix: access tokens (state.redb); the audit log (audit/); the ACME account,
+# certificate and key ([tls.acme]).
 StateDirectory=castomatrix
 StateDirectoryMode=0700
 UMask=0027

@@ -47,6 +47,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | `POST /mounts/{mount}/metadata` | sets the title | a token or password for titles, also over HTTP |
 | `PATCH`, `DELETE /mounts/{mount}/metadata` | changes some fields of the title, clears it | the same |
 | `GET /certificates` | names, expiry, what is wrong with the files | `admin` |
+| `GET /audit` | who was on air, who changed what, refused logins | `admin` |
 | `GET`, `POST /tokens`; `PATCH`, `DELETE /tokens/{id}` | lists, makes, changes and revokes tokens | `admin` |
 | `POST /reload` | reads the config file again | `admin` |
 
@@ -104,6 +105,25 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listeners/00c1…
 
 `DELETE /mounts/{mount}/source` disconnects whoever is on air. Most encoders connect again by themselves within seconds. To keep one out,
 revoke its token, which also ends it. A relay can't be ended (`409 is_relay`): take it out of the config file.
+
+## Audit log
+
+```console
+$ curl -H "$AUTH" "https://stream.example.com/api/v1/audit?mount=/live&since=2027-01-04&limit=2"
+{"events":[
+  {"v":1,"at":"2027-01-04T21:40:17.020Z","event":"source_disconnected","mount":"/live","by":{"kind":"token","id":"7KQ2M9XA","name":"DJ Ana"},
+   "address":"203.0.113.7","reason":"ended","duration_ms":6135000,"bytes":98160000,"codec":"mp3"},
+  {"v":1,"at":"2027-01-04T21:40:17.010Z","event":"source_ended","mount":"/live","by":{"kind":"token","id":"77XY0P3B","name":"Studio"},
+   "address":"198.51.100.4","source":{"kind":"token","id":"7KQ2M9XA","name":"DJ Ana"}}],
+ "next":"2027-01-04_52113","unreadable":0}
+```
+
+- **Newest first.** `since` and `until` take a day or a time in UTC (`2027-01-04T19:58:02Z`). `mount`, `token` (an ID) and `event` narrow it down.
+- **Pages:** 100 at a time, at most 1000. While `next` isn't `null` there may be more: send it as `cursor`, with the other parameters as before. A page can have fewer events than
+  `limit`, or none, and still a `next`: the server stops looking after two seconds.
+- **Every event and field** is in [`schema/audit-v1.json`](schema/audit-v1.json). There will be more, so ignore those you don't know.
+- **Refused logins and plain uses of a token are counted.** Their line comes at the end of the minute or hour, not at once ([DEPLOY.md](DEPLOY.md#audit-log-who-did-what)).
+- **One request at a time:** a second one meanwhile gets `503 busy`. Nothing can be deleted through the API.
 
 ## Reloading
 

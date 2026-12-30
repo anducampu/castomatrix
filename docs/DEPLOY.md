@@ -171,6 +171,37 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 - **The command** talks to the running server through `/run/castomatrix/control.sock` (`control_socket`), which answers
   only root and the service's own user. Two servers on one machine each need a `state_dir` and a `control_socket`.
 
+### Audit log: who did what
+
+Who was on air on Monday evening, who ended the show, from where was this token used? The server writes that down in files of its own, apart from the
+journal:
+
+```console
+$ sudo castomatrix audit --since 7d --mount /live
+TIME (UTC)           EVENT                MOUNT  BY                       ADDRESS       DETAILS
+2027-01-04 19:58:02  source connected     /live  token 7KQ2M9XA "DJ Ana"  203.0.113.7   priority 60
+2027-01-04 21:40:17  source ended         /live  token 77XY0P3B "Studio"  198.51.100.4  token 7KQ2M9XA "DJ Ana"
+2027-01-04 21:40:17  source disconnected  /live  token 7KQ2M9XA "DJ Ana"  203.0.113.7   ended, after 1h 42m, 98160000 bytes, mp3
+2027-01-04 22:03:51  login refused        /live                           192.0.2.50    wrong password, 14 times since 22:03:02
+```
+
+`--token`, `--event` and `--until` narrow it down, `--limit` shows more than 100 lines, `--json` is for programs. An `admin` token gets the same through the
+[REST API](API.md#audit-log).
+
+- **What is in it:** sources that connect, disconnect, replace another one or find the mount in use; relays that start or stop; tokens made, changed and revoked; copies of
+  the state file; sources and listeners that somebody ended; reloads with each changed setting; new certificates; the server's start and stop; refused logins and lockouts.
+- **What is not:** passwords, tokens (only their public ID and name), the user names sent with a login, listeners who come and go, and titles.
+- **Counted, not listed one by one:** refused logins, in one line per address, mount and reason each minute, at most 100 a minute and one for all the others; and uses of a token
+  that change nothing, such as a dashboard's, in one line per token, address and kind each hour. An encoder that keeps trying while the mount is in use is one line at once, and a count each hour.
+- **Where:** `/var/lib/castomatrix/audit/2027-01-04.jsonl` (in `state_dir`), one file per day in UTC, one JSON object per line
+  ([format](schema/audit-v1.json)), only for the service's own user. A large day has several files.
+- **How long:** 90 days, at most 100 MB; the oldest go first. `[audit] keep_days` and `max_size` change that, on a reload too.
+- **Addresses are personal data** in the EU and elsewhere. Say in your privacy notice that you keep them and for how long, or keep less: `addresses = "short"` writes only the network
+  (`203.0.113.0/24`), `"off"` none. What is already written stays as it is. `enabled = false` turns the log off; that it was turned off is its last line.
+- **A full or slow disk** never stops the stream or a change: the lines are lost, the next one says how many (`lines_lost`), and so do the journal and
+  `castomatrix_audit_lost_total`. If the server is killed or the power fails, what was being counted is lost: up to a minute of refused logins and an hour of token uses. The other lines are on the disk almost at once.
+- **It is no proof:** whoever is root here can change the files. If you need that, let a log collector send the lines to another machine as they come.
+
 ### Who may take over a mount
 
 By default a mount takes one source, and the next one is refused until the first leaves. With `takeover` a new source

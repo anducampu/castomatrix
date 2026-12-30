@@ -26,6 +26,14 @@ location = "Earth"                    # public: "location" in /status-json.xsl
 # everything else. Raise it only if these are busy.
 #   workers = 2
 
+# The audit log: who was on air, who changed what, which logins were refused. In state_dir, for
+# `castomatrix audit` (docs/DEPLOY.md). It has addresses, which are personal data. The defaults:
+#   [audit]
+#   enabled = true
+#   keep_days = 90
+#   max_size = "100MB"
+#   addresses = "full"                  # "short": only the network; "off": none
+
 # Listeners (audio, metadata, status page). 8080 is one of the ports Cloudflare proxies;
 # Icecast's usual 8000 is not.
 [[listen]]

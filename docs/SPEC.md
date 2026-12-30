@@ -307,7 +307,12 @@ The defaults are safe. An operator has to opt out of security, never opt in.
 - Hashes are checked off the streaming threads, one at a time, with a bounded queue.
 - Admin UI: session cookies (`Secure`, `HttpOnly`, `SameSite=Strict`), TOTP and WebAuthn 2FA, login rate limiting.
 - **Private or paid streams:** see "Listener authentication and premium streams".
-- An audit log records every admin action, token use and source connect/disconnect.
+- **Audit log.** Records every admin action, token use, refused login and source connect/disconnect, apart from the server's log (`schema/audit-v1.json`):
+  - JSON lines in `<state_dir>/audit/`, a file per day (UTC), mode 0600; kept for `audit.keep_days` (90) and up to `audit.max_size` (100 MB). On wherever there is a state directory.
+  - Never passwords, tokens or sent user names. Addresses in full, as networks, or not at all (`audit.addresses`).
+  - What can come often is counted: uses of a token per hour, refused logins per minute and at most 100 lines of them. So nobody without a login can fill the disk.
+  - A bounded queue to one writing thread: a full or hanging disk never holds up a source, a listener or a change. Lost lines are counted, and the log says so itself.
+  - Only admins read it, and nobody can delete lines before their time. It is no proof against root on the same machine.
 
 **Transport**
 
@@ -616,6 +621,7 @@ Everything an operator does in the UI is also possible through the API and confi
   - The config file stays the only place where mounts and settings are made: the API shows mounts, and reloads the file.
   - Listener addresses are personal data: only operators and admins get them, and they are not in the log.
   - A reload through the API refuses to disconnect anybody unless told to (`allow_drops`), and can only show the changes (`dry_run`).
+  - `GET /audit` answers from the audit log, the newest first, with filters and pages.
   - How to use it: [`API.md`](API.md).
 - **Metrics:** Prometheus at `/metrics`, covering listeners per mount and rendition, relays, egress bytes, source bitrate and drops, buffer lag, slow-client skips, TLS handshakes, certificate expiry and auth failures. A Grafana dashboard ships in the repo.
 - **Logs:** structured JSON via `tracing`, with access logs in combined format optional for existing log tooling. OpenTelemetry tracing is optional.
@@ -675,7 +681,7 @@ Castomatrix is written in Rust. It has no garbage-collection pauses, has compile
 | Metrics, logs | `metrics` + Prometheus exporter, `tracing` | MIT |
 | Admin UI | TypeScript SPA embedded in the binary | MIT |
 
-The workspace is split into crates so each part can be tested, fuzzed and reused on its own: `cmx-core` (mounts, ring buffer, config, path rules), `cmx-icy` (ICY and the HTTP/1.x request parser), `cmx-codec` (MP3/ADTS/FLAC frame splitting, chunking), `cmx-server` (listeners, limits, routing, handlers), `cmx-ogg` (from v0.1: page parsing, header capture, chaining), `cmx-hls`, `cmx-webrtc`, `cmx-transcode`, `cmx-meta`, `cmx-auth`, `cmx-api`, `cmx-cli`.
+The workspace is split into crates so each part can be tested, fuzzed and reused on its own: `cmx-core` (mounts, ring buffer, config, path rules), `cmx-icy` (ICY and the HTTP/1.x request parser), `cmx-codec` (MP3/ADTS/FLAC frame splitting, chunking), `cmx-server` (listeners, limits, routing, handlers), `cmx-ogg` (from v0.1: page parsing, header capture, chaining), `cmx-hls`, `cmx-webrtc`, `cmx-transcode`, `cmx-meta`, `cmx-auth`, `cmx-audit`, `cmx-api`, `cmx-cli`.
 
 ## v1 scope and roadmap
 
