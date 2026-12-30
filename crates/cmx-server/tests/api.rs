@@ -43,6 +43,8 @@ async fn start(test: &str, more: &str) -> Srv {
     let dir = std::env::temp_dir().join(format!("cmx-api-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
+    // A token that may not set titles counts as a failed login there.
+    let failures = if test == "roles" { 100 } else { 5 };
     let config = format!(
         r#"
 {more}
@@ -51,7 +53,7 @@ name = "Test FM"
 state_dir = {dir:?}
 control_socket = {:?}
 [limits]
-auth_max_failures = 5
+auth_max_failures = {failures}
 [defaults.mount]
 metadata_rate_limit = "0s"
 [[listen]]

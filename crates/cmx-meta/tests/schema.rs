@@ -183,6 +183,7 @@ fn the_post_schema_and_the_parser_agree() {
         json!({"title": "x", "artwork_url": "javascript:alert(1)"}),
         json!({"title": "x", "tags": {"a=b": "v"}}),
         json!({"title": "x", "tags": {"DJ": 1}}),
+        json!({"title": "x", "tags": {"DJ": null}}),
         json!({"title": "x", "tags": many_tags}),
         json!(["x"]),
     ];
@@ -190,6 +191,39 @@ fn the_post_schema_and_the_parser_agree() {
         let by_schema = schemas.validate(&case, idx).is_ok();
         let by_parser = cmx_meta::json::PostV1::parse(case.to_string().as_bytes()).is_ok();
         assert_eq!(by_schema, by_parser, "{case}");
+    }
+}
+
+#[test]
+fn the_patch_schema_and_the_parser_agree() {
+    let schema = include_str!("../../../docs/schema/metadata-patch-v1.json");
+    let mut schemas = Schemas::new();
+    let mut c = Compiler::new();
+    c.add_resource("patch.json", serde_json::from_str(schema).unwrap())
+        .unwrap();
+    let idx = c.compile("patch.json", &mut schemas).unwrap();
+    let many_tags: serde_json::Map<String, Value> =
+        (0..33).map(|i| (format!("T{i}"), json!("v"))).collect();
+    for (case, good) in [
+        (json!({}), true),
+        (json!({"title": "x", "artist": null, "album": ""}), true),
+        (json!({"stream_title": null, "duration_ms": null}), true),
+        (json!({"artwork_url": null, "tags": null}), true),
+        (json!({"artwork_url": "/a.jpg", "duration_ms": 5}), true),
+        (json!({"tags": {"DJ": null, "ISRC": "X"}}), true),
+        (json!({"delay_ms": 5}), false),
+        (json!({"title": 1}), false),
+        (json!({"title": "x".repeat(513)}), false),
+        (json!({"duration_ms": -1}), false),
+        (json!({"artwork_url": "http://a.example/x"}), false),
+        (json!({"tags": {"a=b": null}}), false),
+        (json!({"tags": {"DJ": 1}}), false),
+        (json!({"tags": many_tags}), false),
+        (json!(["x"]), false),
+    ] {
+        let by_schema = schemas.validate(&case, idx).is_ok();
+        let by_parser = cmx_meta::json::PatchV1::parse(case.to_string().as_bytes()).is_ok();
+        assert_eq!((by_schema, by_parser), (good, good), "{case}");
     }
 }
 

@@ -571,6 +571,128 @@
             "$ref": "#/components/responses/Unavailable"
           }
         }
+      },
+      "patch": {
+        "operationId": "patchMetadata",
+        "summary": "Change some fields of the current title",
+        "tags": [
+          "metadata"
+        ],
+        "description": "Whoever set it. Titles in the stream go on, and a scheduled title still comes. If nothing changes, seq is that of the current title.",
+        "x-role": "metadata",
+        "security": [
+          {
+            "token": []
+          },
+          {
+            "password": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ifMatch"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetadataPatch"
+              }
+            },
+            "application/merge-patch+json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetadataPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "It is changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataApplied"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/Changed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "clearMetadata",
+        "summary": "Clear the title",
+        "tags": [
+          "metadata"
+        ],
+        "description": "Also drops a scheduled title. The next title from anywhere shows as usual. If there is no title, seq is the current one.",
+        "x-role": "metadata",
+        "security": [
+          {
+            "token": []
+          },
+          {
+            "password": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ifMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "There is no title now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetadataApplied"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/Changed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
       }
     },
     "/tokens": {
@@ -777,6 +899,15 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9._~/-]+$"
         }
+      },
+      "ifMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "required": false,
+        "description": "The seq of the title that is meant, in quotes: \"1767090000042\", as in the ETag of /{mount}/metadata.json. If another one is current by now, nothing is changed and the answer is 412.",
+        "schema": {
+          "type": "string"
+        }
       }
     },
     "responses": {
@@ -849,6 +980,16 @@
       },
       "Unavailable": {
         "description": "Access tokens cannot be checked, or too many logins are waiting."
+      },
+      "Changed": {
+        "description": "The current title is another one than If-Match says.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -1745,6 +1886,69 @@
             "minimum": 0,
             "description": "Apply it this many milliseconds later.",
             "maximum": 60000
+          }
+        },
+        "additionalProperties": false
+      },
+      "MetadataPatch": {
+        "type": "object",
+        "description": "Changes to the current title, a JSON merge patch (RFC 7396): what isn't there stays, null removes it, tags are merged one by one. The complete rules: docs/schema/metadata-patch-v1.json.",
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "artist": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "album": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "stream_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          },
+          "artwork_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2048
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "tags": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "maxProperties": 32,
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            }
           }
         },
         "additionalProperties": false

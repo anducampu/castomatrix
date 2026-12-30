@@ -107,7 +107,7 @@ pub struct PostV1 {
     pub stream_title: Option<String>,
     pub artwork_url: Option<String>,
     pub duration_ms: Option<u64>,
-    pub tags: Option<BTreeMap<String, String>>,
+    pub tags: Option<BTreeMap<String, Option<String>>>,
     pub delay_ms: Option<u64>,
 }
 
@@ -123,50 +123,19 @@ pub enum PostError {
 impl PostV1 {
     /// Parses and checks a body. On success: the metadata (origin `api`) and the delay.
     pub fn parse(body: &[u8]) -> Result<(Metadata, u64), PostError> {
-        // serde also accepts a struct as a JSON array of its fields; only objects are valid.
-        if body.trim_ascii_start().starts_with(b"[") {
-            return Err(PostError::Field(
-                "the body must be a JSON object".to_owned(),
-            ));
-        }
-        let post: Self = serde_json::from_slice(body).map_err(|e| match e.classify() {
-            serde_json::error::Category::Data => PostError::Field(e.to_string()),
-            _ => PostError::Json(e.to_string()),
-        })?;
+        let post: Self = object(body)?;
         post.check()
     }
 
     fn check(self) -> Result<(Metadata, u64), PostError> {
-        let field = |name: &str, msg: &str| PostError::Field(format!("{name}: {msg}"));
-        let text = |name: &str, v: Option<String>| -> Result<Option<String>, PostError> {
-            let Some(v) = v else { return Ok(None) };
-            if v.chars().count() > MAX_FIELD_CHARS {
-                return Err(field(
-                    name,
-                    &format!("longer than {MAX_FIELD_CHARS} characters"),
-                ));
-            }
-            let v = sanitize(&v);
-            Ok((!v.is_empty()).then_some(v))
-        };
         let title = text("title", self.title)?;
         let artist = text("artist", self.artist)?;
         let album = text("album", self.album)?;
         let stream_title = text("stream_title", self.stream_title)?;
         if title.is_none() && artist.is_none() && stream_title.is_none() {
-            return Err(PostError::Field(
-                "one of title, artist or stream_title is required".to_owned(),
-            ));
+            return Err(no_title());
         }
-        let artwork_url = match self.artwork_url {
-            Some(u) if !artwork_url_ok(&u) => {
-                return Err(field(
-                    "artwork_url",
-                    "must be an https: URL or a path on this server (/...)",
-                ));
-            }
-            u => u.filter(|u| !u.is_empty()),
-        };
+        let artwork_url = artwork_url(self.artwork_url)?;
         let delay = self.delay_ms.unwrap_or(0);
         if delay > MAX_DELAY_MS {
             return Err(field(
@@ -174,26 +143,7 @@ impl PostV1 {
                 &format!("must be at most {MAX_DELAY_MS}"),
             ));
         }
-        let mut tags = BTreeMap::new();
-        let given = self.tags.unwrap_or_default();
-        if given.len() > MAX_TAGS {
-            return Err(field("tags", &format!("at most {MAX_TAGS} tags")));
-        }
-        for (k, v) in given {
-            let name_ok = !k.is_empty()
-                && k.len() <= MAX_TAG_NAME
-                && k.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
-            if !name_ok {
-                return Err(field(
-                    "tags",
-                    &format!("names are 1-{MAX_TAG_NAME} characters of A-Z, a-z, 0-9, _ - ."),
-                ));
-            }
-            if let Some(v) = text("tags", Some(v))? {
-                tags.insert(k, v);
-            }
-        }
+        let given = tags(self.tags.unwrap_or_default())?;
         Ok((
             Metadata {
                 seq: 0,
@@ -203,12 +153,176 @@ impl PostV1 {
                 album,
                 artwork_url,
                 duration_ms: self.duration_ms,
-                tags,
+                tags: given
+                    .into_iter()
+                    .filter_map(|(k, v)| Some((k, v?)))
+                    .collect(),
                 origin: Origin::Api,
             },
             delay,
         ))
     }
+}
+
+/// The body of `PATCH /api/v1/mounts/{mount}/metadata`, a JSON merge patch (RFC 7396): a field
+/// that isn't there stays, `null` (or an empty text) removes it, tags are merged one by one.
+/// Schema `docs/schema/metadata-patch-v1.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PatchV1 {
+    #[serde(deserialize_with = "given")]
+    title: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    artist: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    album: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    stream_title: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    artwork_url: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    duration_ms: Option<Option<u64>>,
+    #[serde(deserialize_with = "given")]
+    tags: Option<Option<BTreeMap<String, Option<String>>>>,
+}
+
+/// Tells `null` (`Some(None)`) from a field that isn't there (`None`).
+fn given<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(d).map(Some)
+}
+
+impl PatchV1 {
+    /// Parses and checks a body.
+    pub fn parse(body: &[u8]) -> Result<Self, PostError> {
+        let raw: Self = object(body)?;
+        let checked = |name, v: Option<Option<String>>| v.map(|v| text(name, v)).transpose();
+        Ok(Self {
+            title: checked("title", raw.title)?,
+            artist: checked("artist", raw.artist)?,
+            album: checked("album", raw.album)?,
+            stream_title: checked("stream_title", raw.stream_title)?,
+            artwork_url: raw.artwork_url.map(artwork_url).transpose()?,
+            duration_ms: raw.duration_ms,
+            tags: match raw.tags {
+                Some(Some(t)) => Some(Some(tags(t)?)),
+                other => other,
+            },
+        })
+    }
+
+    /// `old` with the changes, or why that can't be. `old.seq` and `old.origin` stay.
+    pub fn apply(&self, old: &Metadata) -> Result<Metadata, PostError> {
+        let mut new = old.clone();
+        for (change, to) in [
+            (&self.title, &mut new.title),
+            (&self.artist, &mut new.artist),
+            (&self.album, &mut new.album),
+            (&self.artwork_url, &mut new.artwork_url),
+        ] {
+            if let Some(v) = change {
+                to.clone_from(v);
+            }
+        }
+        if let Some(v) = &self.stream_title {
+            new.stream_title.clone_from(v);
+        } else if (&new.title, &new.artist) != (&old.title, &old.artist) {
+            // It was made for the title before, and would be shown instead of the new one.
+            new.stream_title = None;
+        }
+        if let Some(v) = self.duration_ms {
+            new.duration_ms = v;
+        }
+        match &self.tags {
+            None => {}
+            Some(None) => new.tags.clear(),
+            Some(Some(tags)) => {
+                for (k, v) in tags {
+                    match v {
+                        Some(v) => new.tags.insert(k.clone(), v.clone()),
+                        None => new.tags.remove(k),
+                    };
+                }
+                if new.tags.len() > MAX_TAGS {
+                    let why = format!("at most {MAX_TAGS} tags, with those already there");
+                    return Err(field("tags", &why));
+                }
+            }
+        }
+        if new.display_title().is_empty() {
+            return Err(no_title());
+        }
+        Ok(new)
+    }
+}
+
+/// A JSON object as `T`.
+fn object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, PostError> {
+    // serde also accepts a struct as a JSON array of its fields; only objects are valid.
+    if body.trim_ascii_start().starts_with(b"[") {
+        return Err(PostError::Field(
+            "the body must be a JSON object".to_owned(),
+        ));
+    }
+    serde_json::from_slice(body).map_err(|e| match e.classify() {
+        serde_json::error::Category::Data => PostError::Field(e.to_string()),
+        _ => PostError::Json(e.to_string()),
+    })
+}
+
+fn field(name: &str, msg: &str) -> PostError {
+    PostError::Field(format!("{name}: {msg}"))
+}
+
+fn no_title() -> PostError {
+    PostError::Field("one of title, artist or stream_title is required".to_owned())
+}
+
+/// A text that isn't too long, sanitised; an empty one counts as absent.
+fn text(name: &str, v: Option<String>) -> Result<Option<String>, PostError> {
+    let Some(v) = v else { return Ok(None) };
+    if v.chars().count() > MAX_FIELD_CHARS {
+        let why = format!("longer than {MAX_FIELD_CHARS} characters");
+        return Err(field(name, &why));
+    }
+    let v = sanitize(&v);
+    Ok((!v.is_empty()).then_some(v))
+}
+
+fn artwork_url(v: Option<String>) -> Result<Option<String>, PostError> {
+    if v.as_deref().is_some_and(|u| !artwork_url_ok(u)) {
+        let why = "must be an https: URL or a path on this server (/...)";
+        return Err(field("artwork_url", why));
+    }
+    Ok(v.filter(|u| !u.is_empty()))
+}
+
+/// Tags with good names, their values as [`text`].
+fn tags(
+    given: BTreeMap<String, Option<String>>,
+) -> Result<BTreeMap<String, Option<String>>, PostError> {
+    if given.len() > MAX_TAGS {
+        return Err(field("tags", &format!("at most {MAX_TAGS} tags")));
+    }
+    let name_ok = |k: &str| {
+        !k.is_empty()
+            && k.len() <= MAX_TAG_NAME
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    };
+    given
+        .into_iter()
+        .map(|(k, v)| {
+            if !name_ok(&k) {
+                let why = format!("names are 1-{MAX_TAG_NAME} characters of A-Z, a-z, 0-9, _ - .");
+                return Err(field("tags", &why));
+            }
+            Ok((k, text("tags", v)?))
+        })
+        .collect()
 }
 
 /// `https://host...` or `/path` (not `//host`, which is another site), printable ASCII only
@@ -388,5 +502,83 @@ mod tests {
         .unwrap();
         assert_eq!((m.artist, m.album, m.artwork_url), (None, None, None));
         assert!(m.tags.is_empty());
+    }
+
+    fn patched(old: &Metadata, body: &str) -> Result<Metadata, PostError> {
+        PatchV1::parse(body.as_bytes())?.apply(old)
+    }
+
+    #[test]
+    fn a_patch_changes_only_what_it_names() {
+        let old = full();
+        let m = patched(
+            &old,
+            r#"{"artwork_url": "/new.jpg", "tags": {"ISRC": "X"}}"#,
+        )
+        .unwrap();
+        let mut expected = old.clone();
+        expected.artwork_url = Some("/new.jpg".into());
+        expected.tags.insert("ISRC".into(), "X".into());
+        assert_eq!(m, expected);
+
+        let m = patched(
+            &old,
+            r#"{"album": null, "artist": "", "duration_ms": null, "artwork_url": null, "tags": {"DJ": null}}"#,
+        )
+        .unwrap();
+        assert_eq!((m.artist, m.album, m.artwork_url), (None, None, None));
+        assert_eq!((m.duration_ms, m.tags.len()), (None, 0));
+        assert_eq!(m.title.as_deref(), Some("Song"));
+        assert!(patched(&old, r#"{"tags": null}"#).unwrap().tags.is_empty());
+        for nothing in ["{}", r#"{"title": " Song "}"#, r#"{"tags": {"X": null}}"#] {
+            assert_eq!(patched(&old, nothing).unwrap(), old, "{nothing}");
+        }
+    }
+
+    #[test]
+    fn a_patched_title_is_not_hidden_by_an_old_stream_title() {
+        let old = Metadata {
+            stream_title: Some("Artist - Song (live)".into()),
+            ..full()
+        };
+        let shown = |body| patched(&old, body).unwrap().display_title();
+        assert_eq!(shown(r#"{"title": "Other"}"#), "Artist - Other");
+        assert_eq!(shown(r#"{"album": "Other"}"#), "Artist - Song (live)");
+        assert_eq!(shown(r#"{"title": "Song"}"#), "Artist - Song (live)");
+        assert_eq!(shown(r#"{"title": "Other", "stream_title": "S"}"#), "S");
+        assert_eq!(shown(r#"{"stream_title": null}"#), "Artist - Song");
+    }
+
+    #[test]
+    fn a_bad_patch_is_refused() {
+        for (bad, needle) in [
+            (r#"{"title": null, "artist": null}"#, "is required"),
+            (r#"{"delay_ms": 5}"#, "delay_ms"),
+            (r#"{"seq": 5}"#, "seq"),
+            (r#"{"title": 5}"#, "invalid type"),
+            (r#"{"duration_ms": "5"}"#, "invalid type"),
+            (r#"{"title": "x", "title": "y"}"#, "duplicate field"),
+            (r#"{"artwork_url": "http://a.example/x"}"#, "artwork_url"),
+            (r#"{"tags": {"a=b": null}}"#, "tags"),
+            (r#"{"tags": ["a"]}"#, "invalid type"),
+            ("[]", "JSON object"),
+            ("null", "invalid type"),
+        ] {
+            match patched(&full(), bad) {
+                Err(PostError::Field(d)) => assert!(d.contains(needle), "{bad}: {d}"),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        assert!(matches!(patched(&full(), "{"), Err(PostError::Json(_))));
+        assert!(patched(&Metadata::default(), r#"{"album": "A"}"#).is_err());
+        let many = |n: usize| {
+            let tags: Vec<String> = (0..n).map(|i| format!(r#""T{i}": "v""#)).collect();
+            format!(r#"{{"tags": {{{}}}}}"#, tags.join(","))
+        };
+        assert!(patched(&full(), &many(MAX_TAGS - 1)).is_ok());
+        assert!(
+            patched(&full(), &many(MAX_TAGS)).is_err(),
+            "one was there already"
+        );
     }
 }

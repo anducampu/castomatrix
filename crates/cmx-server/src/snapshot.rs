@@ -70,8 +70,9 @@ fn respond(
     out.into_bytes()
 }
 
-/// `If-None-Match` (a `*` or a list of entity tags) holds `etag`. Weak comparison.
-fn matches(header: &str, etag: &str) -> bool {
+/// `If-None-Match` or `If-Match` (a `*` or a list of entity tags) holds `etag`. Weak comparison,
+/// also for `If-Match`: a proxy that compresses makes tags weak, and the `seq` is the same.
+pub(crate) fn matches(header: &str, etag: &str) -> bool {
     header
         .split(',')
         .map(str::trim)

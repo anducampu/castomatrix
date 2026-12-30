@@ -89,6 +89,21 @@ impl Metadata {
         }
     }
 
+    /// True if it says nothing, as after a title was cleared.
+    pub fn is_empty(&self) -> bool {
+        let nothing = Self {
+            seq: self.seq,
+            origin: self.origin,
+            ..Self::default()
+        };
+        *self == nothing
+    }
+
+    /// What tells one title from the next: the display title and the album.
+    pub fn names(&self) -> (String, Option<String>) {
+        (self.display_title(), self.album.clone())
+    }
+
     /// The `Artist - Title` display string used by ICY `StreamTitle`: `stream_title` if set,
     /// else built from `artist` and `title`.
     pub fn display_title(&self) -> String {

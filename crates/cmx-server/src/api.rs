@@ -149,7 +149,7 @@ where
         Need::Nothing => return public(head, &endpoint, ctx),
         Need::Titles => {
             return match endpoint.mount().and_then(|m| ctx.mounts.get(m)) {
-                Some(m) => metadata::post_metadata(stream, peer, head, body, &m, ctx).await,
+                Some(m) => metadata::change_metadata(stream, peer, head, body, &m, ctx).await,
                 None => unknown_mount(head),
             };
         }

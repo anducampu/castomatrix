@@ -370,7 +370,10 @@ async fn honest_errors() {
         b"GET /api/v1/mounts/live/metadata HTTP/1.1\r\n\r\n",
     )
     .await;
-    assert_eq!((r.status, r.header("allow")), (405, Some("POST")));
+    assert_eq!(
+        (r.status, r.header("allow")),
+        (405, Some("POST, PATCH, DELETE"))
+    );
     assert_eq!(
         srv.mounts.current_title("/live"),
         None,
@@ -468,4 +471,165 @@ async fn delay_ms_applies_later_and_the_newest_wins() {
         2,
         "A never applied"
     );
+}
+
+/// `PATCH` or `DELETE` with the metadata password; `more`: header lines.
+async fn change(srv: &Srv, method: &str, mount: &str, more: &str, body: &str) -> Resp {
+    let req = format!(
+        "{method} /api/v1/mounts{mount}/metadata HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {SOURCE_PW}\r\n{more}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    raw(srv.api, req.as_bytes()).await
+}
+
+async fn snapshot(srv: &Srv, mount: &str) -> Value {
+    let req = format!("GET {mount}/metadata.json HTTP/1.1\r\n\r\n");
+    raw(srv.api, req.as_bytes()).await.json()
+}
+
+#[tokio::test]
+async fn a_cover_is_added_to_a_title_from_the_encoder() {
+    let srv = start().await;
+    let song = cmx_meta::Metadata::from_song("Artist - Song");
+    let seq = srv.mounts.update_metadata("/live", song).unwrap();
+    let body = r#"{"artwork_url": "https://a.example/c.jpg", "tags": {"ISRC": "X"}}"#;
+    let if_match = format!("If-Match: \"{seq}\"\r\n");
+    let r = change(&srv, "PATCH", "/live", &if_match, body).await;
+    assert_eq!((r.status, r.json()["seq"].as_u64()), (200, Some(seq + 1)));
+    let now = snapshot(&srv, "/live").await;
+    assert_eq!(now["stream_title"], "Artist - Song");
+    assert_eq!(now["artwork_url"], "https://a.example/c.jpg");
+    assert_eq!(
+        (&now["tags"]["ISRC"], &now["origin"]),
+        (&"X".into(), &"api".into())
+    );
+
+    // For the title before: too late.
+    for (method, body) in [("PATCH", r#"{"album": "Wrong"}"#), ("DELETE", "")] {
+        for tag in [if_match.as_str(), "If-Match: 7\r\n", "If-Match: \r\n"] {
+            let r = change(&srv, method, "/live", tag, body).await;
+            assert_eq!((r.status, r.error().as_str()), (412, "changed"), "{tag}");
+        }
+    }
+    assert_eq!(snapshot(&srv, "/live").await, now);
+    // Nothing to change: no event, and the seq that is there.
+    let r = change(
+        &srv,
+        "PATCH",
+        "/live",
+        "If-Match: *\r\n",
+        r#"{"title": "Song"}"#,
+    )
+    .await;
+    assert_eq!((r.status, r.json()["seq"].as_u64()), (200, Some(seq + 1)));
+    assert_eq!(snapshot(&srv, "/live").await, now);
+
+    for (body, code) in [
+        (r#"{"title": null, "artist": null}"#, "invalid_field"),
+        (r#"{"delay_ms": 100}"#, "invalid_field"),
+        ("{", "invalid_json"),
+    ] {
+        let r = change(&srv, "PATCH", "/live", "", body).await;
+        assert_eq!((r.status, r.error().as_str()), (400, code), "{body}");
+    }
+    for (method, body) in [("PATCH", r#"{"title": "x"}"#), ("DELETE", "")] {
+        let r = change(&srv, method, "/idle", "", body).await;
+        assert_eq!((r.status, r.error().as_str()), (409, "no_source"));
+    }
+}
+
+#[tokio::test]
+async fn changes_at_the_same_time_all_count() {
+    let srv = Arc::new(start().await);
+    post(&srv, "/live", r#"{"title": "Song"}"#).await;
+    let mut all = tokio::task::JoinSet::new();
+    for i in 0..100 {
+        let srv = Arc::clone(&srv);
+        all.spawn(async move {
+            // 25 tags, each written four times.
+            let body = format!(r#"{{"tags": {{"T{}": "{i}"}}}}"#, i % 25);
+            change(&srv, "PATCH", "/live", "", &body).await.status
+        });
+    }
+    while let Some(status) = all.join_next().await {
+        assert_eq!(status.unwrap(), 200);
+    }
+    let now = snapshot(&srv, "/live").await;
+    assert_eq!(now["tags"].as_object().unwrap().len(), 25, "{now}");
+    assert_eq!(now["title"], "Song");
+}
+
+#[tokio::test]
+async fn a_change_leaves_a_scheduled_title_and_clearing_drops_it() {
+    let srv = start().await;
+    post(&srv, "/live", r#"{"title": "One"}"#).await;
+    post(&srv, "/live", r#"{"title": "Two", "delay_ms": 400}"#).await;
+    change(&srv, "PATCH", "/live", "", r#"{"album": "A"}"#).await;
+    assert_eq!(snapshot(&srv, "/live").await["album"], "A");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let now = snapshot(&srv, "/live").await;
+    assert_eq!((&now["title"], now.get("album")), (&"Two".into(), None));
+
+    post(&srv, "/live", r#"{"title": "Three", "delay_ms": 400}"#).await;
+    let r = change(&srv, "DELETE", "/live", "", "").await;
+    assert_eq!(r.status, 200);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let now = snapshot(&srv, "/live").await;
+    assert_eq!((now.get("title"), now.get("stream_title")), (None, None));
+    // Cleared already: the same answer, and no event.
+    let again = change(&srv, "DELETE", "/live", "", "").await;
+    assert_eq!(again.json()["seq"], r.json()["seq"]);
+    assert_eq!(snapshot(&srv, "/live").await, now);
+}
+
+#[tokio::test]
+async fn changes_have_the_rate_limit_of_titles() {
+    let srv = start().await;
+    // No title yet: nothing to clear, and nothing used up.
+    assert_eq!(change(&srv, "DELETE", "/slow", "", "").await.status, 200);
+    assert_eq!(post(&srv, "/slow", r#"{"title": "One"}"#).await.status, 200);
+    for (method, body) in [("PATCH", r#"{"album": "A"}"#), ("DELETE", "")] {
+        let r = change(&srv, method, "/slow", "", body).await;
+        assert_eq!((r.status, r.error().as_str()), (429, "rate_limited"));
+        assert_eq!(r.header("retry-after"), Some("1"));
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(change(&srv, "DELETE", "/slow", "", "").await.status, 200);
+}
+
+#[tokio::test]
+async fn icy_listeners_get_the_cover_and_the_empty_title() {
+    let mut srv = start().await;
+    let mut src = srv._sources.remove(1);
+    let mut l = TcpStream::connect(srv.api).await.unwrap();
+    l.write_all(b"GET /slow HTTP/1.1\r\nIcy-MetaData: 1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut frame = vec![0u8; 417];
+    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    let audio = frame.repeat(200);
+    post(&srv, "/slow", r#"{"title": "Song"}"#).await;
+    let steps = [
+        (
+            "PATCH",
+            r#"{"artwork_url": "/c.jpg"}"#,
+            "StreamTitle='Song';StreamUrl='/c.jpg';",
+        ),
+        ("DELETE", "", "StreamTitle='';"),
+    ];
+    for (method, body, block) in steps {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(change(&srv, method, "/slow", "", body).await.status, 200);
+        src.write_all(&audio).await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0; 65536];
+        while !got.windows(block.len()).any(|w| w == block.as_bytes()) {
+            let n = tokio::time::timeout(Duration::from_secs(3), l.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("no {block}"))
+                .unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+        }
+    }
 }

@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use cmx_core::config::{Config, MountConfig, Takeover};
 use cmx_core::ring::{self, RingHandle, RingLimits, RingStats, RingWriter};
+use cmx_meta::json::{PatchV1, PostError};
 use cmx_meta::{Metadata, Origin};
 use tokio::sync::{Notify, watch};
 
@@ -199,6 +200,34 @@ struct RateState {
     current_no: u64,
 }
 
+/// A change to the current title through the API.
+#[derive(Debug)]
+pub(crate) enum Edit {
+    Patch(PatchV1),
+    Clear,
+}
+
+/// What came of an [`Edit`].
+#[derive(Debug)]
+pub(crate) struct Edited {
+    /// Of the current title, whether it is new or not.
+    pub(crate) seq: u64,
+    pub(crate) media_time: Duration,
+    /// False: there was nothing to change.
+    pub(crate) changed: bool,
+}
+
+/// Why an [`Edit`] did nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotEdited {
+    NoSource,
+    /// The client meant another title.
+    Changed,
+    Invalid(PostError),
+    /// `metadata_rate_limit`: try again after this.
+    TooSoon(Duration),
+}
+
 /// The pending `delay_ms` update.
 #[derive(Debug, Default)]
 struct Delayed {
@@ -309,6 +338,8 @@ pub(crate) struct MetaState {
     /// The event in SSE framing, encoded once for every client (see [`MetaState::sse_frame`]).
     sse: std::sync::OnceLock<Bytes>,
     pub(crate) metadata: Metadata,
+    /// [`Metadata::names`] of the title that this one is a changed version of ([`Edit::Patch`]).
+    pub(crate) edited: Option<(String, Option<String>)>,
     pub(crate) icy_block: Bytes,
     /// When the mount accepted the change (format v1 `at`).
     pub(crate) at: SystemTime,
@@ -946,7 +977,18 @@ impl MountRuntime {
     /// Publishes `metadata`, whose number is `no` ([`RateState::current_no`]). The caller holds
     /// the rate lock from its decision to publish until here, so that the clearing at the end
     /// of a session comes before or after an update, never in between.
-    fn publish(&self, rate: &mut RateState, mut metadata: Metadata, no: u64) -> Arc<MetaState> {
+    fn publish(&self, rate: &mut RateState, metadata: Metadata, no: u64) -> Arc<MetaState> {
+        self.publish_edited(rate, metadata, no, None)
+    }
+
+    /// [`Self::publish`]; `edited`: [`MetaState::edited`].
+    fn publish_edited(
+        &self,
+        rate: &mut RateState,
+        mut metadata: Metadata,
+        no: u64,
+        edited: Option<(String, Option<String>)>,
+    ) -> Arc<MetaState> {
         rate.current_no = no;
         let mut log = self.lock_meta_log();
         log.seq += 1;
@@ -962,6 +1004,7 @@ impl MountRuntime {
             seq,
             sse: std::sync::OnceLock::new(),
             metadata,
+            edited,
             icy_block,
             at: SystemTime::now(),
             media_time: self.ring.stats().media_time,
@@ -988,7 +1031,7 @@ impl MountRuntime {
         let mut rate = self.lock_rate();
         rate.pending.take_if(|(_, no)| !keep(*no));
         let current = self.metadata();
-        if !keep(rate.current_no) && current.is_some_and(|c| c.metadata.origin != Origin::Server) {
+        if !keep(rate.current_no) && current.is_some_and(|c| !c.metadata.is_empty()) {
             let empty = Metadata {
                 origin: Origin::Server,
                 ..Metadata::default()
@@ -1178,6 +1221,79 @@ impl MountRuntime {
         let no = if explicit { self.note_explicit() } else { 0 };
         let state = self.publish(&mut rate, metadata, no);
         Ok((state.seq, state.media_time))
+    }
+
+    /// Changes or clears the current title, whoever set it, if `is_meant` says that the client
+    /// means the one with this `seq`. Unlike a new title it doesn't count as explicit: titles
+    /// from inside the stream go on, and a change leaves a scheduled title alone.
+    pub(crate) fn edit_metadata(
+        &self,
+        edit: &Edit,
+        is_meant: impl FnOnce(Option<u64>) -> bool,
+    ) -> Result<Edited, NotEdited> {
+        // A session ends under this lock: its title can't be brought back after that.
+        let source = self.lock_source();
+        if source.writer.is_some() {
+            return Err(NotEdited::NoSource);
+        }
+        let interval = self.config().settings.metadata_rate_limit.as_std();
+        // Held from reading the title until the new one is there, so no change gets lost.
+        let mut rate = self.lock_rate();
+        let current = self.metadata();
+        if !is_meant(current.as_ref().map(|c| c.seq)) {
+            return Err(NotEdited::Changed);
+        }
+        let old = current.as_ref().map(|c| c.metadata.clone());
+        let old = old.unwrap_or_default();
+        let new = match edit {
+            Edit::Patch(patch) => patch.apply(&old).map_err(NotEdited::Invalid)?,
+            Edit::Clear => Metadata {
+                seq: old.seq,
+                origin: old.origin,
+                ..Metadata::default()
+            },
+        };
+        let now = tokio::time::Instant::now();
+        // One that waits is newer than what the client saw.
+        let (wait, held) = Self::rate_wait(&rate, interval, false, now);
+        let changed = new != old;
+        if held || changed && !wait.is_zero() {
+            return Err(NotEdited::TooSoon(wait.max(Duration::from_millis(1))));
+        }
+        if matches!(edit, Edit::Clear) {
+            self.cancel_delayed();
+        }
+        if !changed {
+            let (seq, media_time) = match &current {
+                Some(c) => (c.seq, c.media_time),
+                None => (self.lock_meta_log().seq, self.ring.stats().media_time),
+            };
+            return Ok(Edited {
+                seq,
+                media_time,
+                changed,
+            });
+        }
+        let edited = match edit {
+            Edit::Patch(_) => {
+                let before = current.as_ref().and_then(|c| c.edited.clone());
+                before.or_else(|| Some(old.names()))
+            }
+            Edit::Clear => None,
+        };
+        let new = Metadata {
+            origin: Origin::Api,
+            ..new
+        };
+        Self::rate_applied(&mut rate, false, now);
+        // The number stays: in a takeover the title still belongs to the same source.
+        let no = rate.current_no;
+        let state = self.publish_edited(&mut rate, new, no, edited);
+        Ok(Edited {
+            seq: state.seq,
+            media_time: state.media_time,
+            changed,
+        })
     }
 
     /// Applies `metadata` after `delay` (the metadata API's `delay_ms`), through the rate
@@ -1927,6 +2043,46 @@ mod tests {
         let seq = state(&m).seq;
         drop(m.take_source_slot().unwrap());
         assert_eq!(state(&m).seq, seq);
+    }
+
+    /// In a takeover the old source's title goes with it, also if it was changed meanwhile, and
+    /// the new source's stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_title_belongs_to_the_source_it_belonged_to() {
+        let mounts = mounts();
+        let a = mounts.get("/a").unwrap();
+        let gap = Duration::from_secs(5); // longer than the rate limit
+        for of_the_new in [false, true] {
+            let old = a.take_source_slot().unwrap();
+            a.update_metadata(from(Origin::Updinfo, "Old show"));
+            tokio::time::sleep(gap).await;
+            let next = tokio::spawn({
+                let a = Arc::clone(&a);
+                async move {
+                    let how = Takeover::SameOrHigher;
+                    a.take_over(Duration::from_secs(60), Holder::Password, how)
+                        .await
+                        .unwrap()
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if of_the_new {
+                a.update_metadata(from(Origin::Updinfo, "New show"));
+                tokio::time::sleep(gap).await;
+            }
+            let patch = Edit::Patch(PatchV1::parse(br#"{"album": "A"}"#).unwrap());
+            assert!(a.edit_metadata(&patch, |_| true).unwrap().changed);
+            drop(old);
+            let new = next.await.unwrap();
+            let now = a.metadata().unwrap();
+            let expected = if of_the_new { "New show" } else { "" };
+            assert_eq!(now.metadata.display_title(), expected);
+            assert_eq!(now.metadata.album.is_some(), of_the_new);
+            drop(new);
+            tokio::time::sleep(gap).await;
+        }
+        let none = a.edit_metadata(&Edit::Clear, |_| true);
+        assert_eq!(none.unwrap_err(), NotEdited::NoSource);
     }
 
     /// Titles sent while the old source is leaving are the new source's; older ones, applied or

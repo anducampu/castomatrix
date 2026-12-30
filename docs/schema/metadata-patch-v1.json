@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/anducampu/castomatrix/blob/main/docs/schema/metadata-patch-v1.json",
+  "title": "Castomatrix metadata change (PATCH /api/v1/mounts/{mount}/metadata), v1",
+  "description": "A JSON merge patch (RFC 7396) of the current title. At most 16 KiB. A field that isn't there stays; null or an empty text removes it; tags are merged one by one. Unknown fields are rejected. The server also strips control characters and surrounding whitespace. Afterwards there must be a title, an artist or a stream_title, and at most 32 tags; a changed title or artist removes a stream_title that isn't given.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "title": {
+      "$ref": "#/$defs/text"
+    },
+    "artist": {
+      "$ref": "#/$defs/text"
+    },
+    "album": {
+      "$ref": "#/$defs/text"
+    },
+    "stream_title": {
+      "$ref": "#/$defs/text",
+      "description": "Sets the ICY 'Artist - Title' text directly, for sources that only have one string."
+    },
+    "artwork_url": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 2048,
+      "pattern": "^$|^https://[^/?#@ ]+([/?#][!-~]*)?$|^/([!-.0-\\[\\]-~][!-\\[\\]-~]*)?$",
+      "description": "An https: URL, or a path on this server. Never fetched by the server."
+    },
+    "duration_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "tags": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/text"
+      }
+    }
+  },
+  "$defs": {
+    "text": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 512
+    }
+  }
+}

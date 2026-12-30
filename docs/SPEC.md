@@ -167,7 +167,10 @@ Content-Type: application/json
 - **Strict input.** The body is capped at 16 KiB and must match the schema. Unknown fields are rejected and types are checked. Text is sanitised (control characters, per-field length caps). `artwork_url` must be `https:` (or a relative path on the same server), and the server never fetches it, so it can't be used for server-side requests to internal addresses. Auth failures count towards the per-IP lockout. The per-mount rate limit applies.
 - **Scheduling.** `delay_ms` (0–60,000) applies the change that many milliseconds of stream time after the current head. Playout software that knows its encoder delay can line a title change up with the real start of a track.
 - **Honest answers.** `200` with `{"seq": 42, "media_time_ms": 8123400}`, or `4xx` with `{"error": "rate_limited" | "invalid_field" | "no_source" | …, "detail": "…"}`.
-- From v0.3: `PATCH` to change only some fields, `DELETE` to clear, and outgoing webhooks (below).
+- **`PATCH`** (v0.3) changes only the fields it has, as a JSON merge patch (RFC 7396), of the current title, whoever set it. It doesn't take over: titles in the stream go on, and a scheduled title still
+  comes, so it has no `delay_ms`. A changed `title` or `artist` removes a `stream_title` that isn't given. **`DELETE`** (v0.3) clears the title, also a scheduled one. Both take `If-Match` with the `seq` of the title that
+  is meant, else `412 changed`. Same logins and rate limit as `POST`. A change is an event with a new `seq`; one that changes nothing isn't. An Ogg stream gets a new chain only if title, artist, album or tags changed.
+- From v0.3: outgoing webhooks (below).
 
 ### Receiving metadata: one JSON format everywhere
 

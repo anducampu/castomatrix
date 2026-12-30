@@ -99,10 +99,10 @@ pub fn route(
     if path.starts_with("/api/") {
         // Source credentials may update metadata (spec "Sending metadata"), so the metadata
         // endpoint is also reachable on `sources` listeners.
-        let metadata_post = method == Method::Post
+        let titles = matches!(method, Method::Post | Method::Patch | Method::Delete)
             && path.starts_with("/api/v1/mounts/")
             && path.ends_with("/metadata");
-        if !(has(Role::Api) || has(Role::Sources) && metadata_post) {
+        if !(has(Role::Api) || has(Role::Sources) && titles) {
             return Err(RouteError::NotFound);
         }
         // Which methods an endpoint has is in `cmx-api`.
@@ -264,12 +264,20 @@ mod tests {
     #[test]
     fn metadata_api_is_reachable_with_source_role() {
         let p = "/api/v1/mounts/live/metadata";
-        assert!(matches!(r(Method::Post, p, INGEST), Ok(Route::Api { .. })));
-        assert!(matches!(r(Method::Post, p, PUBLIC), Ok(Route::Api { .. })));
+        for method in [Method::Post, Method::Patch, Method::Delete] {
+            assert!(matches!(r(method, p, INGEST), Ok(Route::Api { .. })));
+            assert!(matches!(r(method, p, PUBLIC), Ok(Route::Api { .. })));
+        }
+        for (method, path) in [
+            (Method::Get, p),
+            (Method::Delete, "/api/v1/mounts/live/source"),
+        ] {
+            assert_eq!(r(method, path, INGEST), Err(RouteError::NotFound));
+        }
         assert_eq!(
             r(Method::Get, "/api/v1/mounts", INGEST),
             Err(RouteError::NotFound),
-            "only the metadata POST on a sources listener"
+            "only titles on a sources listener"
         );
     }
 

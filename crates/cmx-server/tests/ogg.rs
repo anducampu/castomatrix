@@ -20,7 +20,7 @@ const AUTH: &str = "Authorization: Basic c291cmNlOmEtbG9uZy1zb3VyY2UtcGFzc3dvcmQ
 
 async fn start() -> (SocketAddr, Arc<Mounts>, oneshot::Sender<()>) {
     let cfg = Config::parse(
-        "[[listen]]\naddress = \"127.0.0.1:0\"\n[[mount]]\npath = \"/live\"\nsource_password_env = \"PW\"\nburst = \"2s\"\n",
+        "[[listen]]\naddress = \"127.0.0.1:0\"\n[[mount]]\npath = \"/live\"\nsource_password_env = \"PW\"\nburst = \"2s\"\nmetadata_rate_limit = \"0s\"\n",
     )
     .unwrap();
     let server = Server::bind_with_env(cfg, |v| {
@@ -371,4 +371,56 @@ async fn a_source_without_a_stream_header_is_dropped() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("still holds the mount");
+}
+
+#[tokio::test]
+async fn a_change_makes_a_chain_only_for_what_is_in_it() {
+    let (addr, mounts, _stop) = start().await;
+    let mut src = TcpStream::connect(addr).await.unwrap();
+    src.write_all(
+        format!("PUT /live HTTP/1.1\r\n{AUTH}Content-Type: audio/ogg\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut ok = [0u8; 19];
+    src.read_exact(&mut ok).await.unwrap();
+    src.write_all(&chain(1, 20)).await.unwrap();
+    for _ in 0..200 {
+        if mounts.stats("/live").unwrap().content_type.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut l = listen(addr).await;
+    drain(&mut l, Duration::from_millis(200)).await;
+    let song = cmx_meta::Metadata::from_song("Artist - Song");
+    let mut from = 20;
+    let mut comments_after = async |method: &str, body: &str| {
+        if !method.is_empty() {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "{method} /api/v1/mounts/live/metadata HTTP/1.1\r\n{AUTH}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+        src.write_all(&more_audio(1, from, 11)).await.unwrap();
+        from += 11;
+        let got = all_pages(&drain(&mut l, Duration::from_millis(300)).await);
+        assert!(!got.is_empty());
+        let bos = got.iter().position(|p| p.is_bos())?;
+        Some(opus_comments(got[bos + 1].pieces()[0].0))
+    };
+    mounts.update_metadata("/live", song).unwrap();
+    let first = comments_after("", "").await.expect("a chain");
+    assert_eq!(first, ["TITLE=Song", "ARTIST=Artist"]);
+    let cover = r#"{"artwork_url": "/c.jpg", "duration_ms": 1000}"#;
+    assert_eq!(comments_after("PATCH", cover).await, None);
+    let album = comments_after("PATCH", r#"{"album": "LP"}"#).await;
+    assert_eq!(album.unwrap(), ["TITLE=Song", "ARTIST=Artist", "ALBUM=LP"]);
+    let cleared = comments_after("DELETE", "").await.expect("a chain");
+    assert!(cleared.is_empty(), "{cleared:?}");
 }

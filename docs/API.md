@@ -45,6 +45,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | `DELETE /listeners/{id}` | disconnects a listener | `operator` |
 | `GET /mounts/{mount}/history` | the last titles | none |
 | `POST /mounts/{mount}/metadata` | sets the title | a token or password for titles, also over HTTP |
+| `PATCH`, `DELETE /mounts/{mount}/metadata` | changes some fields of the title, clears it | the same |
 | `GET /certificates` | names, expiry, what is wrong with the files | `admin` |
 | `GET`, `POST /tokens`; `PATCH`, `DELETE /tokens/{id}` | lists, makes, changes and revokes tokens | `admin` |
 | `POST /reload` | reads the config file again | `admin` |
@@ -56,6 +57,27 @@ Mounts and settings are made in the config file only. The API shows them, and re
 
 **Mount names** are written as they are: `/radio/hi` is `/api/v1/mounts/radio/hi`. A mount whose name ends in `/source`,
 `/listeners` or `/history` needs `/-` after it: `/api/v1/mounts/radio/source/-`. `castomatrix check-config` tells you about those.
+
+## Titles
+
+```console
+$ curl -H "$AUTH" -H 'Content-Type: application/json' -d '{"artist":"Artist","title":"Song"}' \
+    https://stream.example.com/api/v1/mounts/live/metadata
+{"seq":1767090000042,"media_time_ms":8123400}
+$ curl -H "$AUTH" -H 'Content-Type: application/json' -H 'If-Match: "1767090000042"' -X PATCH \
+    -d '{"artwork_url":"https://cdn.example.com/cover.jpg"}' https://stream.example.com/api/v1/mounts/live/metadata
+{"seq":1767090000043,"media_time_ms":8125000}
+$ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/mounts/live/metadata
+```
+
+- **`POST` replaces everything.** If you have the title and the cover at the same time, send them together.
+- **`PATCH` changes only the fields it has,** whoever set the title: the encoder, the stream or the API. `null` removes a field, and `tags` are changed one by one
+  ([rules](schema/metadata-patch-v1.json)). The titles in the stream go on as before, and a title scheduled with `delay_ms` still comes.
+- **`DELETE` clears the title,** and drops a scheduled one. The next title from anywhere shows as usual. If the encoder sends the same one again, it is back. Some players keep showing the old title.
+- **`If-Match` makes sure it is still the same song.** Looking for a cover takes a while. Send the `seq` of the title you mean, in quotes: from the answer to `POST`, or the `ETag` of `/live/metadata.json`. If
+  another title is there by now, the answer is `412 changed` and nothing happens.
+- **How often:** once a second (`metadata_rate_limit`). Sooner is `429`, with `Retry-After`. `PATCH` and `DELETE` also wait that long after a title from the encoder.
+- **Each change is a new event** with the whole title, so in the history a song whose cover came later is there twice.
 
 ## Listeners
 

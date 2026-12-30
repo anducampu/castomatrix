@@ -1,4 +1,5 @@
-//! Titles: `GET /api/v1/mounts/{mount}/history` and `POST /api/v1/mounts/{mount}/metadata` (spec
+//! Titles: `GET /api/v1/mounts/{mount}/history`, and `POST`, `PATCH` and `DELETE` on
+//! `/api/v1/mounts/{mount}/metadata` (spec
 //! "Metadata"), in metadata format v1.
 //!
 //! These two are for players, encoders and playout software: also over plain HTTP, and with the
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use bytes::BytesMut;
 use cmx_auth::{Permission, Token};
 use cmx_icy::request::{Method, RequestHead};
-use cmx_meta::json::{PostError, PostV1};
+use cmx_meta::json::{PatchV1, PostError, PostV1};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -17,7 +18,7 @@ use super::{JSON, credential, error, error_body, json, read_body, unauthorized};
 use crate::conn::{Ctx, Peer};
 use crate::logins::{Login, Logins};
 use crate::metrics::AuthKind;
-use crate::mounts::MountRuntime;
+use crate::mounts::{Edit, MountRuntime, NotEdited};
 use crate::response;
 
 #[derive(Serialize)]
@@ -85,8 +86,8 @@ fn millis(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Checks the login and handles `POST /api/v1/mounts/{mount}/metadata`. `buf` holds body bytes read with the head.
-pub(crate) async fn post_metadata<S>(
+/// Checks the login and handles `POST`, `PATCH` and `DELETE` on `/api/v1/mounts/{mount}/metadata`. `buf` holds body bytes read with the head.
+pub(crate) async fn change_metadata<S>(
     stream: &mut S,
     peer: Peer,
     head: &RequestHead,
@@ -123,7 +124,7 @@ where
     apply_metadata(stream, head, buf, mount, token.as_deref(), ctx).await
 }
 
-/// Sets the title for a client that may; `token`: what it logged in with, if it did with one.
+/// Sets, changes or clears the title for a client that may; `token`: what it logged in with, if it did with one.
 pub(crate) async fn apply_metadata<S>(
     stream: &mut S,
     head: &RequestHead,
@@ -136,10 +137,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let path = &*mount.path;
+    if head.method == Method::Delete {
+        return edit(head, mount, &Edit::Clear);
+    }
+    let patch = head.method == Method::Patch;
     let json_type = head.header_str("content-type").is_some_and(|t| {
-        t.split(';')
-            .next()
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+        let t = t.split(';').next().unwrap_or_default().trim();
+        t.eq_ignore_ascii_case("application/json")
+            || patch && t.eq_ignore_ascii_case("application/merge-patch+json")
     });
     if !json_type {
         return error(
@@ -167,20 +172,19 @@ where
     if token.is_some_and(|t| crate::access::is_revoked(ctx, t)) {
         return unauthorized(head, "wrong credentials");
     }
+    if patch {
+        return match PatchV1::parse(&body) {
+            Ok(patch) => edit(head, mount, &Edit::Patch(patch)),
+            Err(e) => invalid(head, &e),
+        };
+    }
     let (metadata, delay_ms) = match PostV1::parse(&body) {
         Ok(v) => v,
-        Err(PostError::Json(d)) => return error(head, 400, "Bad Request", "invalid_json", &d),
-        Err(PostError::Field(d)) => return error(head, 400, "Bad Request", "invalid_field", &d),
+        Err(e) => return invalid(head, &e),
     };
     // A connected source is enough, even before its codec is known (see admin.rs).
     if !mount.is_source_connected() {
-        return error(
-            head,
-            409,
-            "Conflict",
-            "no_source",
-            "the mount has no source connected",
-        );
+        return no_source(head);
     }
     let title = metadata.display_title();
     if delay_ms > 0 {
@@ -197,24 +201,71 @@ where
     match mount.try_update_metadata(metadata) {
         Ok((seq, media_time)) => {
             tracing::info!(mount = %path, seq, %title, "metadata updated (api)");
-            let media_time_ms = millis(media_time);
-            let body = serde_json::to_string(&Applied { seq, media_time_ms }).unwrap_or_default();
-            json(head, 200, "OK", &body)
+            applied(head, seq, media_time)
         }
-        Err(wait) => {
-            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-            let detail = format!(
-                "metadata_rate_limit allows one update per {}; retry after {secs} s",
-                mount.config().settings.metadata_rate_limit
-            );
-            response::with_type(
-                head.version,
-                429,
-                "Too Many Requests",
-                JSON,
-                &[("Retry-After", &secs.to_string())],
-                &error_body("rate_limited", &detail),
-            )
-        }
+        Err(wait) => too_soon(head, mount, wait),
     }
+}
+
+/// Changes or clears the current title, or with `If-Match` only the one the client means.
+fn edit(head: &RequestHead, mount: &MountRuntime, edit: &Edit) -> Vec<u8> {
+    let path = &*mount.path;
+    let wanted = head.header_str("if-match");
+    let present = head.header("if-match").is_some();
+    let is_meant = |seq: Option<u64>| {
+        let is = |(tags, seq): (&str, u64)| crate::snapshot::matches(tags, &format!("\"{seq}\""));
+        !present || wanted.zip(seq).is_some_and(is)
+    };
+    match mount.edit_metadata(edit, is_meant) {
+        Ok(done) => {
+            if done.changed {
+                let title = mount.metadata().map(|m| m.metadata.display_title());
+                let title = title.unwrap_or_default();
+                tracing::info!(mount = %path, seq = done.seq, %title, "metadata changed (api)");
+            }
+            applied(head, done.seq, done.media_time)
+        }
+        Err(NotEdited::NoSource) => no_source(head),
+        Err(NotEdited::Changed) => {
+            let detail = "the current title is another one than If-Match says";
+            error(head, 412, "Precondition Failed", "changed", detail)
+        }
+        Err(NotEdited::Invalid(e)) => invalid(head, &e),
+        Err(NotEdited::TooSoon(wait)) => too_soon(head, mount, wait),
+    }
+}
+
+fn applied(head: &RequestHead, seq: u64, media_time: std::time::Duration) -> Vec<u8> {
+    let media_time_ms = millis(media_time);
+    let body = serde_json::to_string(&Applied { seq, media_time_ms }).unwrap_or_default();
+    json(head, 200, "OK", &body)
+}
+
+fn invalid(head: &RequestHead, e: &PostError) -> Vec<u8> {
+    let (code, detail) = match e {
+        PostError::Json(d) => ("invalid_json", d),
+        PostError::Field(d) => ("invalid_field", d),
+    };
+    error(head, 400, "Bad Request", code, detail)
+}
+
+fn no_source(head: &RequestHead) -> Vec<u8> {
+    let detail = "the mount has no source connected";
+    error(head, 409, "Conflict", "no_source", detail)
+}
+
+fn too_soon(head: &RequestHead, mount: &MountRuntime, wait: std::time::Duration) -> Vec<u8> {
+    let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let detail = format!(
+        "metadata_rate_limit allows one update per {}; retry after {secs} s",
+        mount.config().settings.metadata_rate_limit
+    );
+    response::with_type(
+        head.version,
+        429,
+        "Too Many Requests",
+        JSON,
+        &[("Retry-After", &secs.to_string())],
+        &error_body("rate_limited", &detail),
+    )
 }

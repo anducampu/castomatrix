@@ -302,3 +302,41 @@ async fn inband_metadata_can_be_switched_off() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(mounts.current_title("/live"), None);
 }
+
+/// `PATCH` or `DELETE` on the title of `/live`.
+async fn change(addr: SocketAddr, method: &str, body: &str) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "{method} /api/v1/mounts/live/metadata HTTP/1.1\r\n{AUTH}Content-Type: application/merge-patch+json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+#[tokio::test]
+async fn changing_or_clearing_a_title_does_not_silence_the_stream() {
+    let (addr, mounts, _stop) = start("").await;
+    let mut src = source(addr).await;
+    let mut send = async |title: &str| {
+        let mut part = id3(title, "Band");
+        part.extend(mp3(20));
+        src.write_all(&part).await.unwrap();
+    };
+    send("One").await;
+    title_becomes(&mounts, "Band - One").await;
+    change(addr, "PATCH", r#"{"title": "One (live)"}"#).await;
+    title_becomes(&mounts, "Band - One (live)").await;
+    // The same tag again is no news.
+    send("One").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    title_becomes(&mounts, "Band - One (live)").await;
+    send("Two").await;
+    title_becomes(&mounts, "Band - Two").await;
+    change(addr, "DELETE", "").await;
+    assert_eq!(mounts.current_title("/live").unwrap_or_default(), "");
+    send("Three").await;
+    title_becomes(&mounts, "Band - Three").await;
+}

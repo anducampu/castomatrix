@@ -1,7 +1,7 @@
 //! Titles from inside a stream (ID3v2, Vorbis comments) and from the API (JSON).
 
 use cmx_meta::inband::{from_id3v2, from_vorbis_comment};
-use cmx_meta::json::{MAX_DELAY_MS, PostV1};
+use cmx_meta::json::{MAX_DELAY_MS, PatchV1, PostV1};
 
 pub fn run(data: &[u8]) {
     for found in [from_id3v2(data), from_vorbis_comment(data)]
@@ -13,6 +13,15 @@ pub fn run(data: &[u8]) {
     if let Ok((found, delay)) = PostV1::parse(data) {
         crate::check_metadata(&found);
         assert!(delay <= MAX_DELAY_MS);
+    }
+    if let Ok(patch) = PatchV1::parse(data) {
+        let old = cmx_meta::Metadata::from_song("Artist - Title");
+        if let Ok(new) = patch.apply(&old) {
+            crate::check_metadata(&new);
+            assert!(!new.display_title().is_empty());
+            // The same change again changes nothing.
+            assert_eq!(patch.apply(&new).as_ref(), Ok(&new));
+        }
     }
     if let Some(comment) = cmx_codec::flac::vorbis_comment(data) {
         from_vorbis_comment(comment);

@@ -203,6 +203,8 @@ pub(crate) struct Session {
     meta: Option<watch::Receiver<Option<Arc<MetaState>>>>,
     /// Titles from inside the stream; `None` when `inband_metadata` is off.
     inband: Option<Inband>,
+    /// The title in the header of the source's running Ogg chain, as comments.
+    own_comments: Vec<(String, String)>,
     last_chain_log: Option<Instant>,
     ogg_tail: OggTail,
     /// Where the running Ogg chain's audio starts in the ring.
@@ -261,6 +263,8 @@ fn apply_inband(inband: &Option<Inband>, path: &str, found: Option<cmx_meta::Met
         return;
     }
     let same = match ib.mount.metadata() {
+        // A tag sent again doesn't undo what the API changed about its title.
+        Some(c) if c.edited.is_some() => c.edited == Some(m.names()),
         Some(c) => c.metadata.display_title() == m.display_title() && c.metadata.album == m.album,
         None => m.display_title().is_empty(),
     };
@@ -359,6 +363,7 @@ impl Session {
                 explicit_before,
             }),
             meta,
+            own_comments: Vec::new(),
             last_chain_log: None,
             ogg_tail: OggTail::Nothing,
             chain_start: None,
@@ -661,7 +666,11 @@ impl Session {
                             cmx_meta::Origin::Inband | cmx_meta::Origin::Server
                         )
                     }) {
-                        rechainer.retitle(chain_comments(&s.metadata));
+                        let comments = chain_comments(&s.metadata);
+                        // A change that isn't in the comments (cover, duration) needs no chain.
+                        if !rechainer.has_own_comments() || comments != self.own_comments {
+                            rechainer.retitle(comments);
+                        }
                     }
                 }
                 // `meta`: only where the server may start chains of its own.
@@ -674,6 +683,7 @@ impl Session {
                     if let OggEvent::Header { codec, pages, .. } = &event {
                         let found = cmx_ogg::header_comments(*codec, pages)
                             .and_then(|b| cmx_meta::inband::from_vorbis_comment(&b));
+                        self.own_comments = found.as_ref().map(chain_comments).unwrap_or_default();
                         apply_inband(&self.inband, path, found);
                     }
                     rechainer.process(event, chained);

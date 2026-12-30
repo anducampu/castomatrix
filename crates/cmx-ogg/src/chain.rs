@@ -105,9 +105,15 @@ impl Rechainer {
     }
 
     /// Asks for a new chain carrying `comments` (`KEY`, value; keys in upper case) at the next
-    /// possible page. A newer request replaces one not yet applied.
+    /// possible page. A newer request replaces one not yet applied. None is made if the running
+    /// chain has these comments already.
     pub fn retitle(&mut self, comments: Vec<(String, String)>) {
-        self.pending = Some(comments);
+        self.pending = (self.title.as_ref() != Some(&comments)).then_some(comments);
+    }
+
+    /// True while the comments are the source's own: no title was given, or asked for.
+    pub fn has_own_comments(&self) -> bool {
+        self.title.is_none() && self.pending.is_none()
     }
 
     /// Asks for a new chain with the same comments at the next possible page: only the serial

@@ -146,7 +146,11 @@ impl<'a> Endpoint<'a> {
             ],
             Self::Listeners(_) => &[(Method::Get, Need::Operate)],
             Self::History(_) => &[(Method::Get, Need::Nothing)],
-            Self::Metadata(_) => &[(Method::Post, Need::Titles)],
+            Self::Metadata(_) => &[
+                (Method::Post, Need::Titles),
+                (Method::Patch, Need::Titles),
+                (Method::Delete, Need::Titles),
+            ],
             Self::Listener(_) => &[(Method::Delete, Need::Operate)],
             Self::Tokens => &[
                 (Method::Get, Need::Administer),
