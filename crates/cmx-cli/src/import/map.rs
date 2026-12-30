@@ -138,7 +138,7 @@ impl<'a> Map<'a> {
                 "admin" => self.server_setting(&mut server, "admin_contact", item),
                 "limits" => self.limits(item, &mut limits, &mut burst),
                 "authentication" => self.logins(item, &mut admin),
-                "paths" => self.paths(item),
+                "paths" => self.paths(item, &mut limits),
                 "listen-socket" | "mount" | "relay" | "relays-on-demand" => {}
                 "hostname" | "server-id" | "logging" | "security" => self.nothing(item),
                 "fileserve" => self.note(item, "static files are not served (planned for v0.4)"),
@@ -297,15 +297,25 @@ impl<'a> Map<'a> {
         }
     }
 
-    fn paths(&mut self, paths: Item) {
+    fn paths(&mut self, paths: Item, limits: &mut Settings) {
         for item in paths.items() {
             match item.name() {
-                "allow-ip" | "deny-ip" => self.important(
+                // Observed (2.4.4): one address per line, exactly as written; read again when it changes.
+                "deny-ip" if item.text().trim().starts_with('/') => {
+                    limits.retain(|(k, _)| *k != "deny_cidrs_file");
+                    limits.push(("deny_cidrs_file", item.text().trim().into()));
+                    self.note(
+                        item,
+                        "the file of deny-ip is used as it is: read at start and on a reload, not by itself. It has to be there, with an address or a network (192.0.2.0/24) on each line, or the server doesn't start",
+                    );
+                }
+                "deny-ip" => self.important(
                     item,
-                    format!(
-                        "{} is not converted: everybody may connect. A [[listen]] block can have allow_cidrs",
-                        item.name()
-                    ),
+                    "deny-ip is not converted, because it is no absolute path: everybody may connect. Name the file in limits.deny_cidrs_file",
+                ),
+                "allow-ip" => self.important(
+                    item,
+                    "allow-ip is not converted: everybody may connect. Put its addresses into allow_cidrs, of each [[listen]] block or of the mounts",
                 ),
                 "x-forwarded-for" => self.important(
                     item,

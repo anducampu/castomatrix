@@ -32,6 +32,26 @@ def start(command, env=None):
     return p
 
 
+DENIED = "127.0.0.66"
+
+
+def deny_file():
+    """For both servers."""
+    path = WORK / "deny"
+    path.write_text(f"# nobody we know\n{DENIED}\n\n203.0.113.7\n")
+    return path
+
+
+def connects(port, address):
+    """Whether a request from this address gets an answer."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), 3, (address, 0)) as s:
+            s.sendall(b"GET /none HTTP/1.0\r\n\r\n")
+            return s.recv(12).startswith(b"HTTP/")
+    except OSError:
+        return False
+
+
 def icecast(name, xml):
     d = WORK / f"icecast-{name}"
     d.mkdir()
@@ -44,7 +64,7 @@ def icecast(name, xml):
     (d / "users").write_text("")
     for tag, path in (("basedir", d), ("logdir", d), ("webroot", d / "web"), ("adminroot", d / "admin")):
         xml = re.sub(f"<{tag}>[^<]*<", f"<{tag}>{path}<", xml)
-    xml = xml.replace("/etc/icecast2/users", str(d / "users")).replace("<deny-ip>/etc/icecast2/deny</deny-ip>", "")
+    xml = xml.replace("/etc/icecast2/users", str(d / "users")).replace("/etc/icecast2/deny", str(deny_file()))
     (d / "icecast.xml").write_text(xml)
     return start([ROOT / "usr/bin/icecast2", "-c", d / "icecast.xml"])
 
@@ -59,6 +79,7 @@ def castomatrix(name, xml, port, *options, status=None):
     config = d / "new/castomatrix.toml"
     shift = lambda m: m[1] + str(int(m[2]) + 40) + '"'
     text = re.sub(r'(address = ".*:)(\d+)"', shift, config.read_text())
+    text = text.replace("/etc/icecast2/deny", str(deny_file()))
     # All the wrong passwords come from one address here.
     config.write_text(text.replace("[limits]\n", "[limits]\nauth_max_failures = 0\n"))
     r = subprocess.run([BINARY, "check-config", "--config", config], capture_output=True)
@@ -224,6 +245,8 @@ def https(xml, port):
     time.sleep(2)
     encoders("https", port, [("/live", "source", "global-source-pw", True)])
     check([encoder(p, "/live", "source", "global-source-pw", False, tls=p + 3) for p in (port, port + 40)] == [True, True], "https: PUT over TLS on both")
+    got = [[connects(p, a) for p in (port, port + 40)] for a in ("127.0.0.65", DENIED)]
+    check(got == [[True, True], [False, False]], f"https: deny-ip keeps out {DENIED} and nobody else, on both: {got}")
 
 
 def private(xml, port):

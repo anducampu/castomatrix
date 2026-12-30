@@ -284,7 +284,17 @@ fn sockets_and_certificates() {
         c.tls.certificates[0].key,
         Path::new("/etc/icecast2/bundle.pem")
     );
-    assert!(noted(&i, true, &["deny-ip", "everybody may connect"]));
+    let deny = c.limits.deny_cidrs_file.as_deref();
+    assert_eq!(deny, Some(Path::new("/etc/icecast2/deny")));
+    assert!(noted(&i, false, &["deny-ip", "on a reload"]));
+    for (paths, says) in [
+        ("<deny-ip>deny.txt</deny-ip>", "no absolute path"),
+        ("<allow-ip>/etc/icecast2/allow</allow-ip>", "allow_cidrs"),
+    ] {
+        let (i, c) = import(&format!("<icecast><paths>{paths}</paths></icecast>"));
+        assert_eq!(c.limits.deny_cidrs_file, None);
+        assert!(noted(&i, true, &[says, "everybody may connect"]), "{paths}");
+    }
 
     // One that can't be made is left out, never opened wider or without TLS.
     for (socket, says) in [

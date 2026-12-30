@@ -131,3 +131,13 @@ Same server, `scripts/observe-relay.py`: a listener and a source of known bytes 
 12. **A setting given twice: the last one counts** (password, location, a mount's name). Spaces around a password belong to it.
 13. **TLS on a socket: only `<ssl>1</ssl>`,** and with `<ssl-certificate>`. With `yes`, `<tls>` or `<tls-certificate>` the port is unencrypted,
     without a word to the client.
+
+## `deny-ip` and `allow-ip` (2026-12-30)
+
+Requests with `curl --interface 127.x.y.z` to servers with files written for it.
+
+1. **One address per line, exactly as written.** Networks (`127.0.2.0/24`), wildcards (`127.0.1.*`) and beginnings of addresses have no effect, nor has a
+   line with spaces or a comment after the address, or spaces before it. Lines that end in CR LF work. A line that starts with `#` does nothing.
+2. **Who is refused gets no answer:** the connection is closed. That goes for sources too, also with the right password.
+3. **With both files,** only addresses in `allow-ip` that are not in `deny-ip` get in.
+4. **A changed file counts by itself** after about 10 s.
