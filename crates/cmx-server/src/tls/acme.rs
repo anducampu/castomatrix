@@ -287,14 +287,23 @@ async fn issue(
     on_disk(acme.folder(), store::prepare).await?;
     let account = account(acme).await?;
     let names: Vec<_> = acme.domains.iter().cloned().map(Identifier::Dns).collect();
-    let mut order = NewOrder::new(&names);
-    if let Some(old) = replaces {
-        order = order.replaces(old);
+    let plain = NewOrder::new(&names);
+    let mut placed = match replaces {
+        Some(old) => {
+            account
+                .new_order(&NewOrder::new(&names).replaces(old))
+                .await
+        }
+        None => account.new_order(&plain).await,
+    };
+    // Replaced already, by a certificate that we stopped before saving.
+    if placed.as_ref().is_err_and(|e| is(e, ":alreadyReplaced")) {
+        placed = account.new_order(&plain).await;
     }
-    let mut order = match account.new_order(&order).await {
+    let mut order = match placed {
         Ok(order) => order,
         Err(e) => {
-            if is_unknown_account(&e) {
+            if is(&e, ":accountDoesNotExist") {
                 tracing::warn!(
                     "the certificate authority doesn't know our account any more; a new one is made next time"
                 );
@@ -331,9 +340,10 @@ async fn issue(
     .await
 }
 
-fn is_unknown_account(e: &instant_acme::Error) -> bool {
+/// Whether the authority gave this reason.
+fn is(e: &instant_acme::Error, reason: &str) -> bool {
     matches!(e, instant_acme::Error::Api(p)
-        if p.r#type.as_deref().is_some_and(|t| t.ends_with(":accountDoesNotExist")))
+        if p.r#type.as_deref().is_some_and(|t| t.ends_with(reason)))
 }
 
 /// Prepares the answer for each name and tells the authority to look.

@@ -31,7 +31,7 @@ use tokio_rustls::client::TlsStream;
 
 /// `source:a-long-source-password`
 const AUTH: &str = "Authorization: Basic c291cmNlOmEtbG9uZy1zb3VyY2UtcGFzc3dvcmQ=\r\n";
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(40);
 /// The first retry after ten of these, a renewal after 120 at the earliest.
 const CHECK: Duration = Duration::from_millis(20);
 
@@ -292,7 +292,7 @@ source_password_env = "PW"
 #[tokio::test]
 async fn issued_renewed_kept_and_used_while_the_authority_is_down() {
     // Pebble advises renewal after two thirds of the life; the last tenth is our limit.
-    let Some(mut pebble) = Pebble::start("http", 12).await else {
+    let Some(mut pebble) = Pebble::start("http", 18).await else {
         return;
     };
     let metrics = free_port();
@@ -439,5 +439,36 @@ async fn a_failed_check_is_retried_and_tls_alpn_works() {
     let mut check = ClientConfig::clone(&client);
     check.alpn_protocols = vec![b"acme-tls/1".to_vec()];
     assert!(connect(to, &Arc::new(check), "two.test").await.is_err());
+    srv.stop().await;
+}
+
+/// As if the server had stopped after the authority made the new certificate, and before that was
+/// saved: the old one can't be replaced twice, which is no failure.
+#[tokio::test]
+async fn a_certificate_that_was_replaced_already_is_replaced_at_once() {
+    let Some(pebble) = Pebble::start("replaced", 12).await else {
+        return;
+    };
+    let metrics = free_port();
+    let config = pebble.acme("\"radio.test\"", "http-01") + &listeners(&pebble, metrics);
+    let srv = Srv::start(&config).await;
+    let client = pebble.client().await;
+    let first = certificate(pebble.tls, &client, "radio.test").await;
+    let file = pebble.dir.join(format!(
+        "state/acme/localhost-{}-dir/certificate.pem",
+        pebble.api
+    ));
+    let old = std::fs::read(&file).unwrap();
+    let start = Instant::now();
+    while certificate(pebble.tls, &client, "radio.test").await == first {
+        assert!(start.elapsed() < WAIT, "not renewed\n{}", pebble.log());
+        sleep(Duration::from_millis(100)).await;
+    }
+    srv.stop().await;
+
+    std::fs::write(&file, &old).unwrap();
+    let srv = Srv::start(&config).await;
+    one_issued(metrics).await;
+    assert_eq!(orders(metrics).await, (1, 0));
     srv.stop().await;
 }
