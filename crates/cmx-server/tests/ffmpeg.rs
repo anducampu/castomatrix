@@ -230,6 +230,12 @@ fn check_frames(kind: Kind, head: &str, bytes: &[u8]) {
             .filter(|e| matches!(e, OggEvent::Audio { .. }))
             .count();
         assert!(audio >= 1, "{audio} audio pages");
+        // ffmpeg sends about 1 s on a page, which VLC can't play through a new chain. The first page after the header has no
+        // position before it to count from, as the listener came in mid-stream.
+        let long = events.iter().skip(2).find(
+            |e| matches!(e, OggEvent::Audio { duration, .. } if *duration > Duration::from_millis(250)),
+        );
+        assert!(long.is_none(), "a long page: {long:?}");
         return;
     }
     if kind == Kind::Flac {
