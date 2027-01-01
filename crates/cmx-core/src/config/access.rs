@@ -23,6 +23,8 @@ pub enum AuthMethod {
     Basic,
     /// A token that a platform signed (`[listener_tokens]`).
     Token,
+    /// A permanent key for one device, in the state file.
+    Key,
 }
 
 impl AuthMethod {
@@ -31,6 +33,7 @@ impl AuthMethod {
         match self {
             Self::Basic => "basic",
             Self::Token => "token",
+            Self::Key => "key",
         }
     }
 }
@@ -101,7 +104,12 @@ impl Config {
                         .iter()
                         .all(|k| !k.may_open(&m.path) || k.may_open(&other.path))
         };
-        !other.is_private() || m.is_private() && users() && tokens()
+        // Who may make keys decides who hears what; here only that the operator put them together.
+        let keys = || {
+            (!m.takes(AuthMethod::Key) || other.takes(AuthMethod::Key))
+                && (m.require_tls || !other.require_tls)
+        };
+        !other.is_private() || m.is_private() && users() && tokens() && keys()
     }
 
     pub(super) fn validate_access(&self) -> Result<(), ConfigError> {
@@ -123,15 +131,21 @@ impl Config {
     fn access_problem(&self, m: &MountConfig) -> Option<String> {
         if !m.is_private() {
             // Somebody took it for protected.
-            if !m.auth.is_empty() || m.basic.is_some() {
+            if !m.auth.is_empty() || m.basic.is_some() || !m.require_tls {
                 return Some(
-                    "auth and [mount.basic] protect nothing without access = \"private\"".into(),
+                    "auth, require_tls and [mount.basic] protect nothing without access = \"private\"".into(),
                 );
             }
         } else {
             if m.auth.is_empty() {
                 return Some(
-                    "access = \"private\" needs a way to log in: auth = [\"basic\"] and [mount.basic.users], or auth = [\"token\"] and [listener_tokens]"
+                    "access = \"private\" needs a way to log in: auth = [\"basic\"] and [mount.basic.users], auth = [\"token\"] and [listener_tokens], or auth = [\"key\"] (castomatrix listen-key)"
+                        .into(),
+                );
+            }
+            if !m.require_tls && !m.takes(AuthMethod::Key) {
+                return Some(
+                    "require_tls = false is for listen keys: without \"key\" in auth nobody could come over plain HTTP"
                         .into(),
                 );
             }
@@ -181,7 +195,7 @@ impl Config {
             if !self.all_may_hear(m, next) {
                 return Some(if m.is_private() {
                     format!(
-                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first)",
+                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls)",
                         next.path
                     )
                 } else {
@@ -353,6 +367,60 @@ mod tests {
         assert!(!warned("[[listen]]\naddress = \"unix:/run/x.sock\"\n"));
         let tls = "[[tls.certificate]]\ncert = \"/c\"\nkey = \"/k\"\n";
         assert!(!warned(&format!("{tls}{LISTEN}tls = \"on\"\n")));
+    }
+
+    #[test]
+    fn a_mount_can_take_listen_keys() {
+        let by_key = |path: &str, auth: &str, more: &str| {
+            format!("[[mount]]\npath = \"{path}\"\naccess = \"private\"\nauth = [{auth}]\n{more}\n")
+        };
+        let key = "\"key\"";
+        let c = parse(&by_key("/a", key, "")).unwrap();
+        assert!(c.mounts[0].takes(super::AuthMethod::Key) && c.mounts[0].require_tls);
+        let plain = parse(&by_key("/a", key, "require_tls = false")).unwrap();
+        assert!(!plain.mounts[0].require_tls);
+        for c in [&c, &plain] {
+            assert_eq!(&Config::parse(&c.to_effective_toml().unwrap()).unwrap(), c);
+        }
+        let warnings = |c: &Config| {
+            let all = c.warnings(|_| Some("a-long-password".into()));
+            let has = |w: &Warning| all.contains(w);
+            let mount = || "/a".to_owned();
+            [
+                has(&Warning::PrivateWithoutHttps { mount: mount() }),
+                has(&Warning::KeysOverHttp { mount: mount() }),
+            ]
+        };
+        assert_eq!(warnings(&c), [true, false]);
+        assert_eq!(warnings(&plain), [false, true]);
+
+        for (text, says) in [
+            (
+                "[[mount]]\npath = \"/a\"\nrequire_tls = false\n".to_owned(),
+                "protect nothing",
+            ),
+            (
+                private("/a", "require_tls = false", "a = \"A\""),
+                "is for listen keys",
+            ),
+        ] {
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+        let http = "require_tls = false";
+        for (first, second, ok) in [
+            (by_key("/p", key, ""), by_key("/q", key, ""), true),
+            (by_key("/p", key, ""), by_key("/q", key, http), true),
+            (by_key("/p", key, http), by_key("/q", key, http), true),
+            // Over plain HTTP they would hear what is kept to HTTPS.
+            (by_key("/p", key, http), by_key("/q", key, ""), false),
+            (by_key("/p", key, ""), private("/q", "", "a = \"A\""), false),
+            (private("/p", "", "a = \"A\""), by_key("/q", key, ""), false),
+        ] {
+            let first = first.replacen("path = \"/p\"", "path = \"/p\"\nfallback = \"/q\"", 1);
+            let text = first + &second;
+            assert_eq!(parse(&text).is_ok(), ok, "{text}");
+        }
     }
 
     const ED: &str = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";

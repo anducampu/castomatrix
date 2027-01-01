@@ -405,6 +405,7 @@ macro_rules! mount_settings {
             fallback: Option<String>,
             #[serde(default)]
             auth: Vec<AuthMethod>,
+            require_tls: Option<bool>,
             basic: Option<BasicConfig>,
             relay: Option<RelayConfig>,
             latency_profile: Option<LatencyProfile>,
@@ -423,6 +424,7 @@ macro_rules! mount_settings {
                     metadata_password_env: self.metadata_password_env,
                     fallback: self.fallback,
                     auth: self.auth,
+                    require_tls: self.require_tls.unwrap_or(true),
                     basic: self.basic,
                     relay: self.relay,
                     settings: MountSettings {
@@ -682,6 +684,10 @@ pub struct MountConfig {
     /// How listeners log in to a private mount.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub auth: Vec<AuthMethod>,
+    /// `false`: listen keys, and only those, are also taken over plain HTTP, where anybody on the
+    /// way can read them. For old radios.
+    #[serde(skip_serializing_if = "std::clone::Clone::clone")]
+    pub require_tls: bool,
     /// The users of a private mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basic: Option<BasicConfig>,
@@ -758,6 +764,8 @@ pub enum Warning {
     MountForNobody { mount: String },
     /// Listeners of a private mount need HTTPS, and no `[[listen]]` block for listeners has it.
     PrivateWithoutHttps { mount: String },
+    /// A private mount takes listen keys over plain HTTP.
+    KeysOverHttp { mount: String },
     /// The mount's name ends like an endpoint of the REST API.
     MountLikeEndpoint { mount: String },
     /// Every client may name any address as its own in forwarding headers.
@@ -809,6 +817,10 @@ impl fmt::Display for Warning {
             Self::PrivateWithoutHttps { mount } => write!(
                 f,
                 "mount {mount} is private, which needs HTTPS: no [[listen]] block for listeners has tls or a trusted proxy, so only this machine can listen"
+            ),
+            Self::KeysOverHttp { mount } => write!(
+                f,
+                "mount {mount}: require_tls = false lets listen keys in over plain HTTP, where anybody on the way can read them; give each old radio a key of its own, for this mount only"
             ),
             Self::MountLikeEndpoint { mount } => write!(
                 f,
@@ -1357,10 +1369,18 @@ impl Config {
         }
         if !self.has_https_for_listeners() {
             for m in self.mounts.iter().filter(|m| m.is_private()) {
-                out.push(Warning::PrivateWithoutHttps {
-                    mount: m.path.clone(),
-                });
+                // Radios can come all the same.
+                if m.require_tls || m.auth != [AuthMethod::Key] {
+                    out.push(Warning::PrivateWithoutHttps {
+                        mount: m.path.clone(),
+                    });
+                }
             }
+        }
+        for m in self.mounts.iter().filter(|m| !m.require_tls) {
+            out.push(Warning::KeysOverHttp {
+                mount: m.path.clone(),
+            });
         }
         let any = !self.tls.certificates.is_empty() || self.tls.acme.is_some();
         if !self.uses_tls() && any {

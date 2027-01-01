@@ -80,6 +80,11 @@ fn write_secrets(path: &PathBuf, ana: &str, bo: &str) {
 }
 
 async fn start(test: &str, limits: &str, mounts: &str) -> Srv {
+    start_with(test, "", "anas-password-123", limits, mounts).await
+}
+
+/// `server`: more for that block. `relay`: the secret `RELAY`.
+async fn start_with(test: &str, server: &str, relay: &str, limits: &str, mounts: &str) -> Srv {
     let secrets = std::env::temp_dir().join(format!("cmx-private-{test}-{}", std::process::id()));
     write_secrets(&secrets, "anas-password-123", "bos-password-1234");
     let config = format!(
@@ -88,6 +93,7 @@ async fn start(test: &str, limits: &str, mounts: &str) -> Srv {
 admin_password_env = "PW"
 secrets_file = {secrets:?}
 trusted_proxies = ["127.0.0.9"]
+{server}
 [limits]
 {limits}
 [[listen]]
@@ -95,11 +101,12 @@ address = "127.0.0.1:0"
 roles = ["listeners", "sources", "admin", "api", "metrics"]
 {mounts}"#
     );
-    let server = Server::bind_with_env(Config::parse(&config).unwrap(), |v| {
+    let relay = relay.to_owned();
+    let server = Server::bind_with_env(Config::parse(&config).unwrap(), move |v| {
         match v {
             "PW" => Some("a-long-source-password".into()),
             // A relay needs the password itself, not a hash.
-            "RELAY" => Some("anas-password-123".into()),
+            "RELAY" => Some(relay.clone()),
             _ => None,
         }
     })
@@ -1038,4 +1045,350 @@ async fn a_web_player_changes_its_token_for_a_cookie() {
     let plain = start("no-cookie", "", MOUNTS).await;
     let a = plain.ask(1, "POST", session, &bearer(&good)).await;
     assert_eq!(a.status(), 404);
+}
+
+/// A state file with listen keys, made before the server starts.
+struct Keys {
+    dir: PathBuf,
+    text: std::collections::HashMap<&'static str, String>,
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const KEYED: &str = r#"
+[[mount]]
+path = "/k"
+source_password_env = "PW"
+access = "private"
+auth = ["key"]
+[[mount]]
+path = "/old"
+source_password_env = "PW"
+access = "private"
+auth = ["key", "basic"]
+require_tls = false
+[mount.basic.users]
+ana = "ANA"
+[[mount]]
+path = "/open"
+source_password_env = "PW"
+"#;
+
+impl Keys {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("cmx-keys-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keys = cmx_auth::Tokens::load(cmx_auth::Store::open(&dir).unwrap()).unwrap();
+        let mut text = std::collections::HashMap::new();
+        let now = cmx_auth::unix_now();
+        for (name, mounts, made, expires) in [
+            ("good", &["/k", "/old"][..], now, None),
+            ("all", &["/*"], now, None),
+            ("k", &["/k"], now, None),
+            ("expired", &["/k", "/old"], now - 100, Some(now - 50)),
+            ("elsewhere", &["/open", "/kk"], now, None),
+            ("revoked", &["/k"], now, None),
+        ] {
+            let new = cmx_auth::NewListenKey {
+                name: name.into(),
+                sub: Some("u123".into()),
+                mounts: mounts.iter().map(|m| (*m).to_owned()).collect(),
+                expires,
+            };
+            let (key, secret) = keys.create_key(None, new, made).unwrap();
+            if name == "revoked" {
+                keys.revoke_key(None, &key.id, now).unwrap();
+            }
+            text.insert(name, secret.reveal().to_owned());
+        }
+        Self { dir, text }
+    }
+
+    async fn start(&self, test: &str, limits: &str, mounts: &str) -> Srv {
+        let server = format!("state_dir = {:?}", self.dir);
+        start_with(test, &server, "", limits, mounts).await
+    }
+
+    /// Right in form, and not good for `/k`.
+    fn refused(&self) -> Vec<String> {
+        let good = &self.text["good"];
+        let mut out: Vec<String> = ["expired", "elsewhere", "revoked"]
+            .map(|n| self.text[n].clone())
+            .into();
+        out.push(format!("{}{}", &good[..14], "0".repeat(32)));
+        out.push(format!("cmxk_00000000_{}", &good[14..]));
+        out
+    }
+}
+
+/// As the password of a login.
+fn login(user: &str, password: &str) -> String {
+    let text = cmx_icy::auth::basic(user, password);
+    format!("Authorization: {text}\r\n")
+}
+
+/// Over plain HTTP through the proxy, from the client 203.0.113.`client`.
+async fn plain(srv: &Srv, client: u8, path: &str, more: &str) -> Answer {
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: radio.test\r\nX-Forwarded-For: 203.0.113.{client}\r\nX-Forwarded-Proto: http\r\n{more}\r\n"
+    );
+    srv.send("127.0.0.9", &request).await
+}
+
+const BROWSER: &str = "User-Agent: Mozilla/5.0 (X11)\r\nAccept-Language: ro\r\n";
+
+#[tokio::test]
+async fn a_listen_key_opens_every_channel_of_its_mounts() {
+    let keys = Keys::new("open");
+    let srv = keys.start("k-open", "auth_max_failures = 3", KEYED).await;
+    srv.source("/k").await;
+    for name in ["good", "all", "k"] {
+        let good = &keys.text[name];
+        for path in channels("/k") {
+            for (path, header) in [
+                (format!("{path}?key={good}"), String::new()),
+                (format!("{path}?session=abcdefgh&key={good}"), WRONG.into()),
+                (path.clone(), bearer(good)),
+                (path.clone(), login("", good)),
+                (path.clone(), login("whoever", good)),
+            ] {
+                let a = srv.get(1, &path, &header).await;
+                assert_eq!(a.status(), 200, "{path} {header}: {}", a.head);
+                assert!(a.head.contains("no-store"), "{}", a.head);
+            }
+        }
+    }
+
+    // One answer for all the others, and nobody is locked out by any number of them.
+    for path in channels("/k") {
+        let mut answers = std::collections::BTreeSet::new();
+        for bad in keys.refused() {
+            for (path, header) in [
+                (format!("{path}?key={bad}"), String::new()),
+                (path.clone(), bearer(&bad)),
+                (path.clone(), login("x", &bad)),
+            ] {
+                let a = srv.get(1, &path, &header).await;
+                answers.insert((same(&a.head), a.body().await));
+            }
+        }
+        // Passed over: this mount has no such logins.
+        for header in ["", ANA, WRONG] {
+            let a = srv.get(1, &path, header).await;
+            answers.insert((same(&a.head), a.body().await));
+        }
+        assert_eq!(answers.len(), 1, "{path}: {answers:?}");
+        let (head, _) = answers.first().unwrap();
+        assert!(head.contains(" 401 ") && head.contains("WWW-Authenticate: Basic "));
+    }
+    let good = format!("/k?key={}", keys.text["good"]);
+    assert_eq!(srv.get(1, &good, "").await.status(), 200);
+    // A browser doesn't ask its user for a name and a password that don't exist.
+    let a = srv.get(1, "/k", BROWSER).await;
+    assert!(a.head.contains("WWW-Authenticate: Bearer ") && !a.head.contains("Basic "));
+
+    // What isn't even one counts as a guess.
+    for bad in [
+        "hackme",
+        "cmxk_",
+        "cmxt_7KQ2M9XA_0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+    ] {
+        let a = srv.get(7, &format!("/k?key={bad}"), "").await;
+        assert_eq!(a.status(), 401, "{bad}");
+    }
+    assert_eq!(srv.get(7, &good, "").await.status(), 429);
+
+    // A mount that takes no keys passes them over, and so does the door for web players.
+    let platform = Platform::new();
+    let other = start("k-none", "auth_max_failures = 1", &platform.config()).await;
+    for _ in 0..3 {
+        let a = other.get(1, "/t", &bearer(&keys.text["good"])).await;
+        assert_eq!(a.status(), 401);
+    }
+    let t = format!("/t?token={}", platform.good());
+    assert_ne!(other.get(1, &t, "").await.status(), 429);
+}
+
+#[tokio::test]
+async fn old_radios_come_over_plain_http_with_a_key_only() {
+    let keys = Keys::new("plain");
+    let srv = keys.start("k-plain", "auth_max_failures = 1", KEYED).await;
+    for mount in ["/k", "/old"] {
+        srv.source(mount).await;
+    }
+    let good = &keys.text["good"];
+    for path in channels("/old") {
+        for (path, header) in [
+            (format!("{path}?key={good}"), String::new()),
+            (path.clone(), bearer(good)),
+            (path.clone(), login("x", good)),
+        ] {
+            let a = plain(&srv, 1, &path, &header).await;
+            assert_eq!(a.status(), 200, "{path} {header}: {}", a.head);
+        }
+        // Nothing else is looked at, right or wrong, so nothing is counted or given away.
+        for (path, header) in [
+            (path.clone(), ANA.to_owned()),
+            (path.clone(), WRONG.to_owned()),
+            (path.clone(), bearer("x")),
+            (format!("{path}?token=x"), String::new()),
+        ] {
+            let a = plain(&srv, 2, &path, &header).await;
+            assert_eq!(a.status(), 403, "{path} {header}: {}", a.head);
+        }
+        for bad in keys.refused() {
+            let a = plain(&srv, 2, &format!("{path}?key={bad}"), "").await;
+            assert_eq!(a.status(), 401, "{bad}");
+        }
+        assert_eq!(plain(&srv, 2, &path, "").await.status(), 401);
+        // It must not ask for ana's password here.
+        let a = plain(&srv, 2, &path, BROWSER).await;
+        assert!(
+            a.status() == 401 && !a.head.contains("Basic "),
+            "{}",
+            a.head
+        );
+        assert_eq!(srv.get(2, &path, ANA).await.status(), 200);
+    }
+    // The other mount has not asked for that.
+    for path in channels("/k") {
+        let a = plain(&srv, 1, &format!("{path}?key={good}"), "").await;
+        assert_eq!(a.status(), 403, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_reload_ends_those_whose_keys_are_not_taken_any_more() {
+    let keys = Keys::new("reload");
+    let srv = keys.start("k-reload", "", KEYED).await;
+    for mount in ["/k", "/old"] {
+        srv.source(mount).await;
+    }
+    let good = &keys.text["good"];
+    let old = format!("/old?key={good}");
+    let mut by_http = plain(&srv, 1, &old, "").await;
+    let mut titles = plain(&srv, 1, &format!("/old/metadata?key={good}"), "").await;
+    let mut by_https = srv.get(1, &old, "").await;
+    let mut ana = srv.get(1, "/old", ANA).await;
+    let mut on_k = srv.get(1, &format!("/k?key={good}"), "").await;
+    for a in [&by_http, &titles, &by_https, &ana, &on_k] {
+        assert_eq!(a.status(), 200);
+    }
+    let drops = |changes: &[Change]| {
+        let drops = changes.iter().filter(|c| c.drops);
+        let text = drops.map(|c| format!("{} {}", c.what, c.detail));
+        text.collect::<Vec<_>>()
+    };
+    let https = srv.config.replace("require_tls = false\n", "");
+    assert_eq!(
+        drops(&srv.reload(&https).await),
+        [
+            "mount /old: require_tls false → true (those who came over plain HTTP are disconnected) (2 connected)"
+        ]
+    );
+    assert!(by_http.ends().await && titles.ends().await);
+    assert!(!by_https.ends().await);
+    assert_eq!(plain(&srv, 1, &old, "").await.status(), 403);
+
+    let none = https.replace("auth = [\"key\", \"basic\"]", "auth = [\"basic\"]");
+    assert_eq!(
+        drops(&srv.reload(&none).await),
+        [
+            "mount /old: auth key, basic → basic (those with a listen key are disconnected) (1 connected)"
+        ]
+    );
+    assert!(by_https.ends().await);
+    assert!(!ana.ends().await && !on_k.ends().await);
+    assert_eq!(srv.get(1, &old, "").await.status(), 401);
+}
+
+#[tokio::test]
+async fn a_listen_key_goes_where_it_is_for() {
+    let keys = Keys::new("move");
+    let config = KEYED.replacen(
+        "auth = [\"key\"]",
+        "auth = [\"key\"]\nfallback = \"/old\"",
+        1,
+    );
+    let srv = keys.start("k-move", "", &config).await;
+    srv.source("/old").await;
+    // What /k plays while nobody is on air there.
+    let mut stays = srv.get(1, &format!("/k?key={}", keys.text["k"]), "").await;
+    let goes = srv
+        .get(2, &format!("/k?key={}", keys.text["good"]), "")
+        .await;
+    for a in [&stays, &goes] {
+        assert_eq!(a.status(), 200);
+    }
+    let asked = srv
+        .get(1, &format!("/old?key={}", keys.text["k"]), "")
+        .await;
+    assert_eq!(asked.status(), 401);
+    let request = format!(
+        "GET /admin/moveclients?mount=/k&destination=/old HTTP/1.1\r\nHost: localhost\r\n{ADMIN}\r\n"
+    );
+    assert_eq!(srv.send("127.0.0.1", &request).await.status(), 200);
+    let now = || ["/k", "/old"].map(|m| srv.mounts.stats(m).unwrap().listeners);
+    for _ in 0..30 {
+        if now() == [1, 1] {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(now(), [1, 1]);
+    assert!(!stays.ends().await);
+    // It counts where it is now.
+    let none = srv
+        .config
+        .replace(
+            "auth = [\"key\", \"basic\"]\nrequire_tls = false",
+            "auth = [\"basic\"]",
+        )
+        .replace("\nfallback = \"/old\"", "");
+    let changes = srv.reload(&none).await;
+    let auth = changes
+        .iter()
+        .find(|c| c.what == "mount /old: auth")
+        .unwrap();
+    assert!(auth.detail.ends_with("(1 connected)"), "{}", auth.detail);
+}
+
+#[tokio::test]
+async fn without_a_state_file_no_key_gets_in() {
+    let keys = Keys::new("broken");
+    std::fs::write(keys.dir.join("state.redb"), "This is not a database.").unwrap();
+    let broken = keys.start("k-broken", "", KEYED).await;
+    let none = start("k-off", "", KEYED).await;
+    for srv in [broken, none] {
+        srv.source("/old").await;
+        for bad in [&keys.text["good"], &keys.text["revoked"]] {
+            let a = srv.get(1, &format!("/old?key={bad}"), "").await;
+            assert_eq!(a.status(), 503, "{}", a.head);
+            assert!(a.head.contains("Retry-After"), "{}", a.head);
+        }
+        assert_eq!(srv.get(1, "/old", ANA).await.status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn a_relay_pulls_with_a_listen_key() {
+    let keys = Keys::new("relay");
+    let origin = keys.start("k-origin", "", KEYED).await;
+    origin.source("/k").await;
+    let config = format!(
+        "[[mount]]\npath = \"/r\"\n[mount.relay]\nurl = \"http://{}/k\"\nusername = \"edge\"\npassword_env = \"RELAY\"\n",
+        origin.addr
+    );
+    let edge = start_with("k-edge", "", &keys.text["k"], "", &config).await;
+    for _ in 0..100 {
+        if edge.mounts.stats("/r").unwrap().content_type.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(edge.get(1, "/r", "").await.status(), 200);
 }

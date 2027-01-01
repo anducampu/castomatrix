@@ -184,6 +184,16 @@ cors_origins = []
 # access = "private"
 # auth = ["token"]                 # or ["token", "basic"]
 
+# A private mount for radios and other devices that keep one address for years: each gets a listen key of its own,
+# https://stream.example.com/members?key=cmxk_... The keys are in the state file (server.state_dir).
+# [[mount]]
+# path = "/members"
+# source_password_env = "CMX_SOURCE_MEMBERS"
+# access = "private"
+# auth = ["key"]                   # or together with "token" and "basic"
+# require_tls = true               # false: listen keys, and nothing else, are also taken over plain HTTP, where
+#                                  # anybody on the way can read them. For radios that can't do HTTPS
+
 # A mount that takes its stream from another server (Icecast, Castomatrix or another ICY server).
 # An encoder that publishes here replaces the relay, and gives the mount back when it leaves.
 # [[mount]]

@@ -515,17 +515,21 @@ where
             tracing::debug!(%peer, mount = %mount.path, "refused by the mount's allow_cidrs or deny_cidrs");
             ctx.gate.refused(Refused::Mount, peer.address());
         }
-        if let Some(r) = way.instead(&head, &mount.config().settings, cors) {
+        if let Some(r) = way.instead(&head, &mount.config(), cors) {
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }
         let config = mount.config();
         let tokens = matches!(routed, Ok(Route::Api { .. }));
         // Boxed: in place it would make every connection's future bigger.
-        match Box::pin(crate::admission::admit(&ctx, mount, &head, peer, tokens)).await {
+        match Box::pin(crate::admission::admit(
+            &ctx, mount, &head, peer, tokens, private,
+        ))
+        .await
+        {
             Ok(a) => admitted = Some(a),
             Err(denied) => {
-                let r = denied.answer(&head, &config, cors);
+                let r = denied.answer(&head, &config, cors, private);
                 reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
                 return None;
             }

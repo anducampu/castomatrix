@@ -2509,6 +2509,8 @@
               "valid_too_long",
               "wrong_mount",
               "wrong_address",
+              "unknown_listen_key",
+              "expired_listen_key",
               "mount_in_use",
               "closed",
               "idle",

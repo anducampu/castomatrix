@@ -195,7 +195,7 @@ where
     }
     // A reload since it logged in, which may be as long ago as the wait.
     if mount.admits(user.as_ref()).is_none() {
-        let r = crate::admission::Denied::Login.answer(&head, &config, false);
+        let r = crate::admission::Denied::Login.answer(&head, &config, false, https);
         reply(&mut stream, &r).await;
         return None;
     }
@@ -725,7 +725,7 @@ fn relocate<S>(l: &mut Playing<S>) -> bool {
     let to = l.ctx.mounts.get(&to).filter(|to| {
         let config = to.config();
         crate::transport::admits(&config.settings, l.peer.address())
-            && crate::transport::carries(&config.settings, https)
+            && crate::transport::carries(&config, https)
             && to.admits(l.user.as_ref()).is_some()
             && pick(&l.ctx.mounts.chain(&to.path), None, true)
                 .is_some_and(|(_, next)| can_continue(&l.playing, &next))

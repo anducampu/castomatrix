@@ -11,6 +11,8 @@ use cmx_audit::{Record, TokenRef};
 use cmx_auth::store::FILE;
 use cmx_auth::{ChangeError, Permission, Presented, Refused, Store, Token, Tokens, unix_now};
 
+use cmx_core::config::{AuthMethod, Config};
+
 use crate::conn::Ctx;
 
 /// Where the state file is unless `server.state_dir` says otherwise (systemd's
@@ -84,6 +86,16 @@ impl Access {
         match self.state() {
             State::On(t) => Ok(t),
             State::Off(why) | State::Unusable(why) => Err(why),
+        }
+    }
+
+    /// Says so in the log if listeners can't come with their listen keys.
+    pub(crate) fn warn_about_keys(&self, cfg: &Config) {
+        let Err(why) = self.tokens() else {
+            return;
+        };
+        for m in cfg.mounts.iter().filter(|m| m.takes(AuthMethod::Key)) {
+            tracing::warn!(mount = %m.path, "nobody can come with a listen key: {why}");
         }
     }
 

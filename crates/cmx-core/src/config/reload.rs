@@ -175,17 +175,43 @@ fn auth_change(old: &super::MountConfig, new: &super::MountConfig) -> Option<Cha
         names.join(", ")
     };
     // Users with a password are reported one by one.
-    let drops = old.takes(AuthMethod::Token) && !new.takes(AuthMethod::Token);
+    let gone: Vec<&str> = [
+        (AuthMethod::Token, "a token"),
+        (AuthMethod::Key, "a listen key"),
+    ]
+    .into_iter()
+    .filter(|(way, _)| old.takes(*way) && !new.takes(*way))
+    .map(|(_, with)| with)
+    .collect();
+    let drops = !gone.is_empty();
     let more = if drops {
-        " (those with a token are disconnected)"
+        format!(" (those with {} are disconnected)", gone.join(" or "))
     } else {
-        ""
+        String::new()
     };
     Some(Change {
         what: format!("mount {}: auth", new.path),
         detail: format!("{} → {}{more}", names(old), names(new)),
         applied: true,
         drops,
+    })
+}
+
+/// Whether listen keys may come over plain HTTP.
+fn require_tls_change(old: &super::MountConfig, new: &super::MountConfig) -> Option<Change> {
+    if old.require_tls == new.require_tls || !old.is_private() || !new.is_private() {
+        return None;
+    }
+    let detail = if new.require_tls {
+        "false → true (those who came over plain HTTP are disconnected)"
+    } else {
+        "true → false (listen keys are taken over plain HTTP too)"
+    };
+    Some(Change {
+        what: format!("mount {}: require_tls", new.path),
+        detail: detail.to_owned(),
+        applied: true,
+        drops: new.require_tls,
     })
 }
 
@@ -288,6 +314,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
             let mut m = m.clone();
             m.relay = None;
             m.auth.clear();
+            m.require_tls = true;
             m.basic = None;
             Value::try_from(m).ok()
         };
@@ -310,6 +337,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
             });
         }
         changes.extend(auth_change(m, n));
+        changes.extend(require_tls_change(m, n));
         changes.extend(listener_changes(m, n));
         let (mv, nv) = (without_relay(m), without_relay(n));
         let mut d = Vec::new();

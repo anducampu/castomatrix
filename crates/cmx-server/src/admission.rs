@@ -26,6 +26,7 @@ use cmx_icy::request::{Method, RequestHead, Version};
 use crate::access::Identity;
 use crate::conn::{Ctx, Peer};
 use crate::cors::Cors;
+use crate::keyed::Keyed;
 use crate::logins::{Login, Secret};
 use crate::metrics::AuthKind;
 use crate::mounts::MountRuntime;
@@ -37,6 +38,8 @@ pub(crate) enum User {
     Named(Named),
     /// Whoever a platform gave a token to.
     Token(Grant),
+    /// A device with a listen key.
+    Key(Keyed),
 }
 
 impl User {
@@ -45,6 +48,7 @@ impl User {
         match self {
             Self::Named(u) => Some(&u.name),
             Self::Token(t) => t.subject(),
+            Self::Key(k) => k.key().sub.as_deref(),
         }
     }
 }
@@ -69,7 +73,7 @@ pub(crate) struct Users(HashMap<Box<str>, Arc<User>>);
 fn named(user: &Arc<User>) -> Option<&Named> {
     match &**user {
         User::Named(u) => Some(u),
-        User::Token(_) => None,
+        User::Token(_) | User::Key(_) => None,
     }
 }
 
@@ -128,6 +132,12 @@ impl Admitted {
         Self { mount, user: None }
     }
 
+    /// For one with a listen key, which [`crate::keyed`] has checked.
+    pub(crate) fn by_key(mount: Arc<MountRuntime>, user: User) -> Self {
+        let user = Some(Arc::new(user));
+        Self { mount, user }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(mount: Arc<MountRuntime>) -> Self {
         Self { mount, user: None }
@@ -156,6 +166,8 @@ pub(crate) enum Denied {
     /// Too many logins are waiting.
     Busy,
     LockedOut(Duration),
+    /// A login came over plain HTTP. It was not looked at.
+    Readable,
 }
 
 /// What a request shows to get in. One thing only: if that is refused, nothing else is tried.
@@ -164,6 +176,8 @@ enum Shown<'a> {
     Token(Cow<'a, [u8]>),
     /// One that the browser keeps.
     Cookie(&'a [u8]),
+    /// A listen key.
+    Key(Cow<'a, [u8]>),
     /// An access token, for the API.
     Api(&'a [u8]),
     Login(BasicCredentials),
@@ -171,17 +185,31 @@ enum Shown<'a> {
 
 /// What of a request counts on this mount. Other ways to log in than the mount's are passed over: a
 /// browser sends the login for one mount to all of them.
-fn shown<'a>(head: &'a RequestHead, config: &MountConfig, api_tokens: bool) -> Option<Shown<'a>> {
-    let token = config.takes(AuthMethod::Token);
+///
+/// `safe`: nobody on the way can read the request. Else only a listen key counts.
+fn shown<'a>(
+    head: &'a RequestHead,
+    config: &MountConfig,
+    api_tokens: bool,
+    safe: bool,
+) -> Option<Shown<'a>> {
+    let token = safe && config.takes(AuthMethod::Token);
+    let key = config.takes(AuthMethod::Key);
     // In the address first: it was made for this request.
-    if token && let Some(query) = head.query.as_deref() {
-        let pairs = cmx_icy::query::parse(query);
-        let sent = pairs.into_iter().find(|(k, _)| k == "token");
-        if let Some((_, sent)) = sent.filter(|(_, v)| !v.is_empty()) {
-            return Some(Shown::Token(Cow::Owned(sent)));
-        }
+    if token && let Some(sent) = in_query(head, "token") {
+        return Some(Shown::Token(Cow::Owned(sent)));
     }
+    if key && let Some(sent) = in_query(head, "key") {
+        return Some(Shown::Key(Cow::Owned(sent)));
+    }
+    let is_key = |sent: &[u8]| sent.starts_with(cmx_auth::listen_key::PREFIX.as_bytes());
     if let Some(bearer) = crate::api::bearer(head) {
+        if is_key(bearer) {
+            return key.then_some(Shown::Key(Cow::Borrowed(bearer)));
+        }
+        if !safe {
+            return None;
+        }
         return if token && !bearer.starts_with(cmx_auth::PREFIX.as_bytes()) {
             Some(Shown::Token(Cow::Borrowed(bearer)))
         } else {
@@ -189,29 +217,52 @@ fn shown<'a>(head: &'a RequestHead, config: &MountConfig, api_tokens: bool) -> O
         };
     }
     let sent = head.header("authorization").and_then(parse_basic);
-    if let Some(sent) = sent.filter(|_| config.takes(AuthMethod::Basic)) {
-        return Some(Shown::Login(sent));
+    if let Some(sent) = sent {
+        // For players and relays with no other field for it. Any user name will do.
+        if key && is_key(&sent.password) {
+            return Some(Shown::Key(Cow::Owned(sent.password)));
+        }
+        if safe && config.takes(AuthMethod::Basic) {
+            return Some(Shown::Login(sent));
+        }
     }
     let cookie = crate::auth_session::token(head).filter(|_| token);
     cookie.map(Shown::Cookie)
 }
 
+/// A parameter of the address, unless it is empty.
+fn in_query(head: &RequestHead, name: &str) -> Option<Vec<u8>> {
+    let pairs = cmx_icy::query::parse(head.query.as_deref()?);
+    let found = pairs.into_iter().find(|(k, _)| k == name)?;
+    Some(found.1).filter(|v| !v.is_empty())
+}
+
 /// Decides about a request for `mount`. `api_tokens`: one that may look at the mounts will do as well
-/// (the history is part of the API).
+/// (the history is part of the API). `safe`: it came over HTTPS, or from this machine.
 pub(crate) async fn admit(
     ctx: &Ctx,
     mount: Arc<MountRuntime>,
     head: &RequestHead,
     peer: Peer,
     api_tokens: bool,
+    safe: bool,
 ) -> Result<Admitted, Denied> {
     let config = mount.config();
     if !config.is_private() {
         return Ok(Admitted { mount, user: None });
     }
+    // `crate::transport` has refused it, unless a reload came in between.
+    if !safe && config.require_tls {
+        return Err(Denied::Readable);
+    }
     // Every browser starts without a login: that is no guess.
-    let Some(shown) = shown(head, &config, api_tokens) else {
-        return Err(Denied::Login);
+    let Some(shown) = shown(head, &config, api_tokens, safe) else {
+        let other = head.header("authorization").is_some() || in_query(head, "token").is_some();
+        return Err(if other && !safe {
+            Denied::Readable
+        } else {
+            Denied::Login
+        });
     };
     ctx.listener_lockout
         .check(peer)
@@ -220,6 +271,7 @@ pub(crate) async fn admit(
         Shown::Login(sent) => sent,
         Shown::Token(token) => return by_token(ctx, mount, &token, peer, false),
         Shown::Cookie(token) => return by_token(ctx, mount, token, peer, true),
+        Shown::Key(key) => return crate::keyed::admit(ctx, mount, &key, peer, !safe),
         Shown::Api(token) => return by_api_token(ctx, mount, token, peer),
     };
     let user = std::str::from_utf8(&sent.user)
@@ -326,6 +378,10 @@ impl Denied {
         match self {
             Self::Busy => crate::logins::busy(version),
             Self::LockedOut(left) => crate::lockout::too_many(version, left),
+            Self::Readable => {
+                let text = "over plain HTTP only with a listen key: use https://\n";
+                response::simple(version, 403, "Forbidden", &[], text, false)
+            }
             Self::Login => {
                 let text = "a login is needed\n";
                 response::simple(version, 401, "Unauthorized", ways, text, false)
@@ -334,12 +390,24 @@ impl Denied {
     }
 
     /// The answer. `cors`: it is for a JSON channel, and pages of the mount's `cors_origins` may
-    /// see it.
-    pub(crate) fn answer(self, head: &RequestHead, config: &MountConfig, cors: bool) -> Vec<u8> {
-        // Only `Basic` makes a browser ask for a name and a password.
-        let ways = [(AuthMethod::Basic, BASIC), (AuthMethod::Token, BEARER)]
+    /// see it. `safe`: as for [`admit`].
+    pub(crate) fn answer(
+        self,
+        head: &RequestHead,
+        config: &MountConfig,
+        cors: bool,
+        safe: bool,
+    ) -> Vec<u8> {
+        let key = config.takes(AuthMethod::Key);
+        // `Basic` makes a browser ask for a name and a password, so only where there are some, and
+        // not where anybody could read them. Other players wait for it before they send a login
+        // from the address, which can be a listen key.
+        let basic =
+            safe && config.takes(AuthMethod::Basic) || key && !crate::transport::is_browser(head);
+        let bearer = safe && config.takes(AuthMethod::Token) || key;
+        let ways = [(basic, BASIC), (bearer, BEARER)]
             .into_iter()
-            .filter(|(way, _)| config.takes(*way))
+            .filter(|(takes, _)| *takes)
             .map(|(_, text)| ("WWW-Authenticate", text));
         let mut answer = self.with_ways(head.version, &ways.collect::<Vec<_>>());
         if cors {

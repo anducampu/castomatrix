@@ -17,6 +17,7 @@ mod cors;
 pub mod fuzzing;
 mod gate;
 mod health;
+mod keyed;
 mod listen;
 mod lockout;
 mod logins;
@@ -53,7 +54,7 @@ use std::time::Duration;
 
 use cmx_audit::{Event, Kind, Record, Who};
 use cmx_auth::listener::Keys;
-use cmx_core::config::{Config, ListenAddress, ListenConfig, SecretsFile};
+use cmx_core::config::{AuthMethod, Config, ListenAddress, ListenConfig, SecretsFile};
 use cmx_icy::request::HeadLimits;
 use thiserror::Error;
 use tokio::net::{TcpListener, UnixListener};
@@ -238,6 +239,7 @@ impl Server {
             let dir = state.as_deref().unwrap_or(Path::new(access::STATE_DIR));
             self.ctx.audit.open(dir, state.is_some());
         }
+        self.ctx.access.warn_about_keys(&cfg);
         if defaults || socket.is_some() {
             self.control = control::bind(socket.as_deref())?;
         }
@@ -672,7 +674,7 @@ fn users_of<'a>(name: &str, cfg: &'a Config) -> Vec<(&'a str, &'a str)> {
 }
 
 /// How many clients have to go because of the change `what`, if it is one of who may listen.
-fn logged_out(what: &str, old: &Config, ctx: &Ctx) -> Option<usize> {
+fn logged_out(what: &str, old: &Config, new: &Config, ctx: &Ctx) -> Option<usize> {
     let clients =
         |(path, user): (&str, &str)| ctx.mounts.get(path).map_or(0, |m| m.clients_of(user));
     if let Some(name) = what.strip_prefix("secret ") {
@@ -689,7 +691,17 @@ fn logged_out(what: &str, old: &Config, ctx: &Ctx) -> Option<usize> {
             return Some(m.listeners() + m.push_clients());
         }
         if setting == "auth" {
-            return Some(ctx.mounts.get(&m.path)?.clients_with_tokens());
+            let here = ctx.mounts.get(&m.path)?;
+            let gone = |way| {
+                let after = new.mounts.iter().find(|n| n.path == m.path);
+                m.takes(way) && !after.is_some_and(|n| n.takes(way))
+            };
+            let tokens = gone(AuthMethod::Token).then(|| here.clients_with_tokens());
+            let keys = gone(AuthMethod::Key).then(|| here.keyed().all());
+            return Some(tokens.unwrap_or(0) + keys.unwrap_or(0));
+        }
+        if setting == "require_tls" {
+            return Some(ctx.mounts.get(&m.path)?.keyed().plain());
         }
         let user = m
             .users()
@@ -776,7 +788,7 @@ async fn apply_reload(
                 c.detail,
                 if source { ", a source" } else { "" }
             );
-        } else if let Some(clients) = logged_out(&c.what, &old, ctx) {
+        } else if let Some(clients) = logged_out(&c.what, &old, &cfg, ctx) {
             somebody |= clients > 0;
             c.detail = format!("{} ({clients} connected)", c.detail);
         }
@@ -843,6 +855,7 @@ async fn apply_reload(
         let open = move || ctx.access.open(cfg.server.state_dir.as_deref());
         let _ = tokio::task::spawn_blocking(open).await;
     }
+    ctx.access.warn_about_keys(&cfg);
 
     // Before any listener needs it.
     if let Some(certificates) = certificates {

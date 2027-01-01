@@ -129,6 +129,8 @@ pub(crate) struct MountRuntime {
     listener_peak: AtomicUsize,
     /// Metadata push-channel (SSE) clients of this mount, limited like listeners.
     push_clients: AtomicUsize,
+    /// Of both, those with a listen key.
+    keyed: Arc<crate::keyed::Clients>,
     /// Counters for `/metrics`.
     metrics: crate::metrics::MountMetrics,
     /// Current metadata; `None` until the first update. Sent only under `meta_log`'s lock.
@@ -665,6 +667,7 @@ impl MountRuntime {
             wanted: Notify::new(),
             listener_peak: AtomicUsize::new(0),
             push_clients: AtomicUsize::new(0),
+            keyed: Arc::default(),
             metrics: crate::metrics::MountMetrics::default(),
             meta: watch::Sender::new(None),
             meta_log: Mutex::new(MetaLog {
@@ -789,11 +792,16 @@ impl MountRuntime {
             .admit(token, &self.path, client, now)
     }
 
+    /// Who is here with a listen key.
+    pub(crate) fn keyed(&self) -> &Arc<crate::keyed::Clients> {
+        &self.keyed
+    }
+
     /// Listeners and metadata clients who came with a token.
     pub(crate) fn clients_with_tokens(&self) -> usize {
         let config = self.config();
         let named: usize = config.users().map(|(name, _)| self.clients_of(name)).sum();
-        (self.listeners() + self.push_clients()).saturating_sub(named)
+        (self.listeners() + self.push_clients()).saturating_sub(named + self.keyed.all())
     }
 
     /// Listeners and metadata clients logged in as `name`.
@@ -819,6 +827,10 @@ impl MountRuntime {
                 .as_ref()
                 .filter(|keys| keys.still_opens(grant, &self.path))
                 .map(|_| Some(Arc::clone(user))),
+            User::Key(key) => key.may_hear(&self.path, &self.config()).then(|| {
+                let moved = key.on(&self.keyed).map(|k| Arc::new(User::Key(k)));
+                Some(moved.unwrap_or_else(|| Arc::clone(user)))
+            }),
         }
     }
 

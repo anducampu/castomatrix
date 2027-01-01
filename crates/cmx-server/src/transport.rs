@@ -1,7 +1,9 @@
 //! Which of a mount's clients may use plain HTTP, which HTTPS, and who is sent from one to the
 //! other (spec "Network listeners" → per mount). For listening and the mount's metadata channels.
 
-use cmx_core::config::{Access, Config, ListenConfig, MountSettings, RedirectToHttps, Transport};
+use cmx_core::config::{
+    Access, Config, ListenConfig, MountConfig, MountSettings, RedirectToHttps, Transport,
+};
 use cmx_icy::request::{Method, RequestHead};
 
 use crate::response;
@@ -43,16 +45,19 @@ pub(crate) fn listed(mount: &MountSettings, client: Option<std::net::IpAddr>) ->
     mount.access == Access::Public && admits(mount, client)
 }
 
-/// How the mount is served: a private one over HTTPS, so that nobody can read the logins.
-fn transport(mount: &MountSettings) -> Transport {
-    match mount.access {
-        Access::Public => mount.transport,
-        Access::Private => Transport::HttpsOnly,
+/// How the mount is served: a private one over HTTPS, so that nobody can read the logins. With
+/// `require_tls = false` a request over plain HTTP goes on to [`crate::admission`], which takes
+/// listen keys only.
+fn transport(mount: &MountConfig) -> Transport {
+    match mount.settings.access {
+        Access::Public => mount.settings.transport,
+        Access::Private if mount.require_tls => Transport::HttpsOnly,
+        Access::Private => Transport::Any,
     }
 }
 
 /// Whether the mount may be heard over this kind of connection.
-pub(crate) fn carries(mount: &MountSettings, https: bool) -> bool {
+pub(crate) fn carries(mount: &MountConfig, https: bool) -> bool {
     match transport(mount) {
         Transport::Any => true,
         Transport::HttpsOnly => https,
@@ -87,9 +92,10 @@ impl Way<'_> {
     pub(crate) fn instead(
         &self,
         head: &RequestHead,
-        mount: &MountSettings,
+        config: &MountConfig,
         cors: bool,
     ) -> Option<Vec<u8>> {
+        let mount = &config.settings;
         let answer = |status, reason, location: Option<&str>, text| {
             let mut extra = Vec::new();
             if let Some(l) = location {
@@ -112,7 +118,7 @@ impl Way<'_> {
         if self.local && mount.access == Access::Private {
             return None;
         }
-        match (self.https, transport(mount)) {
+        match (self.https, transport(config)) {
             (true, Transport::HttpOnly) => {
                 return refused("this mount is served over plain HTTP only: use http://\n");
             }
@@ -141,7 +147,7 @@ impl Way<'_> {
             }
             tracing::debug!(path = %head.path, "not redirected to HTTPS: no certificate or hostnames entry for the requested host");
         }
-        if transport(mount) == Transport::HttpsOnly {
+        if transport(config) == Transport::HttpsOnly {
             return refused("this mount is served over HTTPS only: use https://\n");
         }
         None
@@ -201,7 +207,7 @@ mod tests {
             local: false,
             client: None,
         };
-        way.instead(&head(raw), &cfg.mounts[0].settings, false)
+        way.instead(&head(raw), &cfg.mounts[0], false)
             .map(|r| String::from_utf8(r).unwrap())
     }
 

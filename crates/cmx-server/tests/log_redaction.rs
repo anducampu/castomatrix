@@ -134,6 +134,21 @@ async fn credentials_never_reach_the_log() {
         }
     }
     access.push(format!("cmxt_00000000_{}", "7".repeat(32)));
+    // Listen keys: one that works, one for another mount, one that is too old, and no such key.
+    let mut listen = vec![format!("cmxk_00000000_{}", "8".repeat(32))];
+    {
+        let keys = Tokens::load(Store::open(&state).unwrap()).unwrap();
+        for (mount, expires) in [("/k", None), ("/b", None), ("/k", Some(5))] {
+            let new = cmx_auth::NewListenKey {
+                name: "Radio".into(),
+                sub: Some("u9".into()),
+                mounts: vec![mount.into()],
+                expires,
+            };
+            let (_, secret) = keys.create_key(None, new, 1).unwrap();
+            listen.push(secret.reveal().to_owned());
+        }
+    }
     // Listener tokens: one that works, an old one, and a forged one.
     let platform = PrivateKey::generate(Algorithm::EdDsa).unwrap();
     let now = cmx_auth::unix_now();
@@ -150,7 +165,7 @@ async fn credentials_never_reach_the_log() {
     let listener_tokens = format!(
         "[[mount]]\npath = \"/p\"\naccess = \"private\"\nauth = [\"token\"]\n[listener_tokens]\naudience = \"a\"\n[[listener_tokens.key]]\nid = \"k1\"\nalgorithm = \"EdDSA\"\npublic_key = \"{}\"\n",
         platform.public()
-    );
+    ) + "[[mount]]\npath = \"/k\"\naccess = \"private\"\nauth = [\"key\"]\nrequire_tls = false\n";
     let cfg = Config::parse(
         &(format!("[server]\nstate_dir = {state:?}\n")
             + r#"
@@ -300,6 +315,24 @@ metadata_password_env = "META"
         requests.push(get(&format!("/live/metadata.json?token={token}"), ""));
         requests.push(get(&format!("/p?token={token}"), ""));
     }
+    let mut by_key = tokio::task::JoinSet::new();
+    for key in &listen {
+        // From this machine, and over plain HTTP from elsewhere.
+        for host in ["localhost", "x"] {
+            for path in ["/k", "/k/metadata", "/k/metadata.json", "/live", "/p"] {
+                let login = basic("radio", key);
+                for (query, more) in [
+                    (format!("?key={key}"), String::new()),
+                    (String::new(), format!("Authorization: Bearer {key}\r\n")),
+                    (String::new(), format!("Authorization: {login}\r\n")),
+                ] {
+                    let r = format!("GET {path}{query} HTTP/1.1\r\nHost: {host}\r\n{more}\r\n");
+                    by_key.spawn(async move { send(addr, r.as_bytes()).await });
+                }
+            }
+        }
+    }
+    by_key.join_all().await;
     // Before the lockout.
     for token in &access {
         requests.insert(0, get(&format!("{updinfo}&pass={token}"), ""));
@@ -335,6 +368,8 @@ metadata_password_env = "META"
         "token_used",
         "wrong_signature",
         "expired_token",
+        "unknown_listen_key",
+        "expired_listen_key",
     ];
     let read = || {
         let files = std::fs::read_dir(state.join("audit")).unwrap();
@@ -366,6 +401,8 @@ metadata_password_env = "META"
         "token refused",
         "listener came with a token",
         "listener refused: token",
+        "listener came with a listen key",
+        "listener refused: listen key",
         "listener's cookie is not good",
         "the server answered 401",
         "relay redirected",
@@ -397,6 +434,10 @@ metadata_password_env = "META"
         for user in ["source", "admin", "playout"] {
             forms.push(base64(format!("{user}:{token}").as_bytes()));
         }
+    }
+    for key in &listen {
+        forms.push(key.rsplit('_').next().unwrap().to_owned());
+        forms.push(base64(format!("radio:{key}").as_bytes()));
     }
     for token in &signed {
         // Header, claims and signature.
