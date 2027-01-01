@@ -814,8 +814,13 @@ impl MountRuntime {
     /// Whether a client that logged in as `user` may have what this mount sends, here or after a
     /// reload: the user it is here. `Some(None)`: nobody has to log in.
     pub(crate) fn admits(&self, user: Option<&Arc<User>>) -> Option<Option<Arc<User>>> {
+        let moved = |key: &crate::keyed::Keyed| key.on(&self.keyed).map(|k| Arc::new(User::Key(k)));
         if !self.config().is_private() {
-            return Some(user.cloned());
+            let counted_here = user.and_then(|u| match &**u {
+                User::Key(key) => moved(key),
+                User::Named(_) | User::Token(_) => None,
+            });
+            return Some(counted_here.or_else(|| user.cloned()));
         }
         let passwords = self.passwords.read();
         let passwords = passwords.unwrap_or_else(PoisonError::into_inner);
@@ -827,10 +832,9 @@ impl MountRuntime {
                 .as_ref()
                 .filter(|keys| keys.still_opens(grant, &self.path))
                 .map(|_| Some(Arc::clone(user))),
-            User::Key(key) => key.may_hear(&self.path, &self.config()).then(|| {
-                let moved = key.on(&self.keyed).map(|k| Arc::new(User::Key(k)));
-                Some(moved.unwrap_or_else(|| Arc::clone(user)))
-            }),
+            User::Key(key) => key
+                .may_hear(&self.path, &self.config())
+                .then(|| Some(moved(key).unwrap_or_else(|| Arc::clone(user)))),
         }
     }
 
@@ -1051,6 +1055,18 @@ impl MountRuntime {
             .clone();
         for d in &dependents {
             d.signal();
+        }
+    }
+
+    /// Makes the mount's own listeners and metadata clients check whether they may still be here.
+    pub(crate) fn look_again(&self) {
+        let dependents = self.dependents.read();
+        let dependents = dependents.unwrap_or_else(PoisonError::into_inner);
+        let own = dependents
+            .iter()
+            .find(|d| Arc::ptr_eq(&d.counter, &self.chain_changed));
+        if let Some(own) = own {
+            own.signal();
         }
     }
 

@@ -6,5 +6,6 @@
 pub mod audit;
 pub mod hash_password;
 pub mod import;
+pub mod listen_key;
 pub mod listener_token;
 pub mod token;

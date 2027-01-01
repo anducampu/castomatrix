@@ -775,3 +775,87 @@ async fn a_relay_is_two_lines_however_often_it_reconnects() {
     let url = relayed[0]["url"].as_str().unwrap();
     assert!(url.contains("/a") && !url.contains("secret"), "{url}");
 }
+
+#[tokio::test]
+async fn what_happens_to_a_listen_key_is_a_line_with_its_id() {
+    const MOUNT: &str = r#"
+[[mount]]
+path = "/k"
+access = "private"
+auth = ["key"]
+require_tls = false
+"#;
+    let mut srv = start("listen-key", MOUNT).await;
+    let new = json!({ "name": "site", "role": "keys", "mounts": ["/k"] });
+    let (_, site) = srv.local("POST", "/api/v1/tokens", &new.to_string()).await;
+    let auth = format!("Bearer {}", site["token"].as_str().unwrap());
+    let ask = async |method, path: &str, body| {
+        let (status, body) = srv.ask("127.0.0.20", method, path, &auth, body).await;
+        assert!(status < 300, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let keys = "/api/v1/listen-keys";
+    let body = r#"{"name":"radio","sub":"u123","mounts":["/k"],"expires_in":1}"#;
+    let made = ask("POST", keys, body).await;
+    let (id, key) = (made["id"].as_str().unwrap(), made["key"].as_str().unwrap());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Too old, and only its ID was known.
+    for text in [key.to_owned(), format!("cmxk_{id}_{}", "0".repeat(32))] {
+        let path = format!("/k?key={text}");
+        assert_eq!(srv.ask("127.0.0.30", "GET", &path, "", "").await.0, 401);
+    }
+    ask("GET", keys, "").await;
+    let path = format!("{keys}/{id}");
+    ask("PATCH", &path, r#"{"name":"car","expires_in":null}"#).await;
+    ask("DELETE", &path, "").await;
+    let (status, found) = srv
+        .local("GET", &format!("/api/v1/audit?token={id}"), "")
+        .await;
+    assert_eq!(status, 200);
+    assert!(found["events"].as_array().unwrap().len() >= 3, "{found}");
+
+    let lines: Vec<Value> = srv
+        .stop()
+        .await
+        .iter()
+        .map(short)
+        .filter(|l| !l["event"].as_str().unwrap().starts_with("server_"))
+        .collect();
+    let by = json!({ "kind": "token", "id": site["id"], "name": "site" });
+    let line = |event: &str, name: &str, more: Value| {
+        let mut l = json!({ "event": event, "by": by, "address": "127.0.0.20",
+            "listen_key": { "id": id, "name": name } });
+        l.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        l
+    };
+    let mut created = lines
+        .iter()
+        .find(|l| l["event"] == "listen_key_created")
+        .unwrap()
+        .clone();
+    assert!(created.as_object_mut().unwrap().remove("expires").is_some());
+    assert_eq!(
+        created,
+        line("listen_key_created", "radio", json!({ "mounts": ["/k"] }))
+    );
+    let refused = |reason: &str| json!({ "event": "login_refused", "mount": "/k", "address": "127.0.0.30", "reason": reason, "count": 1 });
+    let mut expired = refused("expired_listen_key");
+    expired["listen_key"] = json!({ "id": id, "name": "radio" });
+    for expected in [
+        line(
+            "listen_key_changed",
+            "car",
+            json!({ "mounts": ["/k"], "connections": 0 }),
+        ),
+        line("listen_key_revoked", "car", json!({ "connections": 0 })),
+        expired,
+        refused("unknown_listen_key"),
+        json!({ "event": "token_used", "by": by, "address": "127.0.0.20", "used_for": "listen_keys", "count": 1 }),
+    ] {
+        assert!(lines.contains(&expected), "{expected:#}\nin {lines:#?}");
+    }
+    let all = serde_json::to_string(&lines).unwrap();
+    assert!(!all.contains("cmxk_") && !all.contains("u123"), "{all}");
+}

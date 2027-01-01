@@ -26,6 +26,7 @@ fn a_record_with_everything_fits_the_schema() {
         by: Some(Who::token("7KQ2M9XA", "Ana")),
         address: Some("203.0.113.7".into()),
         token: Some(TokenRef::new("7KQ2M9XA", "Ana")),
+        listen_key: Some(TokenRef::new("3VX8R1TC", "Kitchen radio")),
         source: Some(Who::new(Kind::Password)),
         reason: Some("x"),
         detail: Some("x".into()),

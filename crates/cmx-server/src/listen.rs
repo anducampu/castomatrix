@@ -300,6 +300,7 @@ where
         address: peer.address(),
         player: head.header_str("user-agent"),
         user: user.as_ref().and_then(|u| u.name()),
+        listen_key: user.as_ref().and_then(|u| u.listen_key()),
         https,
     };
     let guard = ctx.sessions.register(&session, path, &joined);

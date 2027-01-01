@@ -199,3 +199,72 @@ fn killed(round: u64) -> usize {
     let _ = std::fs::remove_dir_all(&dir);
     sent.len()
 }
+
+#[test]
+fn listen_keys_are_made_listed_and_revoked() {
+    let dir = folder("listen-key");
+    let server = Server::start(&dir);
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .arg("listen-key")
+            .args(args)
+            .arg("--socket")
+            .arg(dir.join("control.sock"))
+            .output()
+            .unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (out.status.success(), text(out.stdout), text(out.stderr))
+    };
+    let radio = ["create", "--name", "Kitchen radio", "--sub", "u 1&x"];
+    let more = [
+        "--mount",
+        "/premium/*",
+        "--mount",
+        "/live",
+        "--expires",
+        "52w",
+    ];
+    let (ok, key, hint) = run(&[&radio[..], &more].concat());
+    assert!(
+        ok && key.starts_with("cmxk_") && key.trim_end().len() == 46,
+        "{key}{hint}"
+    );
+    assert!(
+        hint.contains("only now") && !hint.contains("cmxk_"),
+        "{hint}"
+    );
+    assert!(run(&["create", "--name", "Car", "--mount", "/live"]).0);
+    let id = &key[5..13];
+
+    let (_, all, _) = run(&["list"]);
+    assert_eq!(all.lines().count(), 3, "{all}");
+    let (_, one, _) = run(&["list", "--sub", "u 1&x"]);
+    assert!(
+        one.lines().count() == 2 && one.contains(id) && one.contains("/premium/*,/live"),
+        "{one}"
+    );
+    let (_, json, _) = run(&["list", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 2);
+
+    assert_eq!(
+        run(&["revoke", id]),
+        (true, format!("{id} revoked\n"), String::new())
+    );
+    for bad in [
+        &["revoke", id][..],
+        &["revoke", "a/b"],
+        &["create", "--name", "x", "--mount", "live"],
+        &["create", "--name", "x"],
+    ] {
+        let (ok, out, err) = run(bad);
+        assert!(!ok && out.is_empty() && !err.is_empty(), "{bad:?}");
+    }
+    let log = server.audit(&["--token", id]);
+    assert!(
+        log.contains(&format!("listen key {id} \"Kitchen radio\"")),
+        "{log}"
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

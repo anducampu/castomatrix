@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cmx_api::answers::{ListenerMove, NewToken, Reload, TokenChange};
+use cmx_api::answers::{
+    ListenKeyChange, ListenerMove, NewListenKey, NewToken, Reload, TokenChange,
+};
 use cmx_api::{Endpoint, OPENAPI};
 use serde_json::{Value, json};
 
@@ -127,6 +129,40 @@ fn requests_fit_their_schemas() {
         let taken = serde_json::from_value::<TokenChange>(body.clone()).is_ok();
         check("TokenChange", body, taken, expected);
     }
+    for (body, expected) in [
+        (json!({ "name": "x", "mounts": ["/a/*"] }), true),
+        (
+            json!({ "name": "x", "sub": "u1", "mounts": ["/a"], "expires_in": 60 }),
+            true,
+        ),
+        (
+            json!({ "name": "x", "sub": null, "mounts": ["/a"], "expires_in": null }),
+            true,
+        ),
+        (json!({ "name": "x" }), false),
+        (json!({ "name": "x", "mounts": ["/a"], "key": "y" }), false),
+    ] {
+        let taken = serde_json::from_value::<NewListenKey>(body.clone()).is_ok();
+        check("NewListenKey", body, taken, expected);
+    }
+    for (body, expected) in [
+        (json!({}), true),
+        (json!({ "name": "x", "mounts": ["/a"] }), true),
+        (json!({ "expires_in": null }), true),
+        (json!({ "name": null }), false),
+        (json!({ "mounts": null }), false),
+        (json!({ "expires_in": -1 }), false),
+        (json!({ "sub": "u2" }), false),
+    ] {
+        let taken = serde_json::from_value::<ListenKeyChange>(body.clone()).is_ok();
+        check("ListenKeyChange", body, taken, expected);
+    }
+    let change: ListenKeyChange = serde_json::from_value(json!({ "expires_in": null })).unwrap();
+    assert_eq!(
+        change.expires_in,
+        Some(None),
+        "not the same as no such field"
+    );
 }
 
 /// The audit log's lines are described twice: for those who read the files and for those who use the API.

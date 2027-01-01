@@ -132,6 +132,8 @@ pub struct Listener {
     pub player: Option<String>,
     /// Who logged in; `None` on a public mount.
     pub user: Option<String>,
+    /// The ID of the listen key it came with.
+    pub listen_key: Option<String>,
     pub since: String,
     pub https: bool,
     /// Connected with this ID. The rest is about the newest of them.
@@ -258,4 +260,82 @@ pub struct TokenRevoked<'a> {
     pub id: &'a str,
     /// The mounts whose source was cut off.
     pub sources_ended: Vec<String>,
+}
+
+/// `GET /listen-keys`
+#[derive(Debug, Serialize)]
+pub struct ListenKeys<'a> {
+    pub listen_keys: Vec<ListenKey<'a>>,
+    /// Ask again with `after` set to this. `None`: these were the last.
+    pub next: Option<String>,
+}
+
+/// A listen key as it is shown.
+#[derive(Debug, Serialize)]
+pub struct ListenKey<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    /// The platform's own ID of the user it is for.
+    pub sub: Option<&'a str>,
+    /// Paths, or all below one: `/premium/*`.
+    pub mounts: Vec<String>,
+    pub created: String,
+    pub expires: Option<String>,
+    pub expired: bool,
+    pub last_used: Option<String>,
+    /// Only in the answer that makes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<&'a str>,
+}
+
+/// `POST /listen-keys` takes this.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewListenKey {
+    pub name: String,
+    #[serde(default)]
+    pub sub: Option<String>,
+    pub mounts: Vec<String>,
+    /// Seconds from now. Without it the key doesn't expire.
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+}
+
+/// `PATCH /listen-keys/{id}` takes this. What isn't there stays.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenKeyChange {
+    #[serde(default, deserialize_with = "given")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    pub mounts: Option<Vec<String>>,
+    /// Seconds from now. `Some(None)`, `null`: it never expires.
+    #[serde(default, deserialize_with = "given")]
+    pub expires_in: Option<Option<u64>>,
+}
+
+/// A field that is there, so that `null` is not the same as none.
+fn given<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// The answer to `PATCH /listen-keys/{id}`: the key as it is now.
+#[derive(Debug, Serialize)]
+pub struct ListenKeyChanged<'a> {
+    #[serde(flatten)]
+    pub key: ListenKey<'a>,
+    /// Connections that it no longer lets in.
+    pub disconnected: usize,
+}
+
+/// `DELETE /listen-keys/{id}`
+#[derive(Debug, Serialize)]
+pub struct ListenKeyRevoked<'a> {
+    pub id: &'a str,
+    /// Connections that came with it.
+    pub disconnected: usize,
 }

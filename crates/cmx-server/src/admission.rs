@@ -51,6 +51,14 @@ impl User {
             Self::Key(k) => k.key().sub.as_deref(),
         }
     }
+
+    /// The ID of the listen key they came with.
+    pub(crate) fn listen_key(&self) -> Option<&str> {
+        match self {
+            Self::Named(_) | Self::Token(_) => None,
+            Self::Key(k) => Some(&k.key().id),
+        }
+    }
 }
 
 /// A user with a password.

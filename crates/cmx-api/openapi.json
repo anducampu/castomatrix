@@ -43,6 +43,10 @@
     {
       "name": "tokens",
       "description": "Access tokens"
+    },
+    {
+      "name": "listen keys",
+      "description": "Permanent logins for listeners' devices"
     }
   ],
   "paths": {
@@ -139,7 +143,7 @@
           {
             "name": "token",
             "in": "query",
-            "description": "Only what the token with this ID did, or what was done to it.",
+            "description": "Only what the token with this ID did, or what was done to it; or what was done with this listen key.",
             "schema": {
               "type": "string"
             }
@@ -166,6 +170,9 @@
                 "token_changed",
                 "token_revoked",
                 "token_used",
+                "listen_key_created",
+                "listen_key_changed",
+                "listen_key_revoked",
                 "state_copied",
                 "reloaded",
                 "reload_refused",
@@ -1048,6 +1055,256 @@
           }
         }
       }
+    },
+    "/listen-keys": {
+      "get": {
+        "operationId": "listListenKeys",
+        "summary": "Listen keys",
+        "tags": [
+          "listen keys"
+        ],
+        "description": "A token with the role keys sees only those for its own mounts.",
+        "x-role": "keys",
+        "parameters": [
+          {
+            "name": "sub",
+            "in": "query",
+            "description": "Only this user's.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many, at most.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Go on after this (next of the answer before).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A part of the list, the oldest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenKeys"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createListenKey",
+        "summary": "Make a listen key",
+        "tags": [
+          "listen keys"
+        ],
+        "description": "A token with the role keys can make them only for its own mounts.",
+        "x-role": "keys",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewListenKey"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The key; its text is shown only here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MadeListenKey"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/listen-keys/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9A-Z]{8}$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getListenKey",
+        "summary": "A listen key",
+        "tags": [
+          "listen keys"
+        ],
+        "description": "A token with the role keys sees only those for its own mounts.",
+        "x-role": "keys",
+        "responses": {
+          "200": {
+            "description": "The key, without its text.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenKey"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "changeListenKey",
+        "summary": "Change or renew a listen key",
+        "tags": [
+          "listen keys"
+        ],
+        "description": "Its text stays the same, so the device needs no new address. Whoever listens to a mount that it no longer opens is disconnected.",
+        "x-role": "keys",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ListenKeyChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The key as it is now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenKeyChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "revokeListenKey",
+        "summary": "Revoke a listen key",
+        "tags": [
+          "listen keys"
+        ],
+        "description": "Whoever listens with it is disconnected.",
+        "x-role": "keys",
+        "responses": {
+          "200": {
+            "description": "It is refused from now on.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListenKeyRevoked"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1513,6 +1770,7 @@
           "address",
           "player",
           "user",
+          "listen_key",
           "since",
           "https",
           "connections"
@@ -1543,7 +1801,14 @@
               "string",
               "null"
             ],
-            "description": "Who logged in, on a private mount: the user name, or the sub of a signed token. null: nobody had to, or the token has no sub."
+            "description": "Who logged in, on a private mount: the user name, or the sub of a signed token or a listen key. null: nobody had to, or there is no sub."
+          },
+          "listen_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The ID of the listen key it came with. null: without one. other: there are more than 65,000 different ones."
           },
           "since": {
             "type": "string",
@@ -2067,6 +2332,327 @@
           }
         }
       },
+      "ListenKey": {
+        "type": "object",
+        "description": "A listen key, without its text.",
+        "required": [
+          "id",
+          "name",
+          "sub",
+          "mounts",
+          "created",
+          "expires",
+          "expired",
+          "last_used"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Public: shown in lists and logs.",
+            "pattern": "^[0-9A-Z]{8}$"
+          },
+          "name": {
+            "type": "string",
+            "description": "Which device it is for."
+          },
+          "sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Your own ID of the user, as in signed tokens."
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "A mount, such as /live, or all below one: /premium/*.",
+              "pattern": "^/"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "created": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: never.",
+            "format": "date-time"
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "last_used": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: never. Written down once a minute.",
+            "format": "date-time"
+          }
+        }
+      },
+      "ListenKeys": {
+        "type": "object",
+        "description": "Listen keys, the oldest first.",
+        "required": [
+          "listen_keys",
+          "next"
+        ],
+        "properties": {
+          "listen_keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListenKey"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ask again with after set to this, and the same sub. null: these were the last."
+          }
+        }
+      },
+      "NewListenKey": {
+        "type": "object",
+        "description": "What to make: one key for one device, so that one can be revoked alone.",
+        "required": [
+          "name",
+          "mounts"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "description": "Which device it is for. Kept as sent: no personal data, please."
+          },
+          "sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Your own ID of the user, as in signed tokens: no name or e-mail address, please."
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "A mount, such as /live, or all below one: /premium/*.",
+              "pattern": "^/"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "expires_in": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Seconds from now. Without it the key does not expire."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MadeListenKey": {
+        "type": "object",
+        "description": "A new listen key.",
+        "required": [
+          "id",
+          "name",
+          "sub",
+          "mounts",
+          "created",
+          "expires",
+          "expired",
+          "last_used",
+          "key"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Public: shown in lists and logs.",
+            "pattern": "^[0-9A-Z]{8}$"
+          },
+          "name": {
+            "type": "string",
+            "description": "Which device it is for."
+          },
+          "sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Your own ID of the user, as in signed tokens."
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "A mount, such as /live, or all below one: /premium/*.",
+              "pattern": "^/"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "created": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: never.",
+            "format": "date-time"
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "last_used": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: never. Written down once a minute.",
+            "format": "date-time"
+          },
+          "key": {
+            "type": "string",
+            "description": "Its text, shown only now."
+          }
+        }
+      },
+      "ListenKeyChange": {
+        "type": "object",
+        "description": "What to change. The rest stays, and so does the key's text.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "A mount, such as /live, or all below one: /premium/*.",
+              "pattern": "^/"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "expires_in": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Seconds from now. null: it never expires."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ListenKeyChanged": {
+        "type": "object",
+        "description": "The listen key as it is now.",
+        "required": [
+          "id",
+          "name",
+          "sub",
+          "mounts",
+          "created",
+          "expires",
+          "expired",
+          "last_used",
+          "disconnected"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Public: shown in lists and logs.",
+            "pattern": "^[0-9A-Z]{8}$"
+          },
+          "name": {
+            "type": "string",
+            "description": "Which device it is for."
+          },
+          "sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Your own ID of the user, as in signed tokens."
+          },
+          "mounts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "A mount, such as /live, or all below one: /premium/*.",
+              "pattern": "^/"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "created": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: never.",
+            "format": "date-time"
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "last_used": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "null: never. Written down once a minute.",
+            "format": "date-time"
+          },
+          "disconnected": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Connections that it no longer lets in, sound and titles. They were ended."
+          }
+        }
+      },
+      "ListenKeyRevoked": {
+        "type": "object",
+        "description": "A listen key that is refused from now on.",
+        "required": [
+          "id",
+          "disconnected"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "disconnected": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Connections that came with it, sound and titles. They were ended."
+          }
+        }
+      },
       "MetadataUpdate": {
         "type": "object",
         "description": "A new title. One of title, artist and stream_title is needed. The complete rules: docs/schema/metadata-post-v1.json.",
@@ -2354,8 +2940,8 @@
         }
       },
       "AuditEvent": {
-        "type": "object",
         "description": "One line of the audit log: a file per day in <state_dir>/audit, and events in GET /api/v1/audit. Fields without a value are left out. New fields, events and reasons may be added within v1, so ignore those you don't know.",
+        "type": "object",
         "required": [
           "v",
           "at",
@@ -2397,6 +2983,9 @@
               "token_changed",
               "token_revoked",
               "token_used",
+              "listen_key_created",
+              "listen_key_changed",
+              "listen_key_revoked",
               "state_copied",
               "reloaded",
               "reload_refused",
@@ -2447,6 +3036,24 @@
           "token": {
             "type": "object",
             "description": "The token that was made, changed or revoked.",
+            "required": [
+              "id",
+              "name"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Its ID."
+              },
+              "name": {
+                "type": "string",
+                "description": "Its name."
+              }
+            }
+          },
+          "listen_key": {
+            "type": "object",
+            "description": "The listen key that was made, changed or revoked; or that was refused, if the client showed all of it.",
             "required": [
               "id",
               "name"
@@ -2534,6 +3141,7 @@
               "view",
               "listeners",
               "tokens",
+              "listen_keys",
               "audit",
               "titles",
               "failed_change"
@@ -2564,7 +3172,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The mounts of a new token, or those whose source a revocation ended."
+            "description": "The mounts of a new token or of a listen key, or those whose source a revocation ended."
           },
           "expires": {
             "type": "string",
@@ -2602,7 +3210,7 @@
           "connections": {
             "type": "integer",
             "minimum": 0,
-            "description": "Connections that had this ID, or that were moved."
+            "description": "Connections that had this ID, that were moved, or that a listen key no longer lets in."
           },
           "changes": {
             "type": "array",

@@ -58,6 +58,9 @@ events! {
     TokenRevoked = "token_revoked",
     /// Counted: uses that changed nothing.
     TokenUsed = "token_used",
+    ListenKeyCreated = "listen_key_created",
+    ListenKeyChanged = "listen_key_changed",
+    ListenKeyRevoked = "listen_key_revoked",
     /// The state file, with every token's hash.
     StateCopied = "state_copied",
     Reloaded = "reloaded",
@@ -121,7 +124,7 @@ impl Who {
     }
 }
 
-/// A token, by what is public about it.
+/// An access token or a listen key, by what is public about it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct TokenRef {
     pub id: String,
@@ -161,6 +164,8 @@ pub struct Record {
     pub address: Option<String>,
     /// The token that was made, changed or revoked.
     pub token: Option<TokenRef>,
+    /// The listen key that was made, changed or revoked, or that was refused.
+    pub listen_key: Option<TokenRef>,
     /// The source that was replaced or ended, or that has the mount.
     pub source: Option<Who>,
     /// Why, as a word for programs.
@@ -174,7 +179,7 @@ pub struct Record {
     pub lockouts: Option<u64>,
     pub role: Option<&'static str>,
     pub priority: Option<u8>,
-    /// Of a new token; or whose source a revocation ended.
+    /// Of a new token or a listen key; or whose source a revocation ended.
     pub mounts: Vec<String>,
     pub expires: Option<u64>,
     pub duration_ms: Option<u64>,
@@ -205,6 +210,7 @@ impl Record {
             by: None,
             address: None,
             token: None,
+            listen_key: None,
             source: None,
             reason: None,
             detail: None,
@@ -267,6 +273,8 @@ struct Line {
     address: Option<String>,
     #[serde(skip_serializing_if = "is_none")]
     token: Option<TokenRef>,
+    #[serde(skip_serializing_if = "is_none")]
+    listen_key: Option<TokenRef>,
     #[serde(skip_serializing_if = "is_none")]
     source: Option<Who>,
     #[serde(skip_serializing_if = "is_none")]
@@ -342,6 +350,7 @@ impl From<Record> for Line {
             by: r.by,
             address: r.address,
             token: r.token,
+            listen_key: r.listen_key,
             source: r.source,
             reason: r.reason,
             detail: detail.map(cut),

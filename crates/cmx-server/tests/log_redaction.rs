@@ -133,6 +133,17 @@ async fn credentials_never_reach_the_log() {
             access.push(secret.reveal().to_owned());
         }
     }
+    let site = {
+        let tokens = Tokens::load(Store::open(&state).unwrap()).unwrap();
+        let new = NewToken {
+            name: "Site".into(),
+            role: Role::Keys,
+            mounts: vec!["/k".to_owned()],
+            expires: None,
+            priority: None,
+        };
+        tokens.create(new, 1).unwrap().1.reveal().to_owned()
+    };
     access.push(format!("cmxt_00000000_{}", "7".repeat(32)));
     // Listen keys: one that works, one for another mount, one that is too old, and no such key.
     let mut listen = vec![format!("cmxk_00000000_{}", "8".repeat(32))];
@@ -315,6 +326,25 @@ metadata_password_env = "META"
         requests.push(get(&format!("/live/metadata.json?token={token}"), ""));
         requests.push(get(&format!("/p?token={token}"), ""));
     }
+    // One more, made, shown and renewed through the API.
+    let body = r#"{"name":"Car","sub":"u9","mounts":["/k"]}"#;
+    let ask = async |method: &str, path: &str, body: &str| {
+        let length = body.len();
+        let request = format!(
+            "{method} /api/v1/listen-keys{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {site}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
+        );
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 20"), "{answer}");
+        serde_json::from_str::<serde_json::Value>(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let made = ask("POST", "", body).await;
+    let id = made["id"].as_str().unwrap();
+    ask("GET", "", "").await;
+    ask("PATCH", &format!("/{id}"), r#"{"expires_in":60}"#).await;
+    listen.push(made["key"].as_str().unwrap().to_owned());
     let mut by_key = tokio::task::JoinSet::new();
     for key in &listen {
         // From this machine, and over plain HTTP from elsewhere.
@@ -370,6 +400,8 @@ metadata_password_env = "META"
         "expired_token",
         "unknown_listen_key",
         "expired_listen_key",
+        "listen_key_created",
+        "listen_key_changed",
     ];
     let read = || {
         let files = std::fs::read_dir(state.join("audit")).unwrap();
@@ -403,6 +435,7 @@ metadata_password_env = "META"
         "listener refused: token",
         "listener came with a listen key",
         "listener refused: listen key",
+        "listen key created",
         "listener's cookie is not good",
         "the server answered 401",
         "relay redirected",
@@ -427,7 +460,7 @@ metadata_password_env = "META"
             forms.push(base64(format!("{user}:{secret}").as_bytes()));
         }
     }
-    for token in &access {
+    for token in access.iter().chain([&site]) {
         // The part after the ID, in any form.
         let hidden = token.rsplit('_').next().unwrap();
         forms.push(hidden.to_owned());

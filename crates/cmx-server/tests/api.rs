@@ -264,6 +264,7 @@ impl Srv {
             ("source", "source", json!(["/live"])),
             ("metadata", "metadata", json!(["/live"])),
             ("viewer", "viewer", json!([])),
+            ("keys", "keys", json!(["/live"])),
         ] {
             let (_, token) = self
                 .make(json!({ "name": name, "role": role, "mounts": mounts }))
@@ -337,6 +338,7 @@ async fn every_role_gets_what_it_may_and_nothing_else() {
                     }
                     (Need::View, name) => name == "viewer" || name.starts_with("operator"),
                     (Need::Operate, name) => name.starts_with("operator"),
+                    (Need::ManageKeys, name) => name == "keys",
                     (Need::Administer, _) => false,
                 };
                 // Nothing in it that would change something.
@@ -364,7 +366,7 @@ fn path_of(endpoint: &Endpoint<'_>) -> String {
         .find(|(e, _)| e == endpoint)
         .unwrap();
     let id = match endpoint {
-        Endpoint::Listener(id) | Endpoint::Token(id) => id,
+        Endpoint::Listener(id) | Endpoint::Token(id) | Endpoint::ListenKey(id) => id,
         _ => "",
     };
     let path = template.replace("{mount}", "live").replace("{id}", id);
@@ -1029,4 +1031,285 @@ async fn listeners_are_moved_to_another_mount() {
         .ask("GET", "/api/v1/mounts/auto/listeners", &tokens["admin"], "")
         .await;
     assert_eq!(there.json()["total"], 1);
+}
+
+const KEYS: &str = "/api/v1/listen-keys";
+
+/// Private mounts of two stations, with listen keys.
+const STATIONS: &str = r#"
+[[mount]]
+path = "/a/one"
+source_password_env = "PW"
+access = "private"
+auth = ["key"]
+[[mount]]
+path = "/a/two"
+source_password_env = "PW"
+access = "private"
+auth = ["key"]
+[[mount]]
+path = "/b"
+source_password_env = "PW"
+access = "private"
+auth = ["key"]
+"#;
+
+impl Srv {
+    /// Makes a listen key: its ID and its text.
+    async fn key(&self, token: &str, name: &str, sub: &str, mounts: Value) -> (String, String) {
+        let body = json!({ "name": name, "sub": sub, "mounts": mounts }).to_string();
+        let a = self.ask("POST", KEYS, token, &body).await;
+        assert_eq!(a.status, 201, "{}", a.body);
+        let made = a.json();
+        let text = |k: &str| made[k].as_str().unwrap().to_owned();
+        (text("id"), text("key"))
+    }
+
+    /// Asks for `path`, as through a proxy with HTTPS. The status, and the connection. 0: it was closed
+    /// without an answer.
+    async fn open(&self, path: &str) -> (u16, TcpStream) {
+        let mut s = TcpStream::connect(self.proxied).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 203.0.113.5\r\nX-Forwarded-Proto: https\r\n\r\n"
+        );
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(match s.read_u8().await {
+                Ok(b) => b,
+                Err(_) => return (0, s),
+            });
+        }
+        let head = String::from_utf8(head).unwrap();
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), s)
+    }
+}
+
+#[tokio::test]
+async fn a_station_manages_its_own_listen_keys_only() {
+    let srv = start("listen-keys", STATIONS).await;
+    let token = async |name: &str, role: &str, mounts: Value| {
+        let (_, token) = srv
+            .make(json!({ "name": name, "role": role, "mounts": mounts }))
+            .await;
+        token
+    };
+    let a = token("station A", "keys", json!(["/a/*"])).await;
+    let b = token("station B", "keys", json!(["/b"])).await;
+    let admin = token("admin", "admin", json!([])).await;
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let sub = if i % 2 == 0 { "u1" } else { "u 2&limit=1" };
+        let (id, _) = srv
+            .key(&a, &format!("radio {i}"), sub, json!(["/a/one"]))
+            .await;
+        ids.push(id);
+    }
+    let (of_b, _) = srv.key(&b, "car", "u1", json!(["/b"])).await;
+    let (of_both, _) = srv.key(&admin, "car", "u1", json!(["/a/one", "/b"])).await;
+
+    // In pages; nowhere the key or anything of it.
+    let listed = async |token: &str, query: &str| {
+        let (mut out, mut next) = (Vec::new(), String::new());
+        loop {
+            let page = srv
+                .ask("GET", &format!("{KEYS}?{query}{next}"), token, "")
+                .await;
+            assert_eq!(page.status, 200, "{}", page.body);
+            assert!(!page.body.contains("cmxk_") && !page.body.contains("hash"));
+            let page = page.json();
+            for k in page["listen_keys"].as_array().unwrap() {
+                out.push(k["id"].as_str().unwrap().to_owned());
+            }
+            match page["next"].as_str() {
+                Some(after) => next = format!("&after={after}"),
+                None => return out,
+            }
+        }
+    };
+    let sorted = |mut ids: Vec<String>| {
+        ids.sort();
+        ids
+    };
+    for limit in [1, 2, 5, 100] {
+        let found = listed(&a, &format!("limit={limit}")).await;
+        assert_eq!(sorted(found), sorted(ids.clone()), "{limit}");
+    }
+    assert_eq!(listed(&a, "sub=u1&limit=2").await.len(), 3);
+    assert_eq!(listed(&a, "sub=u%202%26limit%3D1").await.len(), 2);
+    assert_eq!(listed(&b, "limit=100").await, std::slice::from_ref(&of_b));
+    assert_eq!(listed(&admin, "limit=3").await.len(), 7);
+    for bad in ["limit=0", "limit=1001", "after=x", "user=u1", "sub=%FF"] {
+        let answer = srv.ask("GET", &format!("{KEYS}?{bad}"), &a, "").await;
+        assert_eq!(
+            (answer.status, answer.error()),
+            (400, "invalid_field".into()),
+            "{bad}"
+        );
+    }
+
+    // What isn't all its own looks like nothing.
+    for id in [&of_b, &of_both, "00000000"] {
+        let path = format!("{KEYS}/{id}");
+        for (method, body) in [
+            ("GET", ""),
+            ("PATCH", r#"{"mounts":["/a/one"]}"#),
+            ("DELETE", ""),
+        ] {
+            let answer = srv.ask(method, &path, &a, body).await;
+            assert_eq!(
+                (answer.status, answer.error()),
+                (404, "unknown_listen_key".into()),
+                "{method}"
+            );
+        }
+    }
+    let first = format!("{KEYS}/{}", ids[0]);
+    for (method, path, body) in [
+        ("POST", KEYS, r#"{"name":"x","mounts":["/b"]}"#),
+        ("POST", KEYS, r#"{"name":"x","mounts":["/*"]}"#),
+        ("POST", KEYS, r#"{"name":"x","mounts":[]}"#),
+        ("POST", KEYS, r#"{"name":"","mounts":["/a/one"]}"#),
+        (
+            "POST",
+            KEYS,
+            r#"{"name":"x","mounts":["/a/one"],"expires_in":9999999999999}"#,
+        ),
+        ("PATCH", &first, r#"{"mounts":["/a/one","/b"]}"#),
+        ("PATCH", &first, r#"{"expires_in":0}"#),
+    ] {
+        let answer = srv.ask(method, path, &a, body).await;
+        assert_eq!(
+            (answer.status, answer.error()),
+            (400, "invalid_field".into()),
+            "{body}"
+        );
+    }
+    assert_eq!(listed(&admin, "limit=100").await.len(), 7);
+
+    // Renewed: everything else stays.
+    let one = async |path: &str| srv.ask("GET", path, &a, "").await.json();
+    let before = one(&first).await;
+    let renewed = srv
+        .ask("PATCH", &first, &a, r#"{"expires_in":86400}"#)
+        .await;
+    assert_eq!(renewed.status, 200);
+    let after = one(&first).await;
+    assert!(before["expires"].is_null() && after["expires"].is_string());
+    for field in ["id", "name", "sub", "mounts", "created"] {
+        assert_eq!(before[field], after[field]);
+    }
+    srv.ask("PATCH", &first, &a, r#"{"expires_in":null,"name":"Car"}"#)
+        .await;
+    let after = one(&first).await;
+    assert_eq!(
+        (&after["expires"], &after["name"]),
+        (&Value::Null, &json!("Car"))
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_listen_key_ends_its_listeners_and_nobody_elses() {
+    let srv = start("listen-keys-cut", STATIONS).await;
+    let (_, admin) = srv.make(json!({ "name": "A", "role": "admin" })).await;
+    srv.source("/a/one", BASIC).await;
+    srv.source("/a/two", BASIC).await;
+    let (id, key) = srv.key(&admin, "radio", "u1", json!(["/a/*"])).await;
+    let (_, other) = srv.key(&admin, "car", "u1", json!(["/a/*"])).await;
+    let play = async |path: &str, key: &str| {
+        let (status, s) = srv.open(&format!("{path}?key={key}")).await;
+        assert_eq!(status, 200);
+        s
+    };
+    let mut kept = play("/a/one", &other).await;
+    let mut one = [
+        play("/a/one", &key).await,
+        play("/a/one/metadata", &key).await,
+    ];
+    let mut two = [
+        play("/a/two", &key).await,
+        play("/a/two", &key).await,
+        play("/a/two/metadata", &key).await,
+    ];
+    let list = srv
+        .ask("GET", "/api/v1/mounts/a/one/listeners", &admin, "")
+        .await
+        .json();
+    let with = |id: &str| {
+        let list = list["listeners"].as_array().unwrap();
+        list.iter().filter(|l| l["listen_key"] == id).count()
+    };
+    assert_eq!((with(&id), &list["total"]), (1, &json!(2)));
+
+    // Renewing it ends nobody; taking a mount away ends those who are there.
+    let path = format!("{KEYS}/{id}");
+    let change = async |body: &str| {
+        let a = srv.ask("PATCH", &path, &admin, body).await;
+        assert_eq!(a.status, 200, "{}", a.body);
+        a.json()["disconnected"].as_u64().unwrap()
+    };
+    assert_eq!(change(r#"{"expires_in":3600}"#).await, 0);
+    assert_eq!(change(r#"{"mounts":["/a/two"]}"#).await, 2);
+    let soon = Duration::from_secs(3);
+    for s in &mut one {
+        let took = ends_within(s, soon).await.expect("still there");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+    assert_eq!(srv.open(&format!("/a/one?key={key}")).await.0, 401);
+    let short = Duration::from_millis(300);
+    for s in two.iter_mut().chain([&mut kept]) {
+        assert_eq!(ends_within(s, short).await, None);
+    }
+
+    let a = srv.ask("DELETE", &path, &admin, "").await;
+    assert_eq!((a.status, &a.json()["disconnected"]), (200, &json!(3)));
+    for s in &mut two {
+        assert!(ends_within(s, soon).await.is_some(), "still there");
+    }
+    assert_eq!(ends_within(&mut kept, short).await, None);
+    assert_eq!(srv.open(&format!("/a/two?key={key}")).await.0, 401);
+    let a = srv.ask("DELETE", &path, &admin, "").await;
+    assert_eq!(
+        (a.status, a.error()),
+        (404, "unknown_listen_key".to_owned())
+    );
+}
+
+/// Whatever a client has reached when its key is revoked, it doesn't get past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_slips_in_while_their_listen_key_is_revoked() {
+    let srv = std::sync::Arc::new(start("listen-keys-race", STATIONS).await);
+    let (_, admin) = srv.make(json!({ "name": "A", "role": "admin" })).await;
+    srv.source("/b", BASIC).await;
+    let mut let_in = 0;
+    for round in 0..20u64 {
+        let (id, key) = srv.key(&admin, "radio", "u1", json!(["/b"])).await;
+        let clients: Vec<_> = (0..16u64)
+            .map(|i| {
+                let (srv, key) = (std::sync::Arc::clone(&srv), key.clone());
+                let path = if i % 2 == 0 { "/b" } else { "/b/metadata" };
+                tokio::spawn(async move {
+                    // Some before it, some during it, some after.
+                    tokio::time::sleep(Duration::from_micros(i * 300 + round * 20)).await;
+                    srv.open(&format!("{path}?key={key}")).await
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let a = srv.ask("DELETE", &format!("{KEYS}/{id}"), &admin, "").await;
+        assert_eq!(a.status, 200);
+        for c in clients {
+            let (status, mut s) = c.await.unwrap();
+            if status == 200 {
+                let_in += 1;
+                let end = ends_within(&mut s, Duration::from_secs(3)).await;
+                assert!(end.is_some(), "round {round}: still there");
+            } else {
+                // 0: revoked between the check and the answer.
+                assert!(matches!(status, 0 | 401), "{status}");
+            }
+        }
+    }
+    println!("{let_in} of 320 were let in");
+    assert!((1..320).contains(&let_in), "{let_in}: not at the same time");
 }

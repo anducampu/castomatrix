@@ -23,7 +23,7 @@ pub struct Query {
     /// Older than this time.
     pub until: Option<u64>,
     pub mount: Option<String>,
-    /// The ID of a token that did something or had something done to it.
+    /// The ID of a token that did something or had something done to it, or of a listen key.
     pub token: Option<String>,
     pub event: Option<Event>,
     /// Go on where an answer ended.
@@ -84,6 +84,8 @@ struct Seen<'a> {
     #[serde(borrow, default)]
     token: Option<Holder<'a>>,
     #[serde(borrow, default)]
+    listen_key: Option<Holder<'a>>,
+    #[serde(borrow, default)]
     source: Option<Holder<'a>>,
 }
 
@@ -102,7 +104,7 @@ impl Query {
                 seen.mount.as_ref().is_some_and(|x| x == m) || seen.mounts.iter().any(|x| x == m)
             })
             && self.token.as_ref().is_none_or(|t| {
-                [&seen.by, &seen.token, &seen.source]
+                [&seen.by, &seen.token, &seen.listen_key, &seen.source]
                     .into_iter()
                     .flatten()
                     .any(|h| h.id.as_ref().is_some_and(|id| id == t))

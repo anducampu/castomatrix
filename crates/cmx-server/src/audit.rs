@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use cmx_audit::{Event, Files, Kind, Limits, Page, Query, Record, TokenRef, Who, time};
-use cmx_auth::Token;
+use cmx_auth::{ListenKey, Token};
 use cmx_core::config::{Addresses, AuditConfig};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -106,6 +106,7 @@ struct Key {
     by: Option<Who>,
     address: Option<String>,
     source: Option<Who>,
+    listen_key: Option<TokenRef>,
     /// `used_for` of a use, `reason` of everything else.
     what: Option<&'static str>,
 }
@@ -118,6 +119,7 @@ impl Key {
             by: None,
             address: None,
             source: None,
+            listen_key: None,
             what: None,
         }
     }
@@ -140,6 +142,7 @@ impl Key {
             by: self.by,
             address: self.address,
             source: self.source,
+            listen_key: self.listen_key,
             used_for: self.what.filter(|_| used),
             reason: self.what.filter(|_| !used),
             count: Some(count.n),
@@ -294,6 +297,10 @@ pub(crate) fn token(t: &Token) -> TokenRef {
     TokenRef::new(&t.id, &t.name)
 }
 
+pub(crate) fn listen_key(k: &ListenKey) -> TokenRef {
+    TokenRef::new(&k.id, &k.name)
+}
+
 /// An address as the setting wants it.
 fn shown(ip: IpAddr, setting: Addresses) -> Option<String> {
     match (setting, ip.to_canonical()) {
@@ -424,6 +431,27 @@ impl Audit {
         let key = Key {
             mount: mount.map(str::to_owned),
             by: token.map(who),
+            address: self.address(peer),
+            what: Some(reason),
+            ..Key::new(Event::LoginRefused)
+        };
+        lock(&self.shared.refused).add(key, REFUSED_KEYS);
+    }
+
+    /// Counts a listen key that was refused. `key`: if the client showed all of it.
+    pub(crate) fn refused_key(
+        &self,
+        peer: Peer,
+        mount: &str,
+        reason: &'static str,
+        key: Option<&ListenKey>,
+    ) {
+        if !self.is_on() {
+            return;
+        }
+        let key = Key {
+            mount: Some(mount.to_owned()),
+            listen_key: key.map(listen_key),
             address: self.address(peer),
             what: Some(reason),
             ..Key::new(Event::LoginRefused)

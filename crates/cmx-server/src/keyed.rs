@@ -5,8 +5,9 @@
 //!   is nothing to guess.
 //! - Over plain HTTP it is taken only where the mount says so (`require_tls = false`).
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cmx_auth::{ListenKey, Refused, Tokens};
 use cmx_core::config::{AuthMethod, MountConfig};
@@ -21,6 +22,8 @@ use crate::mounts::MountRuntime;
 pub(crate) struct Clients {
     all: AtomicUsize,
     plain: AtomicUsize,
+    /// How many with which key, by its ID.
+    by_key: Mutex<HashMap<Box<str>, usize>>,
 }
 
 impl Clients {
@@ -31,6 +34,15 @@ impl Clients {
     /// Those over plain HTTP.
     pub(crate) fn plain(&self) -> usize {
         self.plain.load(Ordering::Acquire)
+    }
+
+    fn by_key(&self) -> MutexGuard<'_, HashMap<Box<str>, usize>> {
+        self.by_key.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Those with this key.
+    fn with(&self, id: &str) -> usize {
+        self.by_key().get(id).copied().unwrap_or(0)
     }
 }
 
@@ -46,6 +58,7 @@ pub(crate) struct Keyed {
 
 impl Keyed {
     fn new(key: Arc<ListenKey>, keys: Arc<Tokens>, plain: bool, clients: &Arc<Clients>) -> Self {
+        *clients.by_key().entry(key.id.as_str().into()).or_default() += 1;
         clients.all.fetch_add(1, Ordering::AcqRel);
         if plain {
             clients.plain.fetch_add(1, Ordering::AcqRel);
@@ -80,11 +93,34 @@ impl Keyed {
 
 impl Drop for Keyed {
     fn drop(&mut self) {
+        let mut by_key = self.counted.by_key();
+        if let Some(n) = by_key.get_mut(self.key.id.as_str()) {
+            *n -= 1;
+            if *n == 0 {
+                by_key.remove(self.key.id.as_str());
+            }
+        }
+        drop(by_key);
         self.counted.all.fetch_sub(1, Ordering::AcqRel);
         if self.plain {
             self.counted.plain.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+/// Disconnects whoever came with the key `id` to a mount that it doesn't open any more, sound and
+/// titles. Returns how many that were. Call it after the change: a client that isn't counted yet looks
+/// again once it is.
+pub(crate) fn cut_off(ctx: &Ctx, id: &str, opens: impl Fn(&str) -> bool) -> usize {
+    let mut all = 0;
+    for mount in ctx.mounts.sorted() {
+        let here = mount.keyed().with(id);
+        if here > 0 && mount.config().is_private() && !opens(&mount.path) {
+            mount.look_again();
+            all += here;
+        }
+    }
+    all
 }
 
 /// For the audit log.
@@ -123,8 +159,9 @@ pub(crate) fn admit(
             // Only its holder may learn from the log that there is one with this ID.
             let id = form.filter(|_| why != Refused::Unknown).map(|f| f.id());
             tracing::debug!(mount = %mount.path, key = id, %peer, reason = %why, "listener refused: listen key");
+            let key = id.and_then(|id| keys.listen_key(None, id));
             ctx.audit
-                .refused(peer, Some(&mount.path), reason(why), None);
+                .refused_key(peer, &mount.path, reason(why), key.as_deref());
             if form.is_none() {
                 ctx.listener_lockout.failed(peer);
             }

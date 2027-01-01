@@ -28,6 +28,7 @@ use crate::mounts::MountRuntime;
 use crate::response;
 
 mod audit;
+mod listen_keys;
 mod metadata;
 pub(crate) mod people;
 mod reload;
@@ -174,7 +175,7 @@ where
                 None => unknown_mount(head),
             };
         }
-        Need::View | Need::Operate | Need::Administer => {
+        Need::View | Need::Operate | Need::ManageKeys | Need::Administer => {
             match login(head, peer, need, &endpoint, private, ctx) {
                 Ok(token) => Who::Token(token, peer),
                 Err(answer) => return answer,
@@ -198,6 +199,7 @@ fn used_for(endpoint: &Endpoint<'_>, method: Method, answer: &[u8]) -> Option<&'
         return Some(match endpoint {
             Endpoint::Listeners(_) => "listeners",
             Endpoint::Tokens => "tokens",
+            Endpoint::ListenKeys | Endpoint::ListenKey(_) => "listen_keys",
             Endpoint::Audit => "audit",
             _ => "view",
         });
@@ -366,6 +368,17 @@ where
             tokens::change(stream, head, body, id, who, ctx).await
         }
         (Endpoint::Token(id), ..) => tokens::revoke(head, id, who, ctx).await,
+        (Endpoint::ListenKeys, Method::Post, _) => {
+            listen_keys::create(stream, head, body, who, ctx).await
+        }
+        (Endpoint::ListenKeys, ..) => listen_keys::list(head, who, ctx).await,
+        (Endpoint::ListenKey(id), Method::Get | Method::Head, _) => {
+            listen_keys::show(head, id, who, ctx)
+        }
+        (Endpoint::ListenKey(id), Method::Patch, _) => {
+            listen_keys::change(stream, head, body, id, who, ctx).await
+        }
+        (Endpoint::ListenKey(id), ..) => listen_keys::revoke(head, id, who, ctx).await,
         (Endpoint::Reload, ..) => reload::reload(stream, head, body, who, ctx).await,
         // Answered before this, or the endpoint has a mount and `mount` is there.
         _ => error(head, 404, "Not Found", "not_found", "no such endpoint"),

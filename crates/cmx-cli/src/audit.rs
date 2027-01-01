@@ -38,7 +38,7 @@ pub struct Args {
     /// Only what happened on this mount.
     #[arg(long)]
     mount: Option<String>,
-    /// Only what this token did, or what was done to it: its ID (castomatrix token list).
+    /// Only what this token did, or what was done to it, or to this listen key: its ID (castomatrix token list, listen-key list).
     #[arg(long)]
     token: Option<String>,
     /// Only this kind.
@@ -162,6 +162,10 @@ fn details(e: &Value) -> String {
     if e["token"].is_object() {
         out.push(who(&e["token"]));
     }
+    if let Some(id) = e["listen_key"]["id"].as_str() {
+        let name = e["listen_key"]["name"].as_str().unwrap_or_default();
+        out.push(format!("listen key {id} \"{name}\""));
+    }
     if e["source"].is_object() {
         let source = who(&e["source"]);
         out.push(match e["event"].as_str() {
@@ -187,6 +191,7 @@ fn details(e: &Value) -> String {
     out.extend(number("bytes").map(|b| format!("{b} bytes")));
     out.extend(e["codec"].as_str().map(str::to_owned));
     out.extend(e["url"].as_str().map(str::to_owned));
+    out.extend(number("connections").map(|n| format!("connections {n}")));
     out.extend(e["listener"].as_str().map(|l| format!("listener {l}")));
     out.extend(list(&e["names"]));
     out.extend(e["version"].as_str().map(|v| format!("version {v}")));

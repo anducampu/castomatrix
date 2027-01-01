@@ -14,7 +14,7 @@ use super::{Who, done, error, ok, read_json};
 use crate::conn::Ctx;
 
 /// Longest time a token can be made for: 100 years.
-const MAX_EXPIRES_IN: u64 = 36_525 * 24 * 3600;
+pub(super) const MAX_EXPIRES_IN: u64 = 36_525 * 24 * 3600;
 
 fn shown<'a>(t: &'a Token, now: u64, token: Option<&'a str>) -> answers::Token<'a> {
     answers::Token {
@@ -32,7 +32,7 @@ fn shown<'a>(t: &'a Token, now: u64, token: Option<&'a str>) -> answers::Token<'
 }
 
 /// The tokens, or the answer if there is no state file for them.
-fn open(head: &RequestHead, ctx: &Ctx) -> Result<Arc<Tokens>, Vec<u8>> {
+pub(super) fn open(head: &RequestHead, ctx: &Ctx) -> Result<Arc<Tokens>, Vec<u8>> {
     ctx.access.tokens().map_err(|why| {
         error(
             head,
@@ -44,12 +44,12 @@ fn open(head: &RequestHead, ctx: &Ctx) -> Result<Arc<Tokens>, Vec<u8>> {
     })
 }
 
-fn no_body(head: &RequestHead) -> Vec<u8> {
+pub(super) fn no_body(head: &RequestHead) -> Vec<u8> {
     let detail = "send Content-Length and a body in JSON";
     error(head, 400, "Bad Request", "invalid_json", detail)
 }
 
-fn failed(head: &RequestHead, e: &ChangeError) -> Vec<u8> {
+pub(super) fn failed(head: &RequestHead, e: &ChangeError) -> Vec<u8> {
     let (status, reason, code) = match e {
         ChangeError::NoLongerAllowed => {
             return super::challenge(head, super::BEARER, "not a valid access token");

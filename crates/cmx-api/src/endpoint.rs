@@ -28,6 +28,10 @@ pub enum Endpoint<'a> {
     Tokens,
     /// `/tokens/{id}`
     Token(&'a str),
+    /// `/listen-keys`
+    ListenKeys,
+    /// `/listen-keys/{id}`
+    ListenKey(&'a str),
     /// `/audit`
     Audit,
     /// `/certificates`
@@ -47,6 +51,8 @@ pub enum Need {
     View,
     /// A token that may control the mount.
     Operate,
+    /// A token that may manage listen keys, each for its own mounts.
+    ManageKeys,
     /// An admin's token.
     Administer,
 }
@@ -59,6 +65,7 @@ impl Need {
             Self::Titles => "metadata",
             Self::View => "viewer",
             Self::Operate => "operator",
+            Self::ManageKeys => "keys",
             Self::Administer => "admin",
         }
     }
@@ -70,6 +77,7 @@ impl Need {
             Self::Titles => Some(Permission::SetMetadata(mount)),
             Self::View => Some(Permission::View),
             Self::Operate => Some(Permission::Operate(mount)),
+            Self::ManageKeys => Some(Permission::ManageKeys),
             Self::Administer => Some(Permission::Administer),
         }
     }
@@ -94,7 +102,7 @@ const PARTS: [(&str, Part); 4] = [
 
 impl<'a> Endpoint<'a> {
     /// Every kind, with example values, and its path in the description.
-    pub const ALL: [(Endpoint<'static>, &'static str); 14] = [
+    pub const ALL: [(Endpoint<'static>, &'static str); 16] = [
         (Endpoint::Description, "/openapi.json"),
         (Endpoint::Server, "/server"),
         (Endpoint::Mounts, "/mounts"),
@@ -106,6 +114,8 @@ impl<'a> Endpoint<'a> {
         (Endpoint::Listener("0123456789abcdef"), "/listeners/{id}"),
         (Endpoint::Tokens, "/tokens"),
         (Endpoint::Token("7KQ2M9XA"), "/tokens/{id}"),
+        (Endpoint::ListenKeys, "/listen-keys"),
+        (Endpoint::ListenKey("3VX8R1TC"), "/listen-keys/{id}"),
         (Endpoint::Audit, "/audit"),
         (Endpoint::Certificates, "/certificates"),
         (Endpoint::Reload, "/reload"),
@@ -122,6 +132,7 @@ impl<'a> Endpoint<'a> {
             "server" => Self::Server,
             "mounts" => Self::Mounts,
             "tokens" => Self::Tokens,
+            "listen-keys" => Self::ListenKeys,
             "audit" => Self::Audit,
             "certificates" => Self::Certificates,
             "reload" => Self::Reload,
@@ -131,6 +142,9 @@ impl<'a> Endpoint<'a> {
                 }
                 if let Some(id) = rest.strip_prefix("tokens/") {
                     return one(id).map(Self::Token);
+                }
+                if let Some(id) = rest.strip_prefix("listen-keys/") {
+                    return one(id).map(Self::ListenKey);
                 }
                 return under_mount(rest.strip_prefix("mounts")?);
             }
@@ -163,6 +177,15 @@ impl<'a> Endpoint<'a> {
             Self::Token(_) => &[
                 (Method::Patch, Need::Administer),
                 (Method::Delete, Need::Administer),
+            ],
+            Self::ListenKeys => &[
+                (Method::Get, Need::ManageKeys),
+                (Method::Post, Need::ManageKeys),
+            ],
+            Self::ListenKey(_) => &[
+                (Method::Get, Need::ManageKeys),
+                (Method::Patch, Need::ManageKeys),
+                (Method::Delete, Need::ManageKeys),
             ],
             Self::Audit => &[(Method::Get, Need::Administer)],
             Self::Reload => &[(Method::Post, Need::Administer)],
@@ -238,7 +261,7 @@ mod tests {
     fn every_endpoint_is_found_by_its_path() {
         for (endpoint, path) in Endpoint::ALL {
             let id = match endpoint {
-                Endpoint::Listener(id) | Endpoint::Token(id) => id,
+                Endpoint::Listener(id) | Endpoint::Token(id) | Endpoint::ListenKey(id) => id,
                 _ => "",
             };
             let path = path.replace("{mount}", "live").replace("{id}", id);
@@ -258,6 +281,8 @@ mod tests {
             "/api/v1/mountslive",
             "/api/v1/tokens/",
             "/api/v1/tokens/a/b",
+            "/api/v1/listen-keys/",
+            "/api/v1/listen-keys/a/b",
             "/api/v1/listeners",
             "/api/v1/listeners/",
             "/api/v1/mounts/a//source",

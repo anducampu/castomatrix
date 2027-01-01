@@ -77,7 +77,7 @@ impl Key {
 const MAX_PLAYER: usize = 128;
 /// Most different names of players at once. There are far fewer, unless somebody makes them up.
 const MAX_PLAYERS: usize = 4096;
-/// Most different users at once: what fits the number of a name.
+/// Most different users at once, and most listen keys: what fits the number of a name.
 const MAX_USERS: usize = 65_000;
 /// Instead of a name when there are too many.
 const OTHER: &str = "other";
@@ -190,6 +190,8 @@ struct Entry {
     player: u16,
     /// The same for who logged in.
     user: u16,
+    /// The same for the ID of the listen key.
+    listen_key: u16,
     https: bool,
 }
 
@@ -204,6 +206,8 @@ pub(crate) struct Joined<'a> {
     pub(crate) player: Option<&'a str>,
     /// Who logged in, on a private mount.
     pub(crate) user: Option<&'a str>,
+    /// The ID of the listen key it came with.
+    pub(crate) listen_key: Option<&'a str>,
     pub(crate) https: bool,
 }
 
@@ -214,6 +218,7 @@ pub(crate) struct Shown {
     pub(crate) address: Option<IpAddr>,
     pub(crate) player: Option<String>,
     pub(crate) user: Option<String>,
+    pub(crate) listen_key: Option<String>,
     pub(crate) since: SystemTime,
     pub(crate) https: bool,
     /// Connected with this ID; the rest is about the newest.
@@ -305,6 +310,7 @@ struct Inner {
     joined: u64,
     players: Names,
     users: Names,
+    listen_keys: Names,
     cuts: HashMap<Place, Cut>,
     /// By the mount that is left.
     moves: HashMap<u32, Move>,
@@ -354,6 +360,7 @@ impl Inner {
         if let Some(e) = self.map.remove(id) {
             self.players.give_back(e.player);
             self.users.give_back(e.user);
+            self.listen_keys.give_back(e.listen_key);
         }
     }
 
@@ -484,11 +491,13 @@ impl Sessions {
             generation: inner.generation,
             player: inner.players.take(joined.player, MAX_PLAYERS),
             user: inner.users.take(joined.user, MAX_USERS),
+            listen_key: inner.listen_keys.take(joined.listen_key, MAX_USERS),
             https: joined.https,
         };
         if let Some(old) = inner.map.insert(place, entry) {
             inner.players.give_back(old.player);
             inner.users.give_back(old.user);
+            inner.listen_keys.give_back(old.listen_key);
         }
         inner.trim(self.max.load(Ordering::Relaxed), now);
         drop(guard);
@@ -575,6 +584,7 @@ impl Sessions {
                 .map(|a| IpAddr::V6(a).to_canonical()),
             player: inner.players.name(e.player).map(str::to_owned),
             user: inner.users.name(e.user).map(str::to_owned),
+            listen_key: inner.listen_keys.name(e.listen_key).map(str::to_owned),
             since: SystemTime::UNIX_EPOCH + Duration::from_secs(e.since.into()),
             https: e.https,
             connections: e.connected,
@@ -774,11 +784,13 @@ impl SessionGuard {
                 generation: inner.generation,
                 player: inner.players.again(e.player),
                 user: inner.users.again(e.user),
+                listen_key: inner.listen_keys.again(e.listen_key),
                 https: e.https,
             };
             if let Some(old) = inner.map.insert(new, entry) {
                 inner.players.give_back(old.player);
                 inner.users.give_back(old.user);
+                inner.listen_keys.give_back(old.listen_key);
             }
         }
         inner.leave(&place, now);
@@ -1018,6 +1030,7 @@ mod tests {
                 address,
                 player: Some("  VLC\t3.0 "),
                 user: Some("ana"),
+                listen_key: Some("3VX8R1TC"),
                 https: i == 0,
                 ..Joined::default()
             };
@@ -1026,6 +1039,7 @@ mod tests {
             assert_eq!((l.id.as_str(), l.address), ("session-1", address));
             assert_eq!((l.player.as_deref(), l.https), (Some("VLC 3.0"), i == 0));
             assert_eq!(l.user.as_deref(), Some("ana"));
+            assert_eq!(l.listen_key.as_deref(), Some("3VX8R1TC"));
             assert!(l.since.elapsed().unwrap() < Duration::from_secs(60));
         }
     }

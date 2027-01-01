@@ -33,7 +33,7 @@ enum Command {
         /// Whose it is; shown in lists and in the log.
         #[arg(long)]
         name: String,
-        /// source (publish and set titles), metadata (titles only), operator, viewer or admin.
+        /// source (publish and set titles), metadata (titles only), operator, viewer, keys (listen keys only) or admin.
         #[arg(long)]
         role: String,
         /// A mount it is for, such as /live. Give it again for more.
@@ -136,7 +136,7 @@ pub fn run(args: Args) -> Result<()> {
             }
         }
         Command::Set { id, priority } => {
-            check_id(&id)?;
+            check_id(&id, "castomatrix token list")?;
             let body = json!({ "priority": priority });
             ask("PATCH", &format!("/api/v1/tokens/{id}"), Some(&body))?;
             println!("{id} has priority {priority} now");
@@ -151,7 +151,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         Command::Issue(args) => crate::listener_token::issue(&args)?,
         Command::Revoke { id } => {
-            check_id(&id)?;
+            check_id(&id, "castomatrix token list")?;
             let done = ask("DELETE", &format!("/api/v1/tokens/{id}"), None)?;
             let ended = words(&done["sources_ended"]);
             if ended.is_empty() {
@@ -179,20 +179,24 @@ pub(crate) fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 /// Anything else would end up in the request line.
-fn check_id(id: &str) -> Result<()> {
+pub(crate) fn check_id(id: &str, list: &str) -> Result<()> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        bail!("that is not a token's ID: see castomatrix token list");
+        bail!("that is not an ID: see {list}");
     }
     Ok(())
 }
 
-fn words(list: &Value) -> String {
+pub(crate) fn words(list: &Value) -> String {
     let all = list.as_array().into_iter().flatten();
     all.filter_map(Value::as_str).collect::<Vec<_>>().join(",")
 }
 
+/// The day of a time.
+pub(crate) fn day(v: &Value) -> Option<String> {
+    v.as_str().and_then(|d| d.get(..10)).map(str::to_owned)
+}
+
 fn table(tokens: &Value) -> String {
-    let day = |v: &Value| v.as_str().and_then(|d| d.get(..10)).map(str::to_owned);
     let mut rows = vec![
         [
             "ID",

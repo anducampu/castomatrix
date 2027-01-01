@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cmx_cli::{audit, hash_password, import, listener_token, token};
+use cmx_cli::{audit, hash_password, import, listen_key, listener_token, token};
 use cmx_core::config::{Config, Warning};
 use logging::LogFormat;
 
@@ -55,6 +55,8 @@ enum Command {
     Keygen(listener_token::Keygen),
     /// Make, list and revoke access tokens on the running server (as root); sign listener tokens.
     Token(token::Args),
+    /// Make, list and revoke listen keys, for radios and apps that keep one address for years (as root).
+    ListenKey(listen_key::Args),
     /// Show the audit log: who was on air, who changed what, refused logins (as root).
     Audit(audit::Args),
 }
@@ -116,6 +118,7 @@ fn main() -> Result<()> {
         Command::Import(args) => import::run(&args),
         Command::Keygen(args) => listener_token::keygen(&args),
         Command::Token(args) => token::run(args),
+        Command::ListenKey(args) => listen_key::run(args),
         Command::Audit(args) => audit::run(args),
     }
 }

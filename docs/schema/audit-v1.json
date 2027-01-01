@@ -45,6 +45,9 @@
         "token_changed",
         "token_revoked",
         "token_used",
+        "listen_key_created",
+        "listen_key_changed",
+        "listen_key_revoked",
         "state_copied",
         "reloaded",
         "reload_refused",
@@ -95,6 +98,24 @@
     "token": {
       "type": "object",
       "description": "The token that was made, changed or revoked.",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Its ID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Its name."
+        }
+      }
+    },
+    "listen_key": {
+      "type": "object",
+      "description": "The listen key that was made, changed or revoked; or that was refused, if the client showed all of it.",
       "required": [
         "id",
         "name"
@@ -182,6 +203,7 @@
         "view",
         "listeners",
         "tokens",
+        "listen_keys",
         "audit",
         "titles",
         "failed_change"
@@ -212,7 +234,7 @@
       "items": {
         "type": "string"
       },
-      "description": "The mounts of a new token, or those whose source a revocation ended."
+      "description": "The mounts of a new token or of a listen key, or those whose source a revocation ended."
     },
     "expires": {
       "type": "string",
@@ -250,7 +272,7 @@
     "connections": {
       "type": "integer",
       "minimum": 0,
-      "description": "Connections that had this ID, or that were moved."
+      "description": "Connections that had this ID, that were moved, or that a listen key no longer lets in."
     },
     "changes": {
       "type": "array",
