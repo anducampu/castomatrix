@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::digest::{SHA256, digest};
+use cmx_core::config::listener_tokens::MountPattern;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -42,16 +43,20 @@ pub enum Role {
     Metadata,
     /// Read the statistics.
     Viewer,
+    /// Make, list, change and revoke the listen keys of the named mounts, nothing else. For a
+    /// website that gives them to its users.
+    Keys,
 }
 
 impl Role {
     /// Every role, for messages and help.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Admin,
         Self::Operator,
         Self::Source,
         Self::Metadata,
         Self::Viewer,
+        Self::Keys,
     ];
 
     /// The name used in commands, in the API and in the state file.
@@ -62,6 +67,7 @@ impl Role {
             Self::Source => "source",
             Self::Metadata => "metadata",
             Self::Viewer => "viewer",
+            Self::Keys => "keys",
         }
     }
 
@@ -99,6 +105,8 @@ pub enum Permission<'a> {
     Operate(&'a str),
     /// Read statistics.
     View,
+    /// Manage listen keys: which ones, [`Token::may_manage`] says.
+    ManageKeys,
     /// Tokens and everything else about the server itself.
     Administer,
 }
@@ -106,7 +114,7 @@ pub enum Permission<'a> {
 /// Why a token can't be made.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TokenError {
-    #[error("the role must be admin, operator, source, metadata or viewer")]
+    #[error("the role must be admin, operator, source, metadata, viewer or keys")]
     Role,
     #[error("a token needs a name of 1 to {MAX_NAME} characters, without control characters")]
     Name,
@@ -135,7 +143,8 @@ pub struct NewToken {
     /// Whose token it is; shown in lists and logs.
     pub name: String,
     pub role: Role,
-    /// Empty: every mount. `source` and `metadata` must name theirs.
+    /// Empty: every mount. `source`, `metadata` and `keys` must name theirs; those of `keys` can
+    /// also be `/premium/*`.
     pub mounts: Vec<String>,
     /// Unix time from which it is refused.
     pub expires: Option<u64>,
@@ -156,15 +165,11 @@ pub(crate) fn check_priority(role: Role, priority: u8) -> Result<(), TokenError>
 
 impl NewToken {
     fn check(&self, now: u64) -> Result<(), TokenError> {
-        let length = self.name.chars().count();
-        if !(1..=MAX_NAME).contains(&length)
-            || self.name.chars().any(cmx_meta::is_unwanted)
-            || self.name.trim() != self.name
-        {
+        if !is_name(&self.name) {
             return Err(TokenError::Name);
         }
         match (self.role, self.mounts.is_empty()) {
-            (Role::Source | Role::Metadata, true) => {
+            (Role::Source | Role::Metadata | Role::Keys, true) => {
                 return Err(TokenError::MountsNeeded(self.role));
             }
             (Role::Admin | Role::Viewer, false) => {
@@ -176,7 +181,11 @@ impl NewToken {
             return Err(TokenError::TooManyMounts);
         }
         // The mount needn't exist yet.
-        let bad = |m: &String| m == "/" || cmx_core::path::check_path(m).is_err();
+        let bad = |m: &String| match m.parse() {
+            Ok(MountPattern::One(_)) => false,
+            Ok(MountPattern::Below(_)) => self.role != Role::Keys,
+            Err(_) => true,
+        };
         if let Some(i) = self.mounts.iter().position(bad) {
             return Err(TokenError::Mount(i + 1));
         }
@@ -238,8 +247,7 @@ impl Token {
     /// Makes a token with random parts.
     pub fn create(new: NewToken, now: u64) -> Result<(Self, Secret), TokenError> {
         new.check(now)?;
-        let id = random_text::<ID_LEN>()?;
-        let text = format!("{PREFIX}{id}_{}", random_text::<SECRET_LEN>()?);
+        let (id, secret, hash) = random(PREFIX)?;
         let NewToken {
             name,
             role,
@@ -257,16 +265,16 @@ impl Token {
             created: now,
             expires,
             priority: AtomicU8::new(priority.unwrap_or(DEFAULT_PRIORITY)),
-            hash: sha256(text.as_bytes()),
+            hash,
             last_used: AtomicU64::new(0),
             saved_use: AtomicU64::new(0),
         };
-        Ok((token, Secret(text)))
+        Ok((token, secret))
     }
 
     /// Whether `presented` is this token. Constant-time.
     pub fn matches(&self, presented: &Presented<'_>) -> bool {
-        verify_slices_are_equal(&self.hash, &sha256(presented.text)).is_ok()
+        has_hash(presented, &self.hash)
     }
 
     /// True from the expiry on.
@@ -276,19 +284,19 @@ impl Token {
 
     /// Whether the role and the mounts allow this.
     pub fn allows(&self, permission: Permission<'_>) -> bool {
-        use Permission::{Administer, Operate, Publish, SetMetadata, View};
+        use Permission::{Administer, ManageKeys, Operate, Publish, SetMetadata, View};
         let mount = match permission {
             Publish(m) | SetMetadata(m) | Operate(m) => {
                 self.mounts.is_empty() || self.mounts.iter().any(|own| own == m)
             }
-            View | Administer => true,
+            View | ManageKeys | Administer => true,
         };
         mount && self.role_allows(permission)
     }
 
     /// Whether the role allows this, on whatever mount.
     pub fn role_allows(&self, permission: Permission<'_>) -> bool {
-        use Permission::{Administer, Operate, Publish, SetMetadata, View};
+        use Permission::{Administer, ManageKeys, Operate, Publish, SetMetadata, View};
         match permission {
             Publish(_) => matches!(self.role, Role::Admin | Role::Source),
             SetMetadata(_) => matches!(
@@ -297,7 +305,22 @@ impl Token {
             ),
             Operate(_) => matches!(self.role, Role::Admin | Role::Operator),
             View => matches!(self.role, Role::Admin | Role::Operator | Role::Viewer),
+            ManageKeys => matches!(self.role, Role::Admin | Role::Keys),
             Administer => self.role == Role::Admin,
+        }
+    }
+
+    /// Whether it may see, make, change and revoke a listen key for `mounts`: all of them must be
+    /// its own.
+    pub fn may_manage(&self, mounts: &[MountPattern]) -> bool {
+        match self.role {
+            Role::Admin => true,
+            Role::Keys => {
+                let own: Vec<MountPattern> =
+                    self.mounts.iter().filter_map(|m| m.parse().ok()).collect();
+                mounts.iter().all(|m| own.iter().any(|o| o.covers(m)))
+            }
+            _ => false,
         }
     }
 
@@ -347,7 +370,7 @@ impl Token {
 
     /// Reads [`Self::to_record`]'s bytes. The error doesn't quote them.
     pub(crate) fn from_record(id: &str, bytes: &[u8]) -> Result<Self, &'static str> {
-        if !is_text(id.as_bytes(), ID_LEN) {
+        if !is_id(id) {
             return Err("the ID is damaged");
         }
         let r: Record = serde_json::from_slice(bytes).map_err(|_| "the entry is damaged")?;
@@ -446,7 +469,12 @@ impl std::fmt::Debug for Presented<'_> {
 impl<'a> Presented<'a> {
     /// Reads a token's text; `None` if it hasn't exactly that form.
     pub fn parse(candidate: &'a [u8]) -> Option<Self> {
-        let rest = candidate.strip_prefix(PREFIX.as_bytes())?;
+        Self::parse_with(PREFIX, candidate)
+    }
+
+    /// The same for what starts with `prefix`.
+    pub(crate) fn parse_with(prefix: &str, candidate: &'a [u8]) -> Option<Self> {
+        let rest = candidate.strip_prefix(prefix.as_bytes())?;
         let (id, rest) = rest.split_at_checked(ID_LEN)?;
         let secret = rest.strip_prefix(b"_")?;
         if !is_text(id, ID_LEN) || !is_text(secret, SECRET_LEN) {
@@ -462,6 +490,30 @@ impl<'a> Presented<'a> {
     pub fn id(&self) -> &'a str {
         self.id
     }
+}
+
+/// Whether the SHA-256 of `presented` is this one. Constant-time.
+pub(crate) fn has_hash(presented: &Presented<'_>, hash: &[u8; 32]) -> bool {
+    verify_slices_are_equal(hash, &sha256(presented.text)).is_ok()
+}
+
+/// Whether it can be the name of something in lists and logs.
+pub(crate) fn is_name(name: &str) -> bool {
+    (1..=MAX_NAME).contains(&name.chars().count())
+        && !name.chars().any(cmx_meta::is_unwanted)
+        && name.trim() == name
+}
+
+/// A random ID, the text that starts with `prefix` and has it, and that text's hash.
+pub(crate) fn random(prefix: &str) -> Result<(String, Secret, [u8; 32]), TokenError> {
+    let id = random_text::<ID_LEN>()?;
+    let text = format!("{prefix}{id}_{}", random_text::<SECRET_LEN>()?);
+    let hash = sha256(text.as_bytes());
+    Ok((id, Secret(text), hash))
+}
+
+pub(crate) fn is_id(id: &str) -> bool {
+    is_text(id.as_bytes(), ID_LEN)
 }
 
 fn is_text(bytes: &[u8], length: usize) -> bool {
@@ -548,46 +600,75 @@ mod tests {
 
     #[test]
     fn roles_and_mounts_limit_what_it_may_do() {
-        use Permission::{Administer, Operate, Publish, SetMetadata, View};
+        use Permission::{Administer, ManageKeys, Operate, Publish, SetMetadata, View};
         let all = [
             Publish("/live"),
             SetMetadata("/live"),
             Operate("/live"),
             View,
+            ManageKeys,
             Administer,
         ];
         let may = |role, mounts: &[&str]| {
             let (t, _) = Token::create(new(role, mounts), 0).unwrap();
             all.map(|p| t.allows(p))
         };
-        assert_eq!(may(Role::Admin, &[]), [true; 5]);
-        assert_eq!(may(Role::Operator, &[]), [false, true, true, true, false]);
+        assert_eq!(may(Role::Admin, &[]), [true; 6]);
+        assert_eq!(
+            may(Role::Operator, &[]),
+            [false, true, true, true, false, false]
+        );
         assert_eq!(
             may(Role::Operator, &["/b"]),
-            [false, false, false, true, false]
+            [false, false, false, true, false, false]
         );
         assert_eq!(
             may(Role::Source, &["/a", "/live"]),
-            [true, true, false, false, false]
+            [true, true, false, false, false, false]
         );
-        assert_eq!(may(Role::Source, &["/live2", "/liv"]), [false; 5]);
+        assert_eq!(may(Role::Source, &["/live2", "/liv"]), [false; 6]);
         assert_eq!(
             may(Role::Metadata, &["/live"]),
-            [false, true, false, false, false]
+            [false, true, false, false, false, false]
         );
-        assert_eq!(may(Role::Viewer, &[]), [false, false, false, true, false]);
+        assert_eq!(
+            may(Role::Viewer, &[]),
+            [false, false, false, true, false, false]
+        );
+        assert_eq!(
+            may(Role::Keys, &["/live", "/*"]),
+            [false, false, false, false, true, false]
+        );
+    }
+
+    #[test]
+    fn a_website_manages_the_keys_of_its_own_mounts() {
+        let may = |role, own: &[&str], mounts: &[&str]| {
+            let (t, _) = Token::create(new(role, own), 0).unwrap();
+            let mounts: Vec<_> = mounts.iter().map(|m| m.parse().unwrap()).collect();
+            t.may_manage(&mounts)
+        };
+        let own = ["/a/*", "/b"];
+        for mounts in [&["/a/x"][..], &["/a/*", "/b"], &["/a/x/*", "/a/y"]] {
+            assert!(may(Role::Keys, &own, mounts), "{mounts:?}");
+        }
+        for mounts in [&["/c"][..], &["/b", "/c"], &["/b/*"], &["/*"], &["/a"]] {
+            assert!(!may(Role::Keys, &own, mounts), "{mounts:?}");
+            assert!(may(Role::Admin, &[], mounts), "{mounts:?}");
+            assert!(!may(Role::Operator, &[], mounts), "{mounts:?}");
+        }
     }
 
     #[test]
     fn a_token_without_clear_limits_is_not_made() {
         let refused = |n: NewToken| Token::create(n, 1000).unwrap_err();
-        for role in [Role::Source, Role::Metadata] {
+        for role in [Role::Source, Role::Metadata, Role::Keys] {
             assert_eq!(refused(new(role, &[])), TokenError::MountsNeeded(role));
         }
         for role in [Role::Admin, Role::Viewer] {
             assert_eq!(refused(new(role, &["/a"])), TokenError::MountsRefused(role));
         }
-        for (i, bad) in ["live", "/", "", "/a/../b", "/a b", "/a/"]
+        for (i, bad) in ["live", "/", "", "/a/../b", "/a b", "/a/", "/a/*"]
             .iter()
             .enumerate()
         {

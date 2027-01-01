@@ -6,6 +6,7 @@ use redb::StorageBackend;
 use redb::backends::FileBackend;
 
 use super::*;
+use crate::listen_key::{self, NewListenKey};
 use crate::token::{NewToken, Presented, Role};
 
 /// A directory of the test's own, removed at its end.
@@ -288,14 +289,27 @@ fn the_copy_made_before_an_upgrade_can_be_used() {
 /// for this test only.
 #[test]
 fn files_of_every_earlier_version_can_be_opened() {
-    for (version, priority) in [(1, 50), (2, 80)] {
+    for (version, priority) in [(1, 50), (2, 80), (3, 80)] {
         let dir = Dir::new("versions");
         let path = format!("{}/tests/state/v{version}.redb", env!("CARGO_MANIFEST_DIR"));
         std::fs::write(dir.file(), std::fs::read(&path).unwrap()).unwrap();
         std::fs::set_permissions(dir.file(), PermissionsExt::from_mode(0o600)).unwrap();
-        let tokens = Store::open(&dir.0).unwrap().tokens().unwrap();
+        let store = Store::open(&dir.0).unwrap();
+        let (tokens, keys) = (store.tokens().unwrap(), store.listen_keys().unwrap());
         let text = std::fs::read_to_string(path.replace(".redb", ".txt")).unwrap();
-        let shown = Presented::parse(text.trim().as_bytes()).unwrap();
+        let mut lines = text.lines();
+        let shown = Presented::parse(lines.next().unwrap().as_bytes()).unwrap();
+        // Since version 3.
+        assert_eq!(keys.len(), usize::from(version > 2));
+        for (k, line) in keys.iter().zip(lines) {
+            assert!(k.matches(&listen_key::parse(line.as_bytes()).unwrap()));
+            let mounts: Vec<_> = k.mounts.iter().map(ToString::to_string).collect();
+            assert_eq!((&*k.name, k.sub.as_deref()), ("Radio", Some("u1")));
+            assert_eq!(
+                (&mounts[..], k.expires),
+                (&["/a/*".to_owned()][..], Some(4_000_000_000))
+            );
+        }
         let [t] = &tokens[..] else {
             panic!("{tokens:?}")
         };
@@ -326,8 +340,18 @@ fn write_a_state_file() {
         priority: Some(80),
     };
     let (t, secret) = Token::create(new, 1).unwrap();
-    Store::open(&dir).unwrap().insert(&t).unwrap();
+    let key = NewListenKey {
+        name: "Radio".into(),
+        sub: Some("u1".into()),
+        mounts: vec!["/a/*".into()],
+        expires: Some(4_000_000_000),
+    };
+    let (k, key) = ListenKey::create(key, 1).unwrap();
+    let store = Store::open(&dir).unwrap();
+    store.insert(&t).unwrap();
+    store.put_listen_key(&k).unwrap();
+    drop(store);
     std::fs::rename(dir.join(FILE), dir.join(format!("v{version}.redb"))).unwrap();
-    let text = format!("{}\n", secret.reveal());
+    let text = format!("{}\n{}\n", secret.reveal(), key.reveal());
     std::fs::write(dir.join(format!("v{version}.txt")), text).unwrap();
 }

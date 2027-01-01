@@ -21,6 +21,7 @@ pub mod flac;
 pub mod forwarded;
 pub mod icy;
 pub mod import;
+pub mod listen_key;
 pub mod listener_token;
 pub mod login;
 pub mod metadata;

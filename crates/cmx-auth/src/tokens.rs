@@ -1,4 +1,6 @@
-//! The tokens the server knows. Logins look only here, never on the disk.
+//! The tokens and listen keys the server knows. Logins look only here, never on the disk.
+
+mod keys;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -6,6 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use thiserror::Error;
 
+pub use keys::Position;
+
+use crate::listen_key::{ListenKeyError, MAX_KEYS};
 use crate::store::{Store, StoreError};
 use crate::token::{NewToken, Permission, Presented, Secret, Token, TokenError, check_priority};
 
@@ -34,6 +39,13 @@ pub enum ChangeError {
     NoLongerAllowed,
     #[error("no token has this ID")]
     NoSuchToken,
+    #[error(transparent)]
+    Key(#[from] ListenKeyError),
+    #[error("there are {MAX_KEYS} listen keys already: revoke those not needed")]
+    TooManyKeys,
+    /// Or it is for mounts that the one who asked may not manage.
+    #[error("no listen key has this ID")]
+    NoSuchKey,
     #[error("the state file: {0}")]
     Store(#[from] StoreError),
     /// It is refused from now on, but the file still has it.
@@ -46,19 +58,20 @@ pub enum ChangeError {
     Failed,
 }
 
-/// All tokens, in memory and in the state file.
+/// All tokens and listen keys, in memory and in the state file.
 #[derive(Debug)]
 pub struct Tokens {
     store: Store,
     known: RwLock<HashMap<String, Arc<Token>>>,
     /// Revoked, but the file couldn't be written.
     not_removed: Mutex<Vec<String>>,
+    keys: keys::Known,
     /// One change at a time, so that the file and the memory agree.
     changing: Mutex<()>,
 }
 
 impl Tokens {
-    /// Reads all tokens from `store`.
+    /// Reads everything from `store`.
     pub fn load(store: Store) -> Result<Self, StoreError> {
         let known = store
             .tokens()?
@@ -66,6 +79,7 @@ impl Tokens {
             .map(|t| (t.id.clone(), Arc::new(t)))
             .collect();
         Ok(Self {
+            keys: keys::Known::load(&store)?,
             store,
             known: RwLock::new(known),
             not_removed: Mutex::default(),
@@ -233,7 +247,7 @@ impl Tokens {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(e) = self.save_use_now() {
             let left = self.not_removed.lock();
-            if !left.unwrap_or_else(PoisonError::into_inner).is_empty() {
+            if !left.unwrap_or_else(PoisonError::into_inner).is_empty() || self.keys.has_left() {
                 return Err(e);
             }
             tracing::warn!(error = %e, "backup: when tokens were last used may be missing");
@@ -241,8 +255,8 @@ impl Tokens {
         self.store.copy()
     }
 
-    /// Writes when tokens were last used, if any was since the last call, and removes from the
-    /// file what [`Self::revoke`] could not. Waits for the disk.
+    /// Writes when tokens and keys were last used, if any was since the last call, and removes from the
+    /// file what revoking could not. Waits for the disk.
     pub fn save_use(&self) -> Result<(), StoreError> {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         self.save_use_now()
@@ -259,6 +273,7 @@ impl Tokens {
             left.pop();
         }
         drop(left);
+        self.keys.save(&self.store)?;
         let used: Vec<_> = self
             .list()
             .into_iter()

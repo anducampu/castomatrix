@@ -14,13 +14,16 @@ use std::sync::{Mutex, PoisonError};
 use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use thiserror::Error;
 
+use crate::listen_key::ListenKey;
 use crate::token::{Token, record_1_to_2};
 
 /// The file's name inside the state directory.
 pub const FILE: &str = "state.redb";
 
-const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-const TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens");
+type Table = TableDefinition<'static, &'static str, &'static [u8]>;
+const META: Table = TableDefinition::new("meta");
+const TOKENS: Table = TableDefinition::new("tokens");
+const LISTEN_KEYS: Table = TableDefinition::new("listen_keys");
 /// In [`META`]: the schema version, as decimal text.
 const SCHEMA: &str = "schema";
 
@@ -31,7 +34,7 @@ const CACHE: usize = 1024 * 1024;
 type Upgrade = fn(&WriteTransaction) -> Result<(), StoreError>;
 
 /// The first one leads from version 1 to 2. The current version is one more than there are.
-const UPGRADES: &[Upgrade] = &[add_priorities];
+const UPGRADES: &[Upgrade] = &[add_priorities, add_listen_keys];
 
 /// Version 2: tokens have a priority.
 fn add_priorities(tx: &WriteTransaction) -> Result<(), StoreError> {
@@ -49,6 +52,12 @@ fn add_priorities(tx: &WriteTransaction) -> Result<(), StoreError> {
             .insert(id.as_str(), record.as_slice())
             .map_err(failed)?;
     }
+    Ok(())
+}
+
+/// Version 3: there are listen keys.
+fn add_listen_keys(tx: &WriteTransaction) -> Result<(), StoreError> {
+    tx.open_table(LISTEN_KEYS).map_err(failed)?;
     Ok(())
 }
 
@@ -125,50 +134,96 @@ impl Store {
 
     /// All tokens. One that can't be read is an error: it may be missing a limit.
     pub fn tokens(&self) -> Result<Vec<Token>, StoreError> {
-        self.with(|db| {
-            let read = db.begin_read().map_err(damaged)?;
-            let table = read.open_table(TOKENS).map_err(damaged)?;
-            let mut out = Vec::new();
-            for entry in table.iter().map_err(damaged)? {
-                let (id, record) = entry.map_err(damaged)?;
-                let token = Token::from_record(id.value(), record.value())
-                    .map_err(|e| StoreError::Damaged(format!("token {:?}: {e}", id.value())))?;
-                out.push(token);
-            }
-            Ok(out)
-        })
+        self.read(TOKENS, "token", Token::from_record)
     }
 
     /// Adds a token. It is on disk when this returns.
     pub fn insert(&self, token: &Token) -> Result<(), StoreError> {
         let record = token.to_record().map_err(failed)?;
-        self.write(|tx| {
-            let mut table = tx.open_table(TOKENS).map_err(failed)?;
-            table
-                .insert(token.id.as_str(), record.as_slice())
-                .map_err(failed)?;
-            Ok(())
-        })
+        self.put(TOKENS, &token.id, &record)
     }
 
     /// Removes a token. It is gone from the disk when this returns.
     pub fn remove(&self, id: &str) -> Result<(), StoreError> {
+        self.take(TOKENS, id)
+    }
+
+    /// Writes these tokens again, except those removed meanwhile: they must not come back.
+    pub fn refresh<'a>(&self, tokens: impl Iterator<Item = &'a Token>) -> Result<(), StoreError> {
+        self.put_again(TOKENS, tokens.map(|t| (t.id.as_str(), t.to_record())))
+    }
+
+    /// All listen keys. One that can't be read is an error, as for tokens.
+    pub(crate) fn listen_keys(&self) -> Result<Vec<ListenKey>, StoreError> {
+        self.read(LISTEN_KEYS, "listen key", ListenKey::from_record)
+    }
+
+    /// Adds a listen key, or writes a changed one. It is on disk when this returns.
+    pub(crate) fn put_listen_key(&self, key: &ListenKey) -> Result<(), StoreError> {
+        let record = key.to_record().map_err(failed)?;
+        self.put(LISTEN_KEYS, &key.id, &record)
+    }
+
+    /// Removes a listen key. It is gone from the disk when this returns.
+    pub(crate) fn remove_listen_key(&self, id: &str) -> Result<(), StoreError> {
+        self.take(LISTEN_KEYS, id)
+    }
+
+    /// Writes these listen keys again, except those removed meanwhile.
+    pub(crate) fn refresh_listen_keys<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a ListenKey>,
+    ) -> Result<(), StoreError> {
+        self.put_again(LISTEN_KEYS, keys.map(|k| (k.id.as_str(), k.to_record())))
+    }
+
+    fn read<T>(
+        &self,
+        table: Table,
+        what: &str,
+        parse: impl Fn(&str, &[u8]) -> Result<T, &'static str>,
+    ) -> Result<Vec<T>, StoreError> {
+        self.with(|db| {
+            let read = db.begin_read().map_err(damaged)?;
+            let table = read.open_table(table).map_err(damaged)?;
+            let mut out = Vec::new();
+            for entry in table.iter().map_err(damaged)? {
+                let (id, record) = entry.map_err(damaged)?;
+                let one = parse(id.value(), record.value())
+                    .map_err(|e| StoreError::Damaged(format!("{what} {:?}: {e}", id.value())))?;
+                out.push(one);
+            }
+            Ok(out)
+        })
+    }
+
+    fn put(&self, table: Table, id: &str, record: &[u8]) -> Result<(), StoreError> {
         self.write(|tx| {
-            let mut table = tx.open_table(TOKENS).map_err(failed)?;
+            let mut table = tx.open_table(table).map_err(failed)?;
+            table.insert(id, record).map_err(failed)?;
+            Ok(())
+        })
+    }
+
+    fn take(&self, table: Table, id: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let mut table = tx.open_table(table).map_err(failed)?;
             table.remove(id).map_err(failed)?;
             Ok(())
         })
     }
 
-    /// Writes these tokens again, except those removed meanwhile: they must not come back.
-    pub fn refresh<'a>(&self, tokens: impl Iterator<Item = &'a Token>) -> Result<(), StoreError> {
+    fn put_again<'a>(
+        &self,
+        table: Table,
+        entries: impl Iterator<Item = (&'a str, Result<Vec<u8>, serde_json::Error>)>,
+    ) -> Result<(), StoreError> {
         self.write(|tx| {
-            let mut table = tx.open_table(TOKENS).map_err(failed)?;
-            for token in tokens {
-                if table.get(token.id.as_str()).map_err(failed)?.is_some() {
-                    let record = token.to_record().map_err(failed)?;
+            let mut table = tx.open_table(table).map_err(failed)?;
+            for (id, record) in entries {
+                if table.get(id).map_err(failed)?.is_some() {
                     table
-                        .insert(token.id.as_str(), record.as_slice())
+                        .insert(id, record.map_err(failed)?.as_slice())
                         .map_err(failed)?;
                 }
             }

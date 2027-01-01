@@ -1831,7 +1831,8 @@
               "operator",
               "source",
               "metadata",
-              "viewer"
+              "viewer",
+              "keys"
             ]
           },
           "mounts": {
@@ -1913,7 +1914,8 @@
               "operator",
               "source",
               "metadata",
-              "viewer"
+              "viewer",
+              "keys"
             ]
           },
           "mounts": {
@@ -1978,7 +1980,8 @@
               "operator",
               "source",
               "metadata",
-              "viewer"
+              "viewer",
+              "keys"
             ]
           },
           "mounts": {

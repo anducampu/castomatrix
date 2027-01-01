@@ -162,6 +162,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "listen_key"
+path = "fuzz_targets/listen_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "api_path"
 path = "fuzz_targets/api_path.rs"
 test = false
