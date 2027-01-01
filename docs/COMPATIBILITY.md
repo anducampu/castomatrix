@@ -263,6 +263,16 @@ One stream for each user (`max_streams = 1`, `docs/DEPLOY.md`, section 2), in th
 
 Each of them plays alone without throwing itself out, also VLC over plain HTTP, which opens its stream twice.
 
+Previews and messages for refused listeners (`preview`, `on_denied`, `docs/DEPLOY.md`, section 2), in the same run, as MP3 and as Opus (2027-01-01). A preview of 8 s ends, and the message follows on the same connection. And a listen key that is not good.
+
+| Program | Plays on into the message, and 10 s later still | A key that is not good: hears the message |
+| --- | --- | --- |
+| curl, ffmpeg 6.1, mpv 0.37 | ✓ | ✓ |
+| VLC 3.0.20, HTTPS and plain HTTP | ✓ | ✓ |
+| Chromium 159, Firefox 161: `<audio>` in a page | ✓ | ✓ |
+
+None of them connected again in between. In Chromium `currentTime` jumps ahead when an Opus message begins; the sound goes on. So a page should not measure the preview by it.
+
 ## Network
 
 | Path | Result |

@@ -90,6 +90,9 @@ was full, and no listener was dropped, slow or skipped. The longest gap stayed a
 - **Who listened already** noticed nothing: the longest pause was 115 to 121 ms, and 157 ms in the last row, where 5,000 streams start and 5,000 end within a second or so. Audio goes out every 100 ms.
 - **The limit held:** after each run exactly one stream for each user was left.
 
+**Previews that end together** (2027-01-01, the same setup, `preview` and `on_denied`): 5,000 listeners without a login came within 0.5 s, and 15 s later their time was up. All 5,000 went on with the message, on the same connection.
+That took 15 to 16% of one core in those seconds, the sound for everybody included. Nobody noticed: the longest pause of a listener with a login was 107 and 113 ms (106 and 108 ms before), and of one who heard the message already 112 and 113 ms (116 and 118 ms before).
+
 ## Endurance
 
 Every release runs for at least 24 hours on a 1 vCPU server with about 235 listeners. Some of them come and go; the source flaps, titles change,
@@ -109,4 +112,4 @@ encoders take over, the config is reloaded, and for some hours the network loses
 - `scripts/bench-icecast-compare.sh`: the comparison with Icecast.
 - `scripts/bench-cpu-fixed-clock.sh`: servers side by side at a fixed clock.
 - `scripts/bench-tls-surge.sh`, `scripts/bench-tls-stalled.sh`: TLS handshakes. `scripts/bench-login-flood.sh`: wrong logins.
-- `scripts/bench-callback.py`: a backend that decides about listeners. `scripts/bench-streams.py`: limits of streams.
+- `scripts/bench-callback.py`: a backend that decides about listeners. `scripts/bench-streams.py`: limits of streams, and previews that end together.

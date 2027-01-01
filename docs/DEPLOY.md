@@ -534,6 +534,64 @@ players then need a fresh token every `max_ttl`. `session_ttl` always ends a con
 
 **A reload** disconnects nobody for a new limit: that counts from the next stream on. If a tier loses a mount, those who came with that tier are disconnected there.
 
+### Private mounts: what a refused listener hears, and previews
+
+(On `main`, for v0.3.) A kitchen radio can't show "401". With an expired subscription it is just silent, and the listener calls you. It can play a message instead. And whoever has no login can hear the first minute:
+
+```toml
+[[mount]]
+path = "/premium/live"
+source_password_env = "CMX_SOURCE_PREMIUM"
+access = "private"
+auth = ["token", "key"]
+on_denied = "/subscribe"            # default "401"
+on_too_many = "/too-many-devices"   # default "429": for whoever has too many streams (max_streams)
+preview = "60s"                     # default: none; 5s to 1h
+# preview_every = "24h"             # after this the same player at the same address gets another one; 1m to 30d
+
+[[mount]]
+path = "/subscribe"
+source_password_env = "CMX_SOURCE_LOOP"
+[[mount]]
+path = "/too-many-devices"
+source_password_env = "CMX_SOURCE_LOOP"
+```
+
+**The message** is a mount like any other, and public: everybody can open it. Play a file in a loop, or send a small free stream. Use the format of the private mount, with the same sample rate and number of channels, so that a player can go on with it after a preview:
+
+```bash
+ffmpeg -re -stream_loop -1 -i subscribe.wav -ar 44100 -ac 2 -c:a libmp3lame -b:a 128k -content_type audio/mpeg -f mp3 \
+  "icecast://source:$PASSWORD@stream.example.com:8000/subscribe"
+```
+
+**Who hears the message**
+
+- **Everybody who would get `401` for the sound,** whatever the reason: no login, a wrong, expired or revoked one, a "no" from your backend. The player gets it under the same address, without a redirect.
+- **Not** who is locked out (`429`), has the wrong address (`403`) or comes while your backend is down (`503`). Your mistake must not sound like a missing subscription.
+- **Titles and history stay `401`.** So a page can tell what its player is playing.
+- **If the message is off air or full,** or not for this client, the answer is `401` or `429` as without the option.
+- **Who loses access while listening** is cut, and hears the message when the player connects again.
+- **A hardware radio plays the message until somebody presses play again.** It doesn't notice that the subscription was renewed.
+- **`200` doesn't mean "got in" any more.** Monitoring and your own programs look for the header `Castomatrix-Denied`, with `login`, `too_many` or `preview`.
+- **Relays:** a Castomatrix that relays such a mount with a wrong login, or none, notices the header and plays nothing. An Icecast can't, and would send your message, or a preview and then the message, to all its listeners. Check its login.
+
+**Previews**
+
+- **For requests without any login.** An old link hears the message. If you have a backend, it is asked first, and only its "no" leads to a preview.
+- **At the end** the listener goes on with the `on_denied` mount, on the same connection if that sends the same format. Otherwise, and without `on_denied`, the connection ends. It can be two seconds late, and players have some seconds in advance.
+- **One for each player, address and mount in `preview_every`.** The time runs from the first connection: who comes again gets the rest. One address gets at most 20 in that time (IPv6: a /64), so a whole office or mobile network may run out. Behind a proxy, set
+  `trusted_proxies`, or all your visitors share those 20.
+- **It stops people, not programmers:** who has many addresses gets many previews.
+- **Nothing is stored.** The server remembers hashes, in memory, for the last 100,000 previews. After a restart everybody has a new one.
+- **Subscribers come first:** previews take at most half of `max_listeners`, of the mount and of the server. When those are taken, there is the message.
+- **A fallback** to another private mount needs `preview` there too. An operator can move such a listener to public mounts only.
+- **A reload** that takes `preview` away disconnects who hears one. Every other change counts for new connections.
+
+**Not together with `basic`.** ffmpeg, mpv, Firefox and Chromium send a name and password from the address only after a `401`. If they get a message instead, they never log in, so `check-config` refuses it. For the same reason a listen key as the *password*, and a backend that wants a name
+and password, work there only with players that send them at once (curl, VLC). Links (`?key=`, `?token=`, your own `?ticket=`) and `Authorization: Bearer` work with all.
+
+**`/metrics`:** `castomatrix_previews_total` by mount, and `castomatrix_denied_played_total` by mount and reason (`login`, `too_many`; the end of a preview counts as `login`). In the API's list of listeners a preview has `"preview": true`.
+
 ## 3. Sizing: from 1 vCPU to many cores
 
 The defaults follow the machine. Nothing needs tuning to start.

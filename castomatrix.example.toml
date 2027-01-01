@@ -188,6 +188,11 @@ cors_origins = []
 # on_limit = "kick_oldest"         # who goes: the oldest stream, or with "reject_new" the new one
 # user_group = "radio-a"           # count only with the other mounts of this group; default: all mounts together
 # enforce_expiry = false           # true: a stream ends when its token or listen key expires
+# Not with "basic" in auth:
+# on_denied = "/subscribe"         # refused listeners hear this public mount; default: "401", which a radio can't show
+# on_too_many = "/too-many"        # the same for who has too many streams; default: "429"
+# preview = "60s"                  # without a login so long and no longer, then on_denied
+# preview_every = "24h"            # the same player at the same address gets the next one after this
 
 # What a token's or a backend's "tier" opens, so that your website only has to know the plan:
 # [[tier]]

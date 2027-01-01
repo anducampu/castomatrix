@@ -416,8 +416,17 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
   - **Whose streams can't be told** don't get in where the mount has a limit: a token or an answer without `sub`. A listen key without one does, as the operator made it so. Icecast's format and `max_streams` exclude each other.
   - Looking and entering are one step under one lock. A reload disconnects nobody for a new limit.
 - **Tiers.** `[[tier]] name = "premium" mounts = ["/live-hq", "/live-flac"]` maps the `tier` of a token or answer to mounts, so the platform changes a user's plan without touching Castomatrix. What the signing key may open stays the most. A reload that takes a mount from a tier disconnects those who came with it.
-- **What a refused listener gets:** `on_denied = "401"` (default), or a fallback mount, for example a low-bitrate free stream or a "subscribe to listen" loop. A hardware radio can't show a 401 error, but it can play that message.
-- **Previews.** `preview = "60s"` lets anonymous listeners hear a private mount for a set time before they are moved to the `on_denied` mount.
+- **What a refused listener gets:** `on_denied = "401"` (default), or a public mount, for example a low-bitrate free stream or a "subscribe to listen" loop. A hardware radio can't show a 401 error, but it can play that message.
+  - **Instead of `401` only,** and only for sound; the same for every reason. `503`, the lockout and `403` stay, and so do the counting of failed logins and the refusal of titles and history.
+  - **Played as if it had been asked for,** without a redirect. If it is off air, full or not for this client, the refusal is the answer.
+  - **`on_too_many`** (default `"429"`) is the same for a user with too many streams. That one has a subscription, so the message is another one.
+  - **The header `Castomatrix-Denied`** has the reason. A relay takes it as a refusal, so that it doesn't send the message out as the station's programme.
+  - **Not with `basic`:** most players send a name and password only after a `401` (observed 2027-01-01: ffmpeg, mpv, Firefox, Chromium).
+- **Previews.** `preview = "60s"` lets listeners without any login hear a private mount for a set time before they are moved to the `on_denied` mount.
+  - **The end:** on the same connection if the format fits, like an operator's move; otherwise the connection ends.
+  - **One for each player, address and mount** in `preview_every` (default 24 h), from the first connection on; 20 for one address (IPv6: a /64). Otherwise reconnecting would be a free subscription. Kept in memory as keyed hashes, 100,000 at most.
+  - **At most half of `max_listeners`,** of the mount and of the server, so that they keep no subscriber out.
+  - Sound and its ICY titles only. Marked in the API's list, and with `Castomatrix-Denied: preview` in the answer.
 - **Instant revocation.** `POST /api/v1/sessions/revoke` with a `sub`, `jti` or `key` disconnects matching sessions within a second. Revoked `jti` values stay on a denylist until they expire.
 - **Accounting.** Every session produces a record when it ends: session ID, `sub`, mount, start, end, bytes, client type, country, and the IP, either hashed or in full as the operator configures. Records go to a log, a signed webhook or the API. Aggregate tuning hours and per-song listener counts (metadata events × overlapping sessions) are computed for royalty reports. Icecast's `listener_remove` callback is sent for compatibility.
 
