@@ -192,6 +192,28 @@ The same run over plain HTTP (`PLAYERS_OVER=http`) is the comparison. The only d
     codec, over HTTP and HTTPS. What was left is VLC's: about 2 s of Opus lost at a move to a fallback that has been on air for a while (101 buffers
     of 20 ms; since the shorter pages of note 15 about 10). In the same test through Icecast 2.4.4 it lost 250 of them on Opus and logged two broken streams.
 
+## Private mounts (v0.3, on `main`)
+
+Run on 2027-01-01 by `scripts/compat-private.py` on one PC: an MP3 mount with `access = "private"` and a user name and password, over HTTPS.
+A wrong password got `401` from every program.
+
+| Program | The login in the address (`https://ana:…@…`) |
+| --- | --- |
+| curl, ffmpeg 6.1, mpv 0.37, VLC 3.0.20 | ✓ |
+| Chromium 159, Firefox 161 | ✓ in the address bar |
+| Castomatrix as a relay (`username`, `password_env`) | ✓ (`cargo test`, over HTTP on one machine) |
+
+| In a web page on another origin, listed in `cors_origins` | Chromium 159 | Firefox 161 |
+| --- | --- | --- |
+| `<audio>` with the login in `src` | ✗ | ✓ |
+| `<audio>`, once the browser has the login | ✓ | ✓ |
+| `<audio crossorigin="use-credentials">` | ✗ | ✗ |
+| `EventSource` with `withCredentials`, once the browser has the login | ✓ | ✓ |
+| `fetch` with an `Authorization` header: titles | ✓ | ✓ |
+| `fetch`: sound | ✗ | ✗ |
+
+The ✗ on `crossorigin` and on `fetch` of sound: streams send no CORS headers, on public mounts either. Only the JSON channels do.
+
 ## Network
 
 | Path | Result |

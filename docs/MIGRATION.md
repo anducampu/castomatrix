@@ -5,7 +5,7 @@ and there is a way back. `scripts/check-migration.py` walks through both routes 
 2.5.0; the times below are from there. The `systemctl` and `groupadd` lines are not part of that.
 
 **Before you start:**
-- **Mounts whose listeners log in must stay on Icecast** until Castomatrix v0.3. The import leaves them out. If you have some, keep Icecast for them.
+- **Mounts whose listeners log in** need Castomatrix v0.3; until then keep Icecast for them. The import leaves them out, also later: their passwords are hashed in another way. Make the users anew (`docs/DEPLOY.md`, section 2, "Private mounts").
 - **Not there yet:** the directory listing (YP), intro files, a file as fallback, Shoutcast encoders. The import tells you which of these you use.
 
 **Two routes.** They differ only in the switch, step 4:

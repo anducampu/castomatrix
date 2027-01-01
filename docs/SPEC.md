@@ -392,9 +392,12 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
 
 ### Security rules
 
-- **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Some legacy radios can't do modern TLS, so a mount can allow plain HTTP for `key` credentials only. `check-config` warns, and the docs recommend `max_streams = 1` and key rotation for such mounts.
+- **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Over plain HTTP the login is not even checked; only the machine itself may use it. Some legacy radios can't do modern TLS, so a mount can allow plain HTTP for `key` credentials only; the setting comes with them. `check-config` warns, and the docs recommend `max_streams = 1` and key rotation for such mounts.
+- Private mounts are not on the status page or in the status JSON. CORS on them never allows `*`; what their channels send is `Cache-Control: no-store`.
+- A fallback lets nobody in: a public mount can't fall back to a private one, and a private one only to one that all its users may hear. Nor does an operator's move.
+- A reload ends the sessions of those who would not get in any more, and reports them as drops.
 - Credentials are never logged. Logs show only `sub`, `jti`, or a key ID (its hash prefix).
-- Failed credential checks count towards the per-IP lockout. A deny response is the same whatever the reason (unknown key, expired token, wrong mount), so a refused client learns nothing.
+- Failed credential checks count towards a per-IP lockout of the listeners' own, and hashes are checked in a queue of their own, so a radio with an old password can't lock out or hold up an encoder at the same address. A deny response is the same whatever the reason (unknown key, expired token, wrong mount), so a refused client learns nothing.
 - The auth backend has a 2 s timeout and fails closed by default (`callback_fail = "deny" | "allow"`). Its answers are cached briefly, so a slow backend can't stall the server.
 - `Referer`/`Origin` checks are offered against hotlinking only. They are not treated as security.
 - Keys, revocations and session state live in a small embedded database (v0.3, see "Technology stack"), so they survive restarts. With edges (v0.5) the origin stays the authority for concurrent-stream counts.

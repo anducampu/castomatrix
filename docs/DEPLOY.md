@@ -239,6 +239,47 @@ takeover = "higher"
   whatever `takeover` says. With a password it takes until `source_idle_timeout` (10 s).
 - **A relay** gives way to every source.
 
+### Private mounts: listeners log in
+
+(On `main`, for v0.3.) For a studio feed, the staff or the family: only the users of a mount can hear it, see its titles or read their
+history.
+
+```toml
+[[mount]]
+path = "/studio"
+source_password_env = "CMX_SOURCE_STUDIO"
+access = "private"
+auth = ["basic"]
+
+[mount.basic.users]
+ana = "CMX_LISTEN_ANA"            # user name = the name of the secret with the password
+"front desk" = "CMX_LISTEN_DESK"
+```
+
+```sh
+castomatrix hash-password --generate CMX_LISTEN_ANA | sudo tee -a /etc/castomatrix/secrets.toml
+sudo systemctl reload castomatrix
+```
+
+Players ask for the login, or take it in the address: `https://ana:PASSWORD@stream.example.com/studio`. Which ones do is in
+`docs/COMPATIBILITY.md`. A relay uses `username` and `password_env` (section 10).
+
+- **HTTPS is needed,** the server's own (section 9) or that of a proxy in `trusted_proxies` that sends `X-Forwarded-Proto`. Over plain HTTP
+  listeners get `403`, or are sent to HTTPS if the mount has `redirect_to_https`, and the login is not looked at. Only programs on the server
+  itself can use HTTP. `check-config` warns if nobody can come over HTTPS.
+- **Everybody else gets the same `401`,** whatever was wrong. That the mount exists can be seen: a browser needs that to ask for the login.
+- **It is not listed** on the status page or in `/status-json.xsl`. The REST API, `/admin/` and `/metrics` show it, and the API says who listens.
+- **Wrong logins** lock the address out as elsewhere (`[limits]`, `auth_*`), but are counted apart from those of encoders and admins: a radio with an
+  old password can't lock the studio next to it out.
+- **A reload disconnects** those who would not get in any more: the user was removed, the password changed (also if the same one was hashed again), or
+  the mount became private. A reload through the API says how many before it does, and needs `allow_drops`.
+- **Fallbacks:** a public mount can't fall back to a private one. A private one can fall back to a public one, or to a private one that all its
+  users may hear: the same names with the same secrets.
+- **Web pages** from `cors_origins` can read the titles with the login (`fetch` with an `Authorization` header). The default there is `[]`, and
+  `["*"]` is refused. Sound in a page plays only if the browser already has the login, or in Firefox from the address. Signed links for
+  web players are planned for v0.3.
+- **To let listeners in by address instead,** without a login: `allow_cidrs`.
+
 ## 3. Sizing: from 1 vCPU to many cores
 
 The defaults follow the machine. Nothing needs tuning to start.
