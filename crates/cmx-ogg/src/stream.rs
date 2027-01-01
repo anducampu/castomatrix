@@ -85,7 +85,7 @@ pub enum OggError {
     UnsupportedCodec,
     /// Header packets larger than [`MAX_HEADER`].
     HeaderTooLarge,
-    /// The identification header is too short to read.
+    /// The identification header is too short to read, or doesn't end on the first page.
     BadHeader,
 }
 
@@ -222,8 +222,13 @@ impl OggSplitter {
     fn page(&mut self, page: &Page, out: &mut Vec<OggEvent>) -> Result<(), OggError> {
         if page.is_bos() {
             let pieces = page.pieces();
-            let first = pieces.first().map(|(p, _)| *p).unwrap_or_default();
+            let (first, ends) = pieces.first().copied().unwrap_or_default();
             let (codec, sample_rate, remaining) = identify(first)?;
+            // Every mapping wants it whole on a page of its own (RFC 7845, section 3; RFC 9639, section 10.1; Vorbis I,
+            // appendix A.2). Counted as whole, it would swallow the next header packet in a new chain.
+            if !ends {
+                return Err(OggError::BadHeader);
+            }
             let mut pages = BytesMut::with_capacity(page.data.len());
             pages.extend_from_slice(&page.data);
             self.state = State::Headers {
@@ -444,6 +449,17 @@ pub(crate) mod tests {
             };
             assert_eq!(*duration, Duration::from_millis(20));
         }
+    }
+
+    /// Found by fuzzing: a new chain made one packet of it and the tags, so listeners got no tags.
+    #[test]
+    fn an_identification_header_that_does_not_end_is_refused() {
+        let mut head = opus_head();
+        head.resize(255, 0);
+        let first = |lacing: &[u8]| build_page(FLAG_BOS, Some(0), 7, 0, lacing, &head);
+        let feed = |page: Vec<u8>| OggSplitter::new().feed(&page, &mut Vec::new());
+        assert_eq!(feed(first(&[255])), Err(OggError::BadHeader));
+        assert_eq!(feed(first(&[255, 0])), Ok(()));
     }
 
     /// A page of 167 Opus packets of 120 ms (20.04 s), as `ffmpeg -page_duration 20000000
