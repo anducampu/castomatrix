@@ -263,7 +263,9 @@ impl Cutter {
         let mut granule = if page.is_eos() && all_known && before.saturating_add(total) > end {
             // The last page may end before its last packet does, to give the stream its exact length (RFC 7845, section 4.4;
             // Vorbis I, appendix A.2). Only the last new page may be the shorter one.
-            if before + (total - last_length) > end {
+            // A position near the highest number is a broken source's.
+            let others = before.checked_add(total - last_length);
+            if others.is_none_or(|others| others > end) {
                 return None;
             }
             before
@@ -320,6 +322,22 @@ mod tests {
     /// Cuts one page of FLAC whose place in the chain isn't known.
     fn cut(page: &Page, rate: u32) -> Option<Vec<Page>> {
         Cutter::new(OggCodec::Flac, rate, &[]).cut(page, 0)
+    }
+
+    /// Found by fuzzing: the page before claims a position so high that adding to it overflows.
+    #[test]
+    fn a_last_page_after_an_impossible_position_is_left_alone() {
+        // 20 packets of one 20 ms frame each.
+        let packet = [0x78, 0, 0];
+        let lacing: Vec<u8> = (0..20).flat_map(|_| lacing_for(packet.len())).collect();
+        let page = Page {
+            data: build_page(FLAG_EOS, Some(19_100), 1, 2, &lacing, &packet.repeat(20)).into(),
+        };
+        let mut opus = Cutter::new(OggCodec::Opus, 48_000, &[]);
+        assert!(opus.cut(&page, 0).is_some(), "shorter than its packets");
+        for before in [u64::MAX, u64::MAX - 1, u64::MAX - 19_000] {
+            assert!(opus.cut(&page, before).is_none(), "{before}");
+        }
     }
 
     /// A frame of 4608 samples (code 5) with `len` bytes in all.
