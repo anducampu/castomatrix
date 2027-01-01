@@ -327,7 +327,8 @@ Every language has a library for that.
 | `jti` | an ID of the token, for the debug log |
 | `nbf` | not before this time |
 | `ip`, `cidr` | only from this address or network. Not if your pages come over IPv4 and the stream over IPv6, or the other way round |
-| `tier`, `max_streams`, `session_ttl` | not there yet: a token that has one is refused, so that nobody relies on it |
+| `session_ttl` | the longest one connection may last, in seconds; the player can connect again while the token is good |
+| `tier`, `max_streams` | not there yet: a token that has one is refused, so that nobody relies on it |
 
 Clocks may differ by a minute.
 

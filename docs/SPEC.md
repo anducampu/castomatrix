@@ -368,11 +368,11 @@ The token is a JWT, because every language has a library for it. Its pitfalls ar
   | `mounts` (required, until there are tiers) | A mount path, everything below one (`/premium/*`), or a list |
   | `tier` | Maps to mounts in config, instead of listing mounts in the token |
   | `max_streams` | Concurrent streams allowed for this `sub` |
-  | `session_ttl` | Maximum listening time for this connection |
+  | `session_ttl` | Maximum listening time for this connection, in seconds. Its end is at most two seconds late |
   | `ip` / `cidr` | Optional binding to the listener's address |
   | `jti` | Token ID, for revocation |
 
-  A claim in this table that a version can't enforce refuses the token (now `tier`, `max_streams`, `session_ttl`). Others are ignored.
+  A claim in this table that a version can't enforce refuses the token (now `tier`, `max_streams`). Others are ignored.
 - **A key can be for some mounts only** (`mounts` in `[[listener_tokens.key]]`), so that two stations on one server can't sign for each other.
 
 - **Checked at connect.** Streams last hours, so a token only needs to be valid when the connection starts. A mount can set `enforce_expiry = true`: the server then ends the session at `exp` or `session_ttl`, for previews and pay-per-event access. Players reconnect with a fresh token.

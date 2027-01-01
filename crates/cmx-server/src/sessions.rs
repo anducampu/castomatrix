@@ -13,7 +13,7 @@
 //! Above `max` entries, those that left longest ago go first; connected ones never do (the
 //! listener limit bounds them).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -208,6 +208,8 @@ pub(crate) struct Joined<'a> {
     pub(crate) user: Option<&'a str>,
     /// The ID of the listen key it came with.
     pub(crate) listen_key: Option<&'a str>,
+    /// The longest that it may stay.
+    pub(crate) limit: Option<Duration>,
     pub(crate) https: bool,
 }
 
@@ -316,9 +318,28 @@ struct Inner {
     moves: HashMap<u32, Move>,
     /// Listeners that were moved so far; each got a new number.
     moved: u64,
+    /// Listeners that may stay for some time only, by their number: until when, and their mount.
+    limited: HashMap<u64, (u32, u32)>,
+    /// The same by time.
+    due: BTreeSet<(u32, u64)>,
+    /// Those whose time is up and who are still there.
+    over: HashSet<u64>,
 }
 
 impl Inner {
+    /// The listener `number` on `mount` may stay until `until`.
+    fn limit(&mut self, number: u64, mount: u32, until: u32) {
+        self.limited.insert(number, (until, mount));
+        self.due.insert((until, number));
+    }
+
+    /// It is not waited for any more: until when it might have stayed.
+    fn unlimit(&mut self, number: u64) -> Option<u32> {
+        let (until, _) = self.limited.remove(&number)?;
+        self.due.remove(&(until, number));
+        Some(until)
+    }
+
     /// Removes the session that left first, or an outdated queue entry.
     fn drop_oldest_departed(&mut self) {
         if let Some((id, generation, _)) = self.departed.pop_front()
@@ -498,6 +519,11 @@ impl Sessions {
             inner.players.give_back(old.player);
             inner.users.give_back(old.user);
             inner.listen_keys.give_back(old.listen_key);
+        }
+        if let Some(limit) = joined.limit {
+            // Rounded up: nobody gets less.
+            let until = (self.began.elapsed() + limit).as_secs() + 1;
+            inner.limit(number, at, u32::try_from(until).unwrap_or(u32::MAX));
         }
         inner.trim(self.max.load(Ordering::Relaxed), now);
         drop(guard);
@@ -690,6 +716,25 @@ impl Sessions {
         told
     }
 
+    /// Tells the listeners whose time is up to leave. They see it ([`SessionGuard::is_cut`]) when their
+    /// ring is nudged after this: the mounts they asked for.
+    pub(crate) fn time_up(&self) -> Vec<Arc<str>> {
+        let now = self.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let mut mounts = BTreeSet::new();
+        while let Some(&(until, number)) = inner.due.first().filter(|(until, _)| *until <= now) {
+            inner.due.remove(&(until, number));
+            if let Some((_, mount)) = inner.limited.remove(&number) {
+                mounts.insert(mount);
+                inner.over.insert(number);
+                self.calls.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        let path = |m: u32| inner.mounts.get(m as usize).cloned();
+        mounts.into_iter().filter_map(path).collect()
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().map.len()
@@ -719,6 +764,7 @@ impl SessionGuard {
             let inner = self.sessions.lock();
             let (place, number) = (self.place(), self.number());
             inner.cuts.get(&place).is_some_and(|c| number <= c.up_to)
+                || inner.over.contains(&number)
                 || inner
                     .moves
                     .get(&place.mount)
@@ -756,7 +802,8 @@ impl SessionGuard {
         let (now, place, number) = (self.sessions.now(), self.place(), self.number());
         let mut guard = self.sessions.lock();
         let inner = &mut *guard;
-        if inner.cuts.get(&place).is_some_and(|c| number <= c.up_to) {
+        if inner.cuts.get(&place).is_some_and(|c| number <= c.up_to) || inner.over.contains(&number)
+        {
             return false;
         }
         let Some(m) = inner.moves.get_mut(&place.mount).filter(|m| m.asks(number)) else {
@@ -793,20 +840,29 @@ impl SessionGuard {
                 inner.listen_keys.give_back(old.listen_key);
             }
         }
+        if let Some(until) = inner.unlimit(number) {
+            inner.limit(inner.joined, at, until);
+        }
         inner.leave(&place, now);
         drop(guard);
         self.packed = packed;
         true
     }
 
-    /// True if this one was told to leave.
+    /// True if its time is up.
+    pub(crate) fn is_over(&self) -> bool {
+        self.any_call() && self.sessions.lock().over.contains(&self.number())
+    }
+
+    /// True if this one was told to leave, or its time is up.
     pub(crate) fn is_cut(&self) -> bool {
         self.any_call() && {
             let inner = self.sessions.lock();
-            inner
-                .cuts
-                .get(&self.place())
-                .is_some_and(|c| self.number() <= c.up_to)
+            inner.over.contains(&self.number())
+                || inner
+                    .cuts
+                    .get(&self.place())
+                    .is_some_and(|c| self.number() <= c.up_to)
         }
     }
 }
@@ -817,6 +873,10 @@ impl Drop for SessionGuard {
         let mut guard = self.sessions.lock();
         let inner = &mut *guard;
         inner.leave(&place, now);
+        inner.unlimit(self.number());
+        if inner.over.remove(&self.number()) {
+            self.sessions.calls.0.fetch_sub(1, Ordering::Release);
+        }
         if let Some(m) = inner.moves.get_mut(&place.mount)
             && m.asks(self.number())
         {
@@ -1042,6 +1102,44 @@ mod tests {
             assert_eq!(l.listen_key.as_deref(), Some("3VX8R1TC"));
             assert!(l.since.elapsed().unwrap() < Duration::from_secs(60));
         }
+    }
+
+    #[test]
+    fn nothing_is_left_of_a_time_limit() {
+        let s = Sessions::new(10);
+        let join = |secs: Option<u64>| {
+            let joined = Joined {
+                limit: secs.map(Duration::from_secs),
+                ..Joined::default()
+            };
+            s.register("session-1", &"/live".into(), &joined)
+        };
+        let (gone, stays, free) = (join(Some(5)), join(Some(3600)), join(None));
+        assert!(s.time_up().is_empty() && !gone.is_called());
+        drop(join(Some(3600)));
+        assert_eq!(s.lock().limited.len(), 2, "one left before its time");
+        let past = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        let mut s2 = Sessions::new(10);
+        Arc::get_mut(&mut s2).unwrap().began = past;
+        let limit = Some(Duration::ZERO);
+        let joined = Joined {
+            limit,
+            ..Joined::default()
+        };
+        let over = s2.register("session-2", &"/live".into(), &joined);
+        Arc::clone(&s2).lock().due.clear();
+        s2.lock().due.insert((1, over.number()));
+        assert_eq!(s2.time_up(), ["/live".into()]);
+        assert!(over.is_cut() && over.is_over() && over.is_called());
+        drop(over);
+        for (s, left) in [(&s2, 0), (&s, 2)] {
+            let inner = s.lock();
+            assert_eq!((inner.limited.len(), inner.due.len()), (left, left));
+            assert!(inner.over.is_empty());
+            assert_eq!(s.calls.0.load(Ordering::Acquire), 0);
+        }
+        drop((gone, stays, free));
+        assert!(s.lock().due.is_empty());
     }
 
     #[test]

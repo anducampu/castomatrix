@@ -59,6 +59,8 @@ pub(crate) enum End {
     /// Through the API.
     Disconnected,
     LoggedOut,
+    /// `session_ttl`.
+    TimeUp,
 }
 
 impl End {
@@ -76,6 +78,7 @@ impl End {
             Self::MountRemoved => "mount removed",
             Self::Disconnected => "disconnected by an operator",
             Self::LoggedOut => "its login is not valid any more",
+            Self::TimeUp => "its time is up (session_ttl)",
         }
     }
 }
@@ -302,6 +305,7 @@ where
         player: head.header_str("user-agent"),
         user: user.as_ref().and_then(|u| u.name()),
         listen_key: user.as_ref().and_then(|u| u.listen_key()),
+        limit: user.as_ref().and_then(|u| u.session_ttl()),
         https,
     };
     let guard = ctx.sessions.register(&session, path, &joined);
@@ -424,10 +428,19 @@ async fn close<S: Wire>(l: &mut Playing<S>, end: End) {
     log_end(l, end);
     let wait = match end {
         // It may be one that takes nothing.
-        End::Disconnected | End::LoggedOut => Duration::from_millis(300),
+        End::Disconnected | End::LoggedOut | End::TimeUp => Duration::from_millis(300),
         _ => Duration::from_secs(1),
     };
     let _ = timeout(wait, l.stream.shutdown()).await;
+}
+
+/// Why a listener that was told to leave has to.
+fn told<S>(l: &Playing<S>) -> End {
+    if l.session.is_over() {
+        End::TimeUp
+    } else {
+        End::Disconnected
+    }
 }
 
 /// Takes note of what changed, and looks whether the listener may still be here. Together, so that a
@@ -467,7 +480,7 @@ where
 
     loop {
         if l.session.is_cut() {
-            return End::Disconnected.into();
+            return told(l).into();
         }
         // Up to date, nothing to look into, and the mount is there: nothing left to do alone.
         if reader.lag() == 0
@@ -509,7 +522,7 @@ where
         match batch {
             Batch::Interrupted => {
                 if l.session.is_cut() {
-                    return End::Disconnected.into();
+                    return told(l).into();
                 }
                 if l.chain_changed.has_changed().is_err() {
                     return End::MountRemoved.into();
@@ -697,7 +710,10 @@ fn after_write<S>(
     relays: &Relays,
 ) -> Result<(), End> {
     l.mount.metrics().add_egress(relays.lane, l.sent - before);
-    written.map_err(|e| write_error(&e))
+    written.map_err(|e| match write_error(&e) {
+        End::Disconnected => told(l),
+        end => end,
+    })
 }
 
 fn write_error(e: &io::Error) -> End {

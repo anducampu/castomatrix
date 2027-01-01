@@ -517,7 +517,7 @@ fn trouble(q: &Value) -> Reply {
         "text" => Reply::Json(json!({"allow": "yes"})),
         "sub" => Reply::Json(json!({"allow": true, "sub": 7})),
         "limit" => Reply::Json(json!({"allow": true, "max_streams": 1})),
-        "ttl" => Reply::Json(json!({"allow": true, "session_ttl": 60})),
+        "ttl" => Reply::Json(json!({"allow": true, "session_ttl": "60"})),
         "big" => Reply::Json(json!({"allow": true, "x": "y".repeat(20_000)})),
         "cut" => Reply::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{\"allow\":true}".into()),
         "noise" => Reply::Raw(vec![0xFF; 100]),
@@ -689,6 +689,50 @@ async fn a_reload_ends_those_whom_another_backend_let_in() {
     let (drops, detail) = change(&srv.reload(key).await, "auth");
     assert!(drops, "{detail}");
     assert!(sound.ends().await);
+}
+
+#[tokio::test]
+async fn a_session_ends_when_its_time_is_up() {
+    let backend = Backend::start(|q| {
+        let ttl = if q["query"] == "short" {
+            json!(2)
+        } else {
+            Value::Null
+        };
+        Reply::Json(json!({"allow": true, "session_ttl": ttl, "mounts": ["/b"]}))
+    })
+    .await;
+    let srv = start("", &(backend.mount("/a", "") + &backend.mount("/b", ""))).await;
+    srv.source("/a").await;
+    srv.source("/b").await;
+    let time = async |mut a: Answer| {
+        let started = Instant::now();
+        let mut buf = vec![0; 64 * 1024];
+        while !matches!(a.stream.read(&mut buf).await, Ok(0) | Err(_)) {}
+        started.elapsed()
+    };
+    let mut long = srv.get(1, "/a?long", "").await;
+    // Also one that is in step with others, one that was moved, and one that only reads titles.
+    let sound = srv.get(1, "/a?short", "").await;
+    let titles = srv.get(1, "/a/metadata?short", "").await;
+    let (sound, titles) = tokio::join!(time(sound), time(titles));
+    for (what, took) in [("sound", sound), ("titles", titles)] {
+        let took = took.as_secs_f64();
+        assert!((1.8..4.5).contains(&took), "{what}: {took}");
+    }
+    // The answer is known, and the next connection has its own time.
+    let before = backend.questions();
+    let again = srv.get(1, "/a?short", "").await;
+    assert_eq!((again.status(), backend.questions()), (200, before));
+    let request = format!(
+        "GET /admin/moveclients?mount=/a&destination=/b HTTP/1.1\r\nHost: localhost\r\n{ADMIN}\r\n"
+    );
+    assert_eq!(send(srv.addr, "127.0.0.1", &request).await.status(), 200);
+    assert_eq!(srv.mounts.stats("/b").unwrap().listeners, 2);
+    let took = time(again).await.as_secs_f64();
+    assert!((1.0..4.5).contains(&took), "moved: {took}");
+    assert!(!long.ends().await);
+    assert_eq!(srv.mounts.stats("/b").unwrap().listeners, 1);
 }
 
 #[tokio::test]

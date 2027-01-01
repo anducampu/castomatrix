@@ -64,6 +64,15 @@ impl User {
         }
     }
 
+    /// The longest that one connection of theirs may last.
+    pub(crate) fn session_ttl(&self) -> Option<Duration> {
+        match self {
+            Self::Token(t) => t.session_ttl(),
+            Self::Asked(c) => c.session_ttl(),
+            Self::Named(_) | Self::Key(_) => None,
+        }
+    }
+
     /// The session ID that the backend was told.
     pub(crate) fn session(&self) -> Option<&str> {
         match self {

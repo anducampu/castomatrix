@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::SystemRandom;
@@ -283,6 +284,7 @@ pub struct Grant {
     /// Empty: from anywhere.
     networks: Vec<Cidr>,
     expires: u64,
+    session_ttl: Option<Duration>,
 }
 
 impl Grant {
@@ -304,6 +306,11 @@ impl Grant {
     /// When it ends, in seconds since 1970.
     pub fn expires(&self) -> u64 {
         self.expires
+    }
+
+    /// The longest that one connection may last.
+    pub fn session_ttl(&self) -> Option<Duration> {
+        self.session_ttl
     }
 
     /// Whether it is for this mount.
@@ -367,6 +374,13 @@ fn time(claim: &serde_json::Value) -> Option<u64> {
     })
 }
 
+/// The longest time for one connection, from whole seconds. More than a year is a year.
+pub fn session_time(seconds: &serde_json::Value) -> Option<Duration> {
+    const YEAR: u64 = 365 * 24 * 3600;
+    let seconds = seconds.as_u64().filter(|s| *s > 0)?;
+    Some(Duration::from_secs(seconds.min(YEAR)))
+}
+
 fn texts(claim: serde_json::Value, most: usize) -> Option<Vec<String>> {
     let texts = serde_json::from_value::<OneOrMany<String>>(claim)
         .ok()?
@@ -404,15 +418,15 @@ pub fn check(
         .ok_or(Refused::UnknownKey)?;
     let claims = claims(token, &key)?;
 
-    for (claim, name) in [
-        (&claims.tier, "tier"),
-        (&claims.max_streams, "max_streams"),
-        (&claims.session_ttl, "session_ttl"),
-    ] {
+    for (claim, name) in [(&claims.tier, "tier"), (&claims.max_streams, "max_streams")] {
         if claim.is_some() {
             return Err(Refused::Unsupported(name));
         }
     }
+    let session_ttl = match &claims.session_ttl {
+        None => None,
+        Some(v) => Some(session_time(v).ok_or(Refused::Claim("session_ttl"))?),
+    };
     let audiences = claims
         .aud
         .and_then(|a| texts(a, MAX_MOUNTS))
@@ -462,6 +476,7 @@ pub fn check(
         mounts,
         networks,
         expires,
+        session_ttl,
     })
 }
 
@@ -728,7 +743,9 @@ mod tests {
             ("cidr", json!("home"), Claim("cidr")),
             ("tier", json!("gold"), Unsupported("tier")),
             ("max_streams", json!(1), Unsupported("max_streams")),
-            ("session_ttl", json!(60), Unsupported("session_ttl")),
+            ("session_ttl", json!("60"), Claim("session_ttl")),
+            ("session_ttl", json!(0), Claim("session_ttl")),
+            ("session_ttl", json!(1.5), Claim("session_ttl")),
         ];
         for (name, value, why) in refused {
             let token = pair.sign("k1", &with(name, value.clone())).unwrap();

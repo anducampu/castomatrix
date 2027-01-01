@@ -158,6 +158,8 @@ pub(crate) enum End {
     WriteError,
     MountRemoved,
     LoggedOut,
+    /// `session_ttl`.
+    TimeUp,
 }
 
 impl End {
@@ -169,6 +171,7 @@ impl End {
             Self::WriteError => "write error",
             Self::MountRemoved => "mount removed",
             Self::LoggedOut => "its login is not valid any more",
+            Self::TimeUp => "its time is up (session_ttl)",
         }
     }
 }
@@ -305,6 +308,8 @@ where
     drop(first);
 
     let mut keepalive = Instant::now() + KEEPALIVE;
+    let limit = user.and_then(|u| u.session_ttl());
+    let time_up = limit.map(|t| Instant::now() + t);
     let mut scratch = [0u8; 512];
     loop {
         // Created before looking, so a registration in between still wakes us.
@@ -362,6 +367,7 @@ where
                     return End::LoggedOut;
                 }
             }
+            () = sleep_until(time_up.unwrap_or(keepalive)), if time_up.is_some() => return End::TimeUp,
             () = sleep_until(keepalive) => {
                 if let Err(end) = write(&mut stream, b": keepalive\n\n").await {
                     return end;

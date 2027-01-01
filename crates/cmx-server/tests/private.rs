@@ -924,6 +924,24 @@ async fn a_token_goes_where_it_is_for() {
 }
 
 /// The cookie of an answer as a browser sends it, and its attributes.
+#[tokio::test]
+async fn a_token_can_limit_how_long_one_listens() {
+    let platform = Platform::new();
+    let srv = start("ttl", "", &platform.config()).await;
+    srv.source("/t").await;
+    let short = bearer(&platform.sign(|c| c["session_ttl"] = 1.into()));
+    let mut limited = srv.get(1, "/t", &short).await;
+    let mut free = srv.get(2, "/t", &bearer(&platform.good())).await;
+    assert_eq!((limited.status(), free.status()), (200, 200));
+    assert!(!limited.ends().await, "not before its time");
+    sleep(Duration::from_secs(1)).await;
+    assert!(limited.ends().await && !free.ends().await);
+    // A new connection has a time of its own.
+    assert_eq!(srv.get(1, "/t", &short).await.status(), 200);
+    let wrong = bearer(&platform.sign(|c| c["session_ttl"] = "1".into()));
+    assert_eq!(srv.get(1, "/t", &wrong).await.status(), 401);
+}
+
 fn cookie(a: &Answer) -> (String, String) {
     let line = a.head.lines().find_map(|l| l.strip_prefix("Set-Cookie: "));
     let (pair, attributes) = line.expect("a cookie").split_once("; ").unwrap();

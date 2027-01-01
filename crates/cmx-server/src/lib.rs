@@ -549,6 +549,20 @@ impl Server {
             }
         });
         let control = control.map(|c| tokio::spawn(control::run(c, Arc::clone(&ctx))));
+        let time_limits = tokio::spawn({
+            let ctx = Arc::clone(&ctx);
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    for mount in ctx.sessions.time_up() {
+                        // Whichever mount of the chain they hear.
+                        for m in ctx.mounts.chain(&mount) {
+                            m.ring().nudge();
+                        }
+                    }
+                }
+            }
+        });
         let token_use = tokio::spawn({
             let ctx = Arc::clone(&ctx);
             async move {
@@ -634,6 +648,7 @@ impl Server {
         certificates.abort();
         acme.abort();
         token_use.abort();
+        time_limits.abort();
         if let Some(c) = control {
             c.abort();
         }

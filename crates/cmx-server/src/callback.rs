@@ -123,6 +123,8 @@ pub(crate) struct Allowed {
     sub: Option<Box<str>>,
     /// Other mounts an operator may move them to.
     mounts: Vec<MountPattern>,
+    /// The longest that one connection may last.
+    session_ttl: Option<Duration>,
 }
 
 /// What an answer says.
@@ -160,11 +162,7 @@ pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Verdict, String> {
         Some(Value::Bool(false)) => return Ok(Verdict::No),
         _ => return Err("\"allow\" is not true or false".to_owned()),
     }
-    for (field, name) in [
-        (&f.session_ttl, "session_ttl"),
-        (&f.max_streams, "max_streams"),
-        (&f.tier, "tier"),
-    ] {
+    for (field, name) in [(&f.max_streams, "max_streams"), (&f.tier, "tier")] {
         // A limit that nobody keeps would be a hole.
         if field.is_some() {
             return Err(format!("this version can't enforce \"{name}\""));
@@ -191,8 +189,16 @@ pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Verdict, String> {
         None => ALLOW_FOR,
         Some(v) => Duration::from_secs(v.as_u64().ok_or_else(|| wrong("cache_seconds"))?),
     };
+    let session_ttl = match f.session_ttl {
+        None => None,
+        Some(v) => Some(cmx_auth::listener::session_time(&v).ok_or_else(|| wrong("session_ttl"))?),
+    };
     Ok(Verdict::Yes(
-        Allowed { sub, mounts },
+        Allowed {
+            sub,
+            mounts,
+            session_ttl,
+        },
         keep.min(MAX_ALLOW_FOR),
     ))
 }
@@ -231,6 +237,10 @@ impl Consent {
     /// What the platform calls them.
     pub(crate) fn sub(&self) -> Option<&str> {
         self.allowed.sub.as_deref()
+    }
+
+    pub(crate) fn session_ttl(&self) -> Option<Duration> {
+        self.allowed.session_ttl
     }
 
     pub(crate) fn session(&self) -> Option<&str> {
@@ -784,10 +794,11 @@ mod tests {
 
     #[test]
     fn answers() {
-        let all = r#"{"allow":true,"sub":"u1","mounts":["/a","/b/*"],"cache_seconds":5,"new":[1]}"#;
+        let all = r#"{"allow":true,"sub":"u1","mounts":["/a","/b/*"],"cache_seconds":5,"session_ttl":9,"new":[1]}"#;
         let allowed = Allowed {
             sub: Some("u1".into()),
             mounts: vec!["/a".parse().unwrap(), "/b/*".parse().unwrap()],
+            session_ttl: Some(Duration::from_secs(9)),
         };
         assert_eq!(read(all), Ok(Verdict::Yes(allowed, Duration::from_secs(5))));
         assert_eq!(keep(r#"{"allow":true}"#), 30);
@@ -822,7 +833,7 @@ mod tests {
             r#"{"allow":true,"cache_seconds":1.5}"#,
             r#"{"allow":true,"tier":"gold"}"#,
             r#"{"allow":true,"max_streams":2}"#,
-            r#"{"allow":true,"session_ttl":60}"#,
+            r#"{"allow":true,"session_ttl":0}"#,
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }

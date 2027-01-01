@@ -11,7 +11,7 @@ pub fn run(data: &[u8]) {
         // Raw: a number in a field that nobody reads can be too big for any type.
         let answer: HashMap<String, &RawValue> = serde_json::from_slice(data).expect("JSON");
         assert_eq!(answer["allow"].get(), "true");
-        for limit in ["max_streams", "tier", "session_ttl"] {
+        for limit in ["max_streams", "tier"] {
             let limit = answer.get(limit).map_or("null", |v| v.get());
             assert_eq!(limit, "null", "a limit was passed over");
         }
