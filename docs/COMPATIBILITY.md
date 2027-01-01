@@ -232,14 +232,23 @@ Listen keys (`docs/DEPLOY.md`, section 2), in the same run. A wrong key got `401
 
 | Program | `?key=`, HTTPS | `?key=`, plain HTTP | As the password (`https://radio:cmxk_…@…`) | The same, plain HTTP |
 | --- | --- | --- | --- | --- |
-| curl, ffmpeg 6.1, mpv 0.37 | ✓ | ✓ | ✓ | ✓ |
-| VLC 3.0.20 | ✓ | ✓ | ✓ | ✗ |
+| curl, ffmpeg 6.1, mpv 0.37, VLC 3.0.20 | ✓ | ✓ | ✓ | ✓ |
 | Castomatrix as a relay | – | – | – | ✓ (`cargo test`, on one machine) |
 | Chromium 159, Firefox 161: `<audio>` in a page | ✓ | ✓ | ✗ | – |
 | Chromium 159, Firefox 161: `EventSource` in a page | ✓ | ✓ | – | – |
 
-VLC's ✗: over plain HTTP it opens such a stream a second time, as `icyx://`, and leaves the login out. Put the key in the address there. The browsers' ✗: they don't send a login from the
+VLC opens a stream with an `icy-name` header a second time over plain HTTP, as `icyx://`, and leaves the login out (also from Icecast, if the station has a name). So this server leaves that header out
+for a request with a login that doesn't ask for ICY titles; VLC then plays, without titles. The browsers' ✗: they don't send a login from the
 address of a sound by themselves, and this server doesn't make them ask for one where only keys are taken. No hardware radio was tried.
+
+The station's own backend (`[mount.callback]`, `docs/DEPLOY.md`, section 2), in the same run. A wrong login got `401` from every program.
+
+| Program | JSON, HTTPS: login in the address | JSON, HTTPS: `?ticket=` | Icecast's format, plain HTTP: login in the address | The same: `?ticket=` |
+| --- | --- | --- | --- | --- |
+| curl, ffmpeg 6.1, mpv 0.37, VLC 3.0.20 | ✓ | ✓ | ✓ | ✓ |
+| Chromium 159, Firefox 161: `<audio>` and `EventSource` in a page | – | ✓ | – | – |
+
+The backend in Icecast's format was told about everybody who left. `scripts/check-import.py` runs one such backend behind Icecast 2.4.4 and behind the imported config: it got the same questions in the same order.
 
 ## Network
 

@@ -58,6 +58,22 @@ rate. The link was the limit, not the server. Chunks of 200 or 400 ms saved CPU 
 2026-12-28. Passwords are checked with Argon2id, which is slow on purpose. 2,000 listeners on one core, with 60 clients guessing passwords: the core
 was full, and no listener was dropped, slow or skipped. The longest gap stayed at 121 ms.
 
+## A backend that decides about listeners
+
+2027-01-01, loopback, 2,000 listeners who connect as fast as they can, 250 at a time, each from an address of its own. Measured with a simple backend that waits 1 ms or 100 ms.
+
+| `[mount.callback]` | Backend takes | New listeners per second | Server CPU for each | Memory for each |
+| --- | --- | --- | --- | --- |
+| none, a public mount | – | 8,166 | 40 µs | 2.4 KiB |
+| JSON | 1 ms | 6,279 | 65 µs | 3.8 KiB |
+| JSON | 100 ms | 303 | 395 µs | 3.7 KiB |
+| Icecast's format | 1 ms | 4,646 | 75 µs | 4.4 KiB |
+| Icecast's format | 100 ms | 304 | 435 µs | 4.4 KiB |
+
+- **Who listened already** noticed nothing: the longest pause was 106 to 125 ms in all five, and audio goes out every 100 ms.
+- **With 100 ms** the limit is the 32 questions at once. The CPU time there includes serving those who are in already, for 7 s instead of 0.3 s.
+- **The memory** is that of the whole process, with what the allocator keeps after a rush, so it is higher than in the tables above.
+
 ## Endurance
 
 Every release runs for at least 24 hours on a 1 vCPU server with about 235 listeners. Some of them come and go; the source flaps, titles change,
@@ -77,3 +93,4 @@ encoders take over, the config is reloaded, and for some hours the network loses
 - `scripts/bench-icecast-compare.sh`: the comparison with Icecast.
 - `scripts/bench-cpu-fixed-clock.sh`: servers side by side at a fixed clock.
 - `scripts/bench-tls-surge.sh`, `scripts/bench-tls-stalled.sh`: TLS handshakes. `scripts/bench-login-flood.sh`: wrong logins.
+- `scripts/bench-callback.py`: a backend that decides about listeners.

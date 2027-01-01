@@ -403,9 +403,91 @@ sudo castomatrix token create --name "Website" --role keys --mount "/premium/*"
 - **At most 100,000 keys** on one server. That many take about 50 MB of memory.
 - **A fallback** to another private mount needs `"key"` there too. An operator can move a listener only to a mount that its key names.
 
-**Radios that can't do HTTPS:** `require_tls = false` on the mount lets listen keys in over plain HTTP as well. Logins and signed links are still refused there. Anybody on the way
+**Radios that can't do HTTPS:** `require_tls = false` on the mount lets listen keys in over plain HTTP as well. Logins and signed links are still refused there (but for a backend written for Icecast, below). Anybody on the way
 can read such a key, so make one for that radio alone and for that mount alone. `check-config` warns about it. With `redirect_to_https = "browsers"` browsers go to HTTPS
-and radios play. VLC plays over plain HTTP with the key in the address, but not with the key as the password.
+and radios play. VLC shows no titles there if the key is the password; with the key in the address it does.
+
+### Private mounts: your own backend decides
+
+(On `main`, for v0.3.) The server asks your website about each listener who connects, and lets in whom it allows. It is for stations that decide by things only they know, and for
+those who have such a backend for Icecast already (below). For a large audience signed links are better: there nobody is asked, and nobody waits.
+
+```toml
+[[mount]]
+path = "/premium/live"
+source_password_env = "CMX_SOURCE_PREMIUM"
+access = "private"
+auth = ["callback"]                 # or together with "token" and "key", which are decided here and never sent there
+
+[mount.callback]
+url = "https://www.example.com/listener"
+secret_env = "CMX_CALLBACK"         # sent as "Authorization: Bearer …", so that your site knows who asks
+# timeout = "2s"                    # 100ms to 10s, for the whole answer
+# callback_fail = "deny"            # "allow": while it can't be reached, everybody gets in
+```
+
+The secret is a variable in the environment (`/etc/castomatrix/secrets.env`), not in `secrets.toml`, which has only hashes. The question is a `POST` with JSON:
+
+```json
+{"version":1,"mount":"/premium/live","channel":"audio","session":"…","ip":"203.0.113.7","user_agent":"VLC/3.0.20",
+ "credential":{"type":"basic","user":"ana","password":"…"},"query":"ticket=…"}
+```
+
+`credential` can also be `{"type":"bearer","token":"…"}`, or `null`. `query` is that of the address, as sent, or `null`. `channel` is `metadata` for titles and their history. Answer with status 200:
+
+```json
+{"allow":true,"sub":"u123","cache_seconds":60,"session_ttl":3600}
+```
+
+| Field | |
+| --- | --- |
+| `allow` | needed: `true` or `false` |
+| `sub` | your ID of the user, shown in the API's list of listeners. At most 128 bytes |
+| `cache_seconds` | how long the same login from the same address isn't asked about again. 30 if left out, at most 3600, 0 for never. A "no" is kept for 10 s |
+| `session_ttl` | the longest this connection may last, in seconds |
+| `mounts` | other mounts that an operator may move them to, like `["/premium/*"]` |
+| `max_streams`, `tier` | not there yet: an answer that has one can't be used, so that nobody relies on it |
+
+- **Everybody is asked about,** also who shows no login: you may decide by the address. And only once, when they connect.
+- **No answer is not a "no".** If your site is down, slow, or sends something else (any status but 200, too), listeners get `503` and players try again. Who listens already isn't
+  touched. The journal says so once a minute.
+- **With `callback_fail = "allow"`** everybody gets in while the site can't be reached, doesn't answer in time, or a proxy says `502` to `504`. Not after an answer that can't be used.
+- **`https://` is needed,** as passwords go there; `http://` works to this machine and to private networks. Redirects are not followed.
+- **At most 32 questions at once** for a mount, 4 for one address; 256 more wait. With a site that takes 100 ms that is 300 new listeners a second, with 1 ms some thousands.
+- **Wrong logins lock an address out** as for passwords. The same wrong one again and again counts once.
+- **A reload** that removes the callback or changes its `url` disconnects those whom it let in. **A fallback** to another private mount needs the same callback there.
+- **`/metrics`:** `castomatrix_callback_answers_total` by result, `castomatrix_callback_seconds_total`, `castomatrix_callback_waiting`.
+- HTTPS for listeners, lists and refusals are as for logins, above. Together with `"basic"` it is refused: both want the user name and password.
+
+**A backend written for Icecast** (`<authentication type="url">`) needs no change, and `castomatrix import` sets it up:
+
+```toml
+[[mount]]
+path = "/members"
+source_password_env = "CMX_SOURCE_MEMBERS"
+access = "private"
+auth = ["callback"]
+require_tls = false                 # its listeners also over plain HTTP, as before; see below
+
+[mount.callback]
+format = "icecast"
+url = "https://www.example.com/auth.php"            # listener_add
+remove_url = "https://www.example.com/auth.php"     # listener_remove
+# allow_header = "icecast-auth-user: 1"
+# time_limit_header = "icecast-auth-timelimit"
+```
+
+It gets the same form with the same fields, and the listener's login in `Authorization`. What is different from Icecast:
+
+- **A backend that is down** is `503`, not `401`: players try again, and nobody thinks their password is wrong.
+- **`server` and `port`** are those the listener connected to, not those of the config.
+- **The header has to have exactly the value** of `allow_header`; Icecast 2.4.4 also takes one that begins with it.
+- **Each listener is asked about,** nothing is remembered. Whoever was let in is reported to `remove_url` once, also if the mount was full or off air (`duration=0`), and for titles too. That is tried
+  three times, and up to 5 s when the server stops. After a crash the reports are missing, so your count can be too high. `castomatrix_callback_removes_total` counts them.
+- **`client`** is the number in `/admin/listclients`, as in Icecast: `/admin/killclient` ends that one.
+- **`secret_env` can't be used:** `Authorization` has the listener's login. Put a secret into the address (`?key=…`), and let only the server read the config then.
+- **Plain HTTP:** with `require_tls = false` names and passwords come in readable, which no other way to log in allows. It is there so that old radios go on working after a move; `check-config` warns. Give everybody
+  else `https://` links.
 
 ## 3. Sizing: from 1 vCPU to many cores
 

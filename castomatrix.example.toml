@@ -192,8 +192,25 @@ cors_origins = []
 # source_password_env = "CMX_SOURCE_MEMBERS"
 # access = "private"
 # auth = ["key"]                   # or together with "token" and "basic"
-# require_tls = true               # false: listen keys, and nothing else, are also taken over plain HTTP, where
+# require_tls = true               # false: listen keys (and logins for a callback in Icecast's format) are also taken over plain HTTP, where
 #                                  # anybody on the way can read them. For radios that can't do HTTPS
+
+# A private mount where your own website decides about each listener. It is asked with JSON, or as Icecast's URL
+# authentication does it. What it gets and what it answers: docs/DEPLOY.md, section 2.
+# [[mount]]
+# path = "/club"
+# source_password_env = "CMX_SOURCE_CLUB"
+# access = "private"
+# auth = ["callback"]              # or together with "token" and "key"
+# [mount.callback]
+# url = "https://www.example.com/listener"   # http:// only to this machine or a private network
+# secret_env = "CMX_CALLBACK"      # environment variable, sent as "Authorization: Bearer"
+# timeout = "2s"                   # 100ms to 10s
+# callback_fail = "deny"           # "allow": everybody gets in while it can't be reached
+# format = "json"                  # "icecast": for a backend written for Icecast, without secret_env and with:
+# remove_url = "https://www.example.com/auth.php"      # listener_remove
+# allow_header = "icecast-auth-user: 1"
+# time_limit_header = "icecast-auth-timelimit"
 
 # A mount that takes its stream from another server (Icecast, Castomatrix or another ICY server).
 # An encoder that publishes here replaces the relay, and gives the mount back when it leaves.

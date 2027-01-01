@@ -349,7 +349,7 @@ A private mount lists one or more methods, tried in order (`auth = ["token", "ke
 | --- | --- | --- | --- |
 | `token`: signed listener tokens | Web and app platforms, per-user premium access | The platform's backend signs a short JWT with its **private** Ed25519 key. Castomatrix holds only the **public** key, so a leaked server config can't mint tokens. No call to the platform per listener; it scales and works on edges | v0.3 |
 | `key`: personal listen keys | Devices that need a permanent URL (hardware radios, smart speakers, car and podcast apps) | A random key (`cmxk_…`) per user and device, created through the API or on the server, stored only as a SHA-256 hash, revocable at any time. See "Personal listen keys" | v0.3 |
-| `callback`: auth backend | Platforms that want to decide every connection themselves | Castomatrix POSTs `{mount, credential, ip, user_agent, session}` to the platform. The answer is allow or deny, plus `sub`, limits and how long to cache the decision. The Icecast `listener_add`/`listener_remove` form format is also supported | v0.3 |
+| `callback`: auth backend | Platforms that want to decide every connection themselves | Castomatrix POSTs `{mount, channel, credential, query, ip, user_agent, session}` to the platform. The answer is allow or deny, plus `sub`, limits and how long to cache the decision. The Icecast `listener_add`/`listener_remove` form format is also supported. See "Auth backend" | v0.3 |
 | `basic`: user and password | Small private streams (staff, family, studio monitor) | HTTP Basic against Argon2id hashes in the secrets file | v0.3 |
 | `mtls`: client certificates | Business-to-business feeds, studio links, relays | The TLS client certificate is checked against a CA and the allowed subjects | v0.4 |
 
@@ -394,6 +394,17 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
 - **Renewing keeps the key,** so a device keeps its address.
 - **If the state file can't be used,** keys are answered `503`, never let in.
 
+### Auth backend
+
+- **Our own ways come first.** With `token` or `key` in `auth`, what has their form is decided here and never sent to the backend. `basic` and `callback` exclude each other: both want the user name and password.
+- **A request without a login is asked about too;** the backend may decide by address. Everybody is asked about once, at connect.
+- **No answer is not a refusal:** a timeout, no connection, any status but 200, an answer that can't be read: `503` with `Retry-After`. With `callback_fail = "allow"` listeners get in if the backend can't be reached, doesn't answer in time, or a proxy says so (502 to 504), and never after an answer that a listener could have caused. A "no" is always a no.
+- **Where it is:** `https://`, or an address of this machine or a private network, checked at the address that is connected to. Redirects are not followed.
+- **Bounded:** 32 questions at once for a mount, 4 for one address, 256 more wait; the rest get `503`. Nobody who listens waits for any of it. The same question is sent once.
+- **Remembered** (JSON): an allow for `cache_seconds` (30 s, at most 1 h), a refusal for 10 s, for one mount, login and address together; at most 10,000, as keyed fingerprints.
+- **Ends and moves:** `session_ttl` ends a connection. An answer with a limit that this version can't keep (`max_streams`, `tier`) can't be used. A fallback needs the same backend; an operator's move, the mount in the answer's `mounts`.
+- **Icecast's format:** the form and header of Icecast 2.4.4, observed over the network. Nothing is remembered, since those backends count: every listener let in gets one `listener_remove`, from a queue of 10,000 with three attempts. The login is kept in memory for it while the listener is there.
+
 ### Features for monetised streams
 
 - **Concurrent-stream limits per user** (`max_streams`, default per mount) stop account sharing. When a user goes over the limit, the policy is `reject_new` or `kick_oldest` (the user's newest device wins, which is friendlier).
@@ -405,13 +416,13 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
 
 ### Security rules
 
-- **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Over plain HTTP the login is not even checked; only the machine itself may use it. Some legacy radios can't do modern TLS, so `require_tls = false` lets `key` credentials, and nothing else, in over plain HTTP. `check-config` warns, and the docs recommend a key for that one device and mount (later also `max_streams = 1`).
+- **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Over plain HTTP the login is not even checked; only the machine itself may use it. Some legacy radios can't do modern TLS, so `require_tls = false` lets `key` credentials, and nothing else, in over plain HTTP. The one exception is a callback in Icecast's format, whose stations have radios on plain HTTP today and would lose them all by moving. `check-config` warns, and the docs recommend a key for that one device and mount (later also `max_streams = 1`).
 - Private mounts are not on the status page or in the status JSON. CORS on them never allows `*`; what their channels send is `Cache-Control: no-store`.
 - A fallback lets nobody in: a public mount can't fall back to a private one, and a private one only to one that all its users may hear. For tokens, which aren't known beforehand, every key that may open the first has to be allowed to open the second. For listen keys the second mount has to take them too; whoever configures the fallback decides that both belong to the same offer. An operator's move lets nobody in either: a listen key has to name the other mount.
 - A reload ends the sessions of those who would not get in any more, and reports them as drops.
 - Credentials are never logged. Logs show only `sub`, `jti`, or the public ID of a key.
 - Failed credential checks count towards a per-IP lockout of the listeners' own, and hashes are checked in a queue of their own, so a radio with an old password can't lock out or hold up an encoder at the same address. Of signed tokens only possible forgeries count (unreadable, unknown key, wrong signature), not an old link. A refused listen key of the right form never counts: a radio with a revoked key tries again all day and would lock out everybody behind its address, and there is nothing to guess. It is still in the metrics and the audit log. A deny response is the same whatever the reason (unknown key, expired token, wrong mount), so a refused client learns nothing.
-- The auth backend has a 2 s timeout and fails closed by default (`callback_fail = "deny" | "allow"`). Its answers are cached briefly, so a slow backend can't stall the server.
+- The auth backend has a 2 s timeout and fails closed by default (`callback_fail = "deny" | "allow"`). Its answers are cached briefly, so a slow backend can't stall the server. What it refuses counts towards the lockout, the same login from the same address once; a request without a login, or no answer, never does.
 - `Referer`/`Origin` checks are offered against hotlinking only. They are not treated as security.
 - Keys, revocations and session state live in a small embedded database (v0.3, see "Technology stack"), so they survive restarts. With edges (v0.5) the origin stays the authority for concurrent-stream counts.
 - Private HLS (v0.5): the token is checked on the playlist. Segment URLs carry a short-lived signature per session, and segments are cached only at Castomatrix edges or at a CDN that can validate the signature.

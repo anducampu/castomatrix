@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Who copes with the login of a private mount (docs/COMPATIBILITY.md): players and browsers get the user name and password in the
 URL, or as a page would send them, over HTTPS. Who copes with signed links and the cookie for web players. And who with listen keys: in the address and as the
-password, over HTTPS and over plain HTTP. Takes one to two minutes, most of it until the browsers run. What isn't installed is left out.
+password, over HTTPS and over plain HTTP. And with a backend of the station that decides, asked with JSON and as Icecast asks. Takes one to two minutes, most of it until the browsers run. What isn't installed is left out.
 
     scripts/compat-private.py [castomatrix binary, target/release/castomatrix] [first port, 8700]
 
 Uses ffmpeg, curl, openssl, and if there: mpv, VLC, Firefox and Chromium (geckodriver, chromedriver). Everything listens on
 127.0.0.1 or ::1, with a certificate of a test authority made for this run. No sound is played. KEEP=1 keeps the logs.
 """
-import concurrent.futures, http.server, json, os, pathlib, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.request
+import concurrent.futures, http.server, json, os, pathlib, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 
 BINARY = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/castomatrix").resolve()
 FIRST = int(sys.argv[2]) if len(sys.argv) > 2 else 8700
-TLS, SOURCES, PAGE, GECKO, CHROME, GECKO_WS, PLAIN, PLAIN_PAGE = (FIRST + i for i in range(8))
+TLS, SOURCES, PAGE, GECKO, CHROME, GECKO_WS, PLAIN, PLAIN_PAGE, BACKEND = (FIRST + i for i in range(9))
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="compat-private-"))
 SECS = 15
 PW, SOURCE_PW = os.urandom(12).hex(), os.urandom(12).hex()
@@ -21,6 +21,8 @@ LINK = FORGED = None
 # Leads to this machine, but isn't one of its own names: what comes over plain HTTP counts as coming from elsewhere.
 FAR = "radio.localhost"
 KEYS = {}
+# Mounts whose backend decides: what the program is given, and whether it should play.
+ASKED = {}
 CALLED = {}
 OPEN, LOGIN, WRONG = f"https://localhost:{TLS}/p", f"https://ana:{PW}@localhost:{TLS}/p", f"https://ana:wrong@localhost:{TLS}/p"
 running, failed, lock = [], [], threading.Lock()
@@ -117,6 +119,24 @@ access = "private"
 auth = ["key"]
 require_tls = false
 cors_origins = ["http://{FAR}:{PLAIN_PAGE}"]
+[[mount]]
+path = "/c"
+source_password_env = "CMX_TEST"
+access = "private"
+auth = ["callback"]
+cors_origins = ["https://localhost:{PAGE}"]
+[mount.callback]
+url = "http://127.0.0.1:{BACKEND}/json"
+[[mount]]
+path = "/i"
+source_password_env = "CMX_TEST"
+access = "private"
+auth = ["callback"]
+require_tls = false
+[mount.callback]
+format = "icecast"
+url = "http://127.0.0.1:{BACKEND}/add"
+remove_url = "http://127.0.0.1:{BACKEND}/remove"
 [listener_tokens]
 audience = "test"
 {public}
@@ -132,10 +152,14 @@ audience = "test"
     CALLED.update({LOGIN: "in the URL", WRONG: "a wrong one", LINK: "a signed link", FORGED: "a forged one", KEYS["https"]: "a listen key", KEYS["password"]: "a listen key as the password",
                    KEYS["wrong"]: "a wrong listen key", KEYS["http"]: "a listen key, plain HTTP", KEYS["http password"]: "a listen key as the password, plain HTTP",
                    KEYS["http refused"]: "a listen key, plain HTTP, not allowed"})
-    for mount in ("p", "t", "k", "old"):
+    for what, url, plays in (("backend, login in the URL", f"https://ana:{PW}@{tls}/c", True), ("backend, a wrong login", f"https://ana:wrong@{tls}/c", False), ("backend, a ticket", f"https://{tls}/c?ticket={PW}", True),
+                             ("Icecast's backend, login in the URL, plain HTTP", f"http://ana:{PW}@{plain}/i", True), ("Icecast's backend, a wrong login, plain HTTP", f"http://ana:wrong@{plain}/i", False),
+                             ("Icecast's backend, a ticket, plain HTTP", f"http://{plain}/i?ticket={PW}", True)):
+        CALLED[url], ASKED[url] = what, plays
+    for mount in ("p", "t", "k", "old", "c", "i"):
         spawn(["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-c:a", "libmp3lame", "-b:a", "128k", "-metadata", "title=Secret Song",
                "-content_type", "audio/mpeg", "-f", "mp3", f"icecast://source:{SOURCE_PW}@localhost:{SOURCES}/{mount}"], f"source-{mount}.log")
-    for url in (LOGIN, LINK, KEYS["https"], KEYS["http"]):
+    for url in (LOGIN, LINK, KEYS["https"], KEYS["http"], *(u for u, plays in ASKED.items() if plays)):
         assert until(lambda: curl("-m", 3, url)[1] > 20000, 20), "not on air"
 
 
@@ -147,7 +171,7 @@ def curl(*args):
 
 def by_curl():
     for what, url, want in (("no login", OPEN, "401"), ("a wrong one", WRONG, "401"), ("in the URL", LOGIN, "200"), ("a signed link", LINK, "200"), ("a forged one", FORGED, "401"),
-                            *((CALLED[KEYS[k]], KEYS[k], want) for k, want in (("https", "200"), ("password", "200"), ("wrong", "401"), ("http", "200"), ("http password", "200"), ("http refused", "403")))):
+                            *((CALLED[KEYS[k]], KEYS[k], want) for k, want in (("https", "200"), ("password", "200"), ("wrong", "401"), ("http", "200"), ("http password", "200"), ("http refused", "403"))), *((CALLED[u], u, "200" if plays else "401") for u, plays in ASKED.items())):
         code, size = curl("-m", 2, url)
         row(code == want, "curl", what, code, f"{size} bytes")
 
@@ -182,14 +206,13 @@ def by_vlc(url, want):
         p.terminate()
     text = (WORK / out).read_text(errors="replace")
     plays = "Stream buffering done" in text
-    # Over plain HTTP it opens the stream once more, as "icyx://", and leaves the login out.
-    row(None if url == KEYS["http password"] and not plays else plays == want, "VLC", called(url), "plays" if plays else "doesn't play")
+    row(plays == want, "VLC", called(url), "plays" if plays else "doesn't play")
 
 
 # What a page can do: a player with the login in its address; fetch with a header; and, once the browser knows the login, a player
 # and an event stream that use it.
 SCRIPT = """
-const [open, login, pw, t, link, keyed, keyLogin, oldRadio] = %s, out = window.out = {};
+const [open, login, pw, t, link, keyed, keyLogin, oldRadio, ticket] = %s, out = window.out = {};
 window.keep = [];
 window.play = (name, src, credentials) => {
   const a = new Audio(), o = out[name] = {played: 0, error: null};
@@ -223,6 +246,7 @@ window.early = () => {
   play('audio, listen key as the password in the address', keyLogin, false);
   play('signed link, audio', link, false); events('signed link, event stream', titles, false);
   play('audio, login in the address', login, false);
+  play('backend, a ticket, audio', ticket, false); events('backend, a ticket, event stream', ticket.replace('/c?', '/c/metadata?'), false);
   fetch(open + '/metadata.json', header).then(r => r.json()).then(j => { out['fetch with a header, titles'] = {ok: j.title === 'Secret Song'}; }, e => { out['fetch with a header, titles'] = {error: String(e)}; });
   fetch(open, header).then(async r => { const d = r.body.getReader(); let n = 0; while (n < 50000) n += (await d.read()).value.length; d.cancel(); out['fetch with a header, sound'] = {ok: r.status === 200}; })
     .catch(e => { out['fetch with a header, sound'] = {error: String(e)}; });
@@ -231,9 +255,39 @@ window.late = () => { play('audio, after a login', open, false); play('audio wit
 """
 
 
+class Backend(http.server.BaseHTTPRequestHandler):
+    """The station's own: lets in whoever has the password, as a login or as the ticket. Counts who is there."""
+    there, most = set(), 0
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if self.path == "/json":
+            q = json.loads(body)
+            allow = (q["credential"] or {}).get("password") == PW or q["query"] == f"ticket={PW}"
+            answer = json.dumps({"allow": allow, "sub": "u123"}).encode()
+        else:
+            form = dict(urllib.parse.parse_qsl(body, keep_blank_values=True))
+            allow, answer = form["pass"] == PW or form["mount"] == f"/i?ticket={PW}", b""
+            with lock:
+                if self.path == "/remove":
+                    Backend.there.remove(form["client"])
+                elif allow:
+                    Backend.there.add(form["client"])
+                    Backend.most = max(Backend.most, len(Backend.there))
+        self.send_response(200)
+        if allow and self.path != "/json":
+            self.send_header("icecast-auth-user", "1")
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+
+    def log_message(self, *_):
+        pass
+
+
 class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = ("<!doctype html><meta charset=utf-8><title>t</title><script>" + SCRIPT % json.dumps([OPEN, LOGIN, PW, T, LINK, KEYS["https"], KEYS["password"], KEYS["http"]]) + "</script>").encode()
+        body = ("<!doctype html><meta charset=utf-8><title>t</title><script>" + SCRIPT % json.dumps([OPEN, LOGIN, PW, T, LINK, KEYS["https"], KEYS["password"], KEYS["http"], next(u for u in ASKED if u.startswith("https") and "ticket" in u)]) + "</script>").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -263,7 +317,7 @@ def works(o):
 def must(what, page):
     """How browsers treat logins, and cookies for another site, is theirs to decide, and sound has no CORS headers, on public mounts either:
     written down, not judged. What a listed page may read has to work, and so do signed links."""
-    return any(w in what for w in ("titles", "event", "signed", "cookie", "listen key")) and "as the password" not in what and not ("cookie" in what and page == "elsewhere")
+    return any(w in what for w in ("titles", "event", "signed", "cookie", "listen key", "ticket")) and "as the password" not in what and not ("cookie" in what and page == "elsewhere")
 
 
 def browser(name, driver, port, options):
@@ -299,9 +353,11 @@ def browser(name, driver, port, options):
 
 
 try:
+    backend = http.server.ThreadingHTTPServer(("127.0.0.1", BACKEND), Backend)
+    threading.Thread(target=backend.serve_forever, daemon=True).start()
     start()
     page_server()
-    tries = [(LOGIN, True), (WRONG, False), (LINK, True), (FORGED, False), *((KEYS[k], k != "wrong") for k in ("https", "password", "wrong", "http", "http password"))]
+    tries = [(LOGIN, True), (WRONG, False), (LINK, True), (FORGED, False), *((KEYS[k], k != "wrong") for k in ("https", "password", "wrong", "http", "http password")), *ASKED.items()]
     jobs = [by_curl] + [lambda a=a: by_ffmpeg(*a) for a in tries]
     for tool, play in (("mpv", by_mpv), ("cvlc", by_vlc)):
         if shutil.which(tool):
@@ -314,6 +370,8 @@ try:
         for j in [pool.submit(j) for j in jobs]:
             if e := j.exception():
                 row(False, "error", repr(e))
+    until(lambda: not Backend.there, 10)
+    row(not Backend.there and Backend.most > 0, "server", f"told Icecast's backend about everybody who left (most at once: {Backend.most})")
     log = (WORK / "server.log").read_text()
     signature = LINK.rsplit(".", 1)[1]
     row(not any(x in log for x in (PW, SOURCE_PW, signature, KEYS["text"][-32:])), "server", "no password, token or key in its log")

@@ -5,7 +5,11 @@ and there is a way back. `scripts/check-migration.py` walks through both routes 
 2.5.0; the times below are from there. The `systemctl` and `groupadd` lines are not part of that.
 
 **Before you start:**
-- **Mounts whose listeners log in** need Castomatrix v0.3; until then keep Icecast for them. The import leaves them out, also later: their passwords are hashed in another way. Make the users anew (`docs/DEPLOY.md`, section 2, "Private mounts").
+- **Mounts whose listeners log in** need Castomatrix v0.3; until then keep Icecast for them.
+  - **With a backend of your own** (`<authentication type="url">`, `listener_add`): the import takes it over, and the backend needs no change. What is different is in `docs/DEPLOY.md`, section 2, "Your own backend decides".
+    An `http://` address works only to this machine or a private network. While both servers run side by side, the backend counts the listeners of both. If its address has a secret in it, the config has it too: install
+    that with `-g castomatrix-secrets -m 0640` in step 2.
+  - **With a password file** (`htpasswd`): the import leaves them out, as those passwords are hashed in another way. Make the users anew (the same section, "Private mounts").
 - **Not there yet:** the directory listing (YP), intro files, a file as fallback, Shoutcast encoders. The import tells you which of these you use.
 
 **Two routes.** They differ only in the switch, step 4:
