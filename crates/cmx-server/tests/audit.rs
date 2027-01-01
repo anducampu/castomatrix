@@ -808,6 +808,7 @@ require_tls = false
     let path = format!("{keys}/{id}");
     ask("PATCH", &path, r#"{"name":"car","expires_in":null}"#).await;
     ask("DELETE", &path, "").await;
+    srv.wait_for("listen_key_revoked", 1).await;
     let (status, found) = srv
         .local("GET", &format!("/api/v1/audit?token={id}"), "")
         .await;
