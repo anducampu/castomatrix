@@ -6,7 +6,7 @@ use cmx_core::config::{Limits, RelayUrl};
 use cmx_core::password;
 use toml::Value;
 
-use super::map::{Map, Mount, Relay, env_part, shown};
+use super::map::{Login, Map, Mount, Relay, env_part, shown};
 use super::write::{self, Settings};
 use super::xml::Item;
 use super::{ImportError, Imported, Secret};
@@ -68,8 +68,8 @@ impl Map<'_> {
                 let target = url.target();
                 target.split('?').next().unwrap_or_default().to_owned()
             });
-            if self.is_private(&local) {
-                self.left_out_private(Some(relay.line()), &local);
+            if let Login::Other(why) = self.login(&local) {
+                self.left_out_private(Some(relay.line()), &local, &why);
                 continue;
             }
             let at = match self.index.get(&local) {
@@ -156,10 +156,10 @@ impl Map<'_> {
         if self.index.contains_key(path) {
             return Ok(());
         }
-        if self.is_private(path) {
+        if let Login::Other(why) = self.login(path) {
             // The file's own block has said so already.
-            if !self.private.contains(path) || from == "--mount" {
-                self.left_out_private(None, path);
+            if !self.logins.contains_key(path) || from == "--mount" {
+                self.left_out_private(None, path, &why);
             }
             return Ok(());
         }
@@ -191,9 +191,27 @@ impl Map<'_> {
                 refuse(self, "it is the mount itself");
                 continue;
             }
-            if self.is_private(&to) {
-                refuse(self, "that mount is left out");
-                continue;
+            match self.login(&to) {
+                Login::Nobody => {}
+                Login::Other(_) => {
+                    refuse(self, "that mount is left out");
+                    continue;
+                }
+                // Nobody is asked again there.
+                Login::Callback(there) => {
+                    let url = |c: &Settings| c.iter().find(|(k, _)| *k == "url").cloned();
+                    let same = match self.login(&path) {
+                        Login::Callback(here) => url(&here) == url(&there),
+                        _ => false,
+                    };
+                    if !same {
+                        refuse(
+                            self,
+                            "its listeners have to be let in by a backend that isn't asked here",
+                        );
+                        continue;
+                    }
+                }
             }
             if !self.index.contains_key(&to) {
                 if !self.add_mount(&to, None, line)? {
@@ -308,12 +326,15 @@ impl Map<'_> {
         config.push('\n');
         config += sockets.trim_end();
         config.push('\n');
-        for path in &self.private {
-            let _ = write!(
-                config,
-                "\n# {} is not here: its listeners or encoders log in through <authentication> (before v0.3: not supported).\n",
-                shown(path)
-            );
+        for (path, login) in &self.logins {
+            if let Login::Other(why) = login {
+                let _ = write!(
+                    config,
+                    "\n# {} is not here: its <authentication> can't be converted ({}).\n",
+                    shown(path),
+                    why.replace(char::is_control, " ")
+                );
+            }
         }
         for mount in &self.mounts {
             config.push('\n');
@@ -350,6 +371,9 @@ fn mount_text(mount: &Mount) -> String {
             .cloned(),
     );
     let mut out = write::table("[[mount]]", &values);
+    if let Some(callback) = &mount.callback {
+        out += &write::table("[mount.callback]", callback);
+    }
     if let Some(relay) = &mount.relay {
         out += &write::relay(relay);
     }

@@ -1,0 +1,21 @@
+<icecast>
+  <limits><clients>500</clients></limits>
+  <authentication><source-password>global-source-pw</source-password></authentication>
+  <hostname>stream.example.com</hostname>
+  <listen-socket><port>8000</port></listen-socket>
+  <mount><mount-name>/members</mount-name><fallback-mount>/spare</fallback-mount><fallback-override>1</fallback-override>
+    <authentication type="url">
+      <option name="listener_add" value="http://127.0.0.1:8090/add"/>
+      <option name="listener_remove" value="http://127.0.0.1:8090/remove"/>
+      <option name="auth_header" value="X-Member: yes"/>
+      <option name="timelimit_header" value="X-Seconds:"/>
+    </authentication></mount>
+  <mount><mount-name>/spare</mount-name>
+    <authentication type="url"><option name="listener_add" value="http://127.0.0.1:8090/add"/></authentication></mount>
+  <mount><mount-name>/plain</mount-name>
+    <authentication type="url"><option name="listener_add" value="http://127.0.0.1:8090/plain"/></authentication></mount>
+  <mount><mount-name>/open</mount-name><fallback-mount>/plain</fallback-mount></mount>
+  <mount><mount-name>/studio</mount-name>
+    <authentication type="url"><option name="listener_add" value="http://127.0.0.1:8090/add"/><option name="stream_auth" value="http://127.0.0.1:8090/studio"/></authentication></mount>
+  <paths><logdir>/var/log/icecast2</logdir><webroot>/w</webroot><adminroot>/a</adminroot></paths>
+</icecast>

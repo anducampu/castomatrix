@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use cmx_core::config::Limits;
+use cmx_core::config::{Limits, RelayUrl};
 use cmx_core::password;
 use toml::Value;
 
@@ -38,6 +38,16 @@ pub(super) struct Relay {
     pub(super) on_demand: bool,
 }
 
+/// How the listeners of a mount log in.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Login {
+    Nobody,
+    /// Its backend is asked: `[mount.callback]`.
+    Callback(Settings),
+    /// In a way that isn't converted, and why not.
+    Other(String),
+}
+
 pub(super) struct Mount {
     pub(super) path: String,
     pub(super) password: Option<String>,
@@ -46,6 +56,7 @@ pub(super) struct Mount {
     pub(super) wants: Option<(String, Option<u32>)>,
     pub(super) fallback: Option<String>,
     pub(super) relay: Option<Relay>,
+    pub(super) callback: Option<Settings>,
 }
 
 pub(super) struct Map<'a> {
@@ -64,7 +75,10 @@ pub(super) struct Map<'a> {
     pub(super) mounts: Vec<Mount>,
     /// Paths of `mounts`, and where they are.
     pub(super) index: BTreeMap<String, usize>,
-    pub(super) private: BTreeSet<String>,
+    /// The mounts with an `<authentication>` of their own.
+    pub(super) logins: BTreeMap<String, Login>,
+    /// For those without one (observed).
+    pub(super) default_login: Login,
 }
 
 /// `text` for a message: quoted, control characters escaped, not endless.
@@ -91,7 +105,12 @@ impl<'a> Map<'a> {
             shared: BTreeMap::new(),
             mounts: Vec::new(),
             index: BTreeMap::new(),
-            private: BTreeSet::new(),
+            logins: BTreeMap::new(),
+            default_login: root
+                .items()
+                .find(is_default)
+                .and_then(|d| d.get("authentication"))
+                .map_or(Login::Nobody, login),
         }
     }
 
@@ -501,13 +520,25 @@ impl<'a> Map<'a> {
         let defaults = self.defaults;
         let blocks: Vec<Item<'a>> = self.root.items().filter(|i| i.name() == "mount").collect();
         let is_default = |b: &Item| b.attribute("type") == Some("default");
+        let mut names = BTreeSet::new();
         // Before any mount is made: a second block of the same name may be the one with the login.
         for block in &blocks {
-            if let Some(path) = block.get("mount-name").map(|n| n.text())
-                && block.get("authentication").is_some()
-            {
-                self.private.insert(path);
+            let Some(path) = block.get("mount-name").map(|n| n.text()) else {
+                continue;
+            };
+            let twice = names.contains(&path);
+            if let Some(item) = block.get("authentication") {
+                let login = if twice {
+                    Login::Other("there are several blocks of this mount".into())
+                } else {
+                    login(item)
+                };
+                self.logins.insert(path.clone(), login);
+            } else if twice && self.logins.contains_key(&path) {
+                let why = "there are several blocks of this mount".into();
+                self.logins.insert(path.clone(), Login::Other(why));
             }
+            names.insert(path);
         }
         let mut seen = BTreeSet::new();
         for block in &blocks {
@@ -544,8 +575,8 @@ impl<'a> Map<'a> {
                 );
                 continue;
             }
-            if self.is_private(&path) {
-                self.left_out_private(Some(block.line()), &path);
+            if let Login::Other(why) = self.login(&path) {
+                self.left_out_private(Some(block.line()), &path, &why);
                 continue;
             }
             self.describe(*block, &shown(&path));
@@ -555,16 +586,15 @@ impl<'a> Map<'a> {
         Ok(())
     }
 
-    pub(super) fn is_private(&self, path: &str) -> bool {
-        let all = self.defaults.and_then(|d| d.get("authentication"));
-        all.is_some() || self.private.contains(path)
+    pub(super) fn login(&self, path: &str) -> Login {
+        self.logins.get(path).unwrap_or(&self.default_login).clone()
     }
 
-    pub(super) fn left_out_private(&mut self, line: Option<u32>, path: &str) {
+    pub(super) fn left_out_private(&mut self, line: Option<u32>, path: &str, why: &str) {
         self.add(
             line,
             true,
-            format!("{} is left out: its listeners or encoders log in through <authentication>, which is not supported before v0.3, so it would be open to everybody", shown(path)),
+            format!("{} is left out: its listeners or encoders log in through an <authentication> that can't be converted ({why}), and without it everybody would get in", shown(path)),
         );
     }
 
@@ -586,10 +616,11 @@ impl<'a> Map<'a> {
                         self.important(item, format!("{whose}: encoders must log in as \"source\", not {user}"));
                     }
                 }
-                "authentication" => self.important(
-                    item,
-                    "the defaults of all mounts have an <authentication>: every mount is left out",
-                ),
+                "authentication" => {
+                    if let Login::Other(why) = self.login("") {
+                        self.important(item, format!("the defaults of all mounts have an <authentication> that can't be converted ({why}): every mount without one of its own is left out"));
+                    }
+                }
                 "hidden" => {
                     if item.is_on() {
                         self.important(item, format!("{whose}: mounts can't be hidden; this one is on the status page"));
@@ -657,6 +688,20 @@ impl<'a> Map<'a> {
         }
         let password = self.mount_password(path, &blocks);
         let mut settings = Settings::new();
+        let callback = match self.login(path) {
+            Login::Callback(callback) => {
+                settings.extend([
+                    ("access", "private".into()),
+                    ("auth", vec!["callback"].into()),
+                    // Their radios get in there.
+                    ("require_tls", false.into()),
+                ]);
+                self.say_callback(line, path, &callback);
+                Some(callback)
+            }
+            // Those don't come here.
+            Login::Nobody | Login::Other(_) => None,
+        };
         for (theirs, ours) in [
             ("stream-name", "icy_name"),
             ("genre", "icy_genre"),
@@ -716,8 +761,25 @@ impl<'a> Map<'a> {
             wants,
             fallback: None,
             relay: None,
+            callback,
         });
         Ok(true)
+    }
+
+    fn say_callback(&mut self, line: Option<u32>, path: &str, callback: &Settings) {
+        let urls = callback.iter().filter(|(k, _)| k.ends_with("url"));
+        let urls: Vec<RelayUrl> = urls.filter_map(|(_, v)| v.as_str()?.parse().ok()).collect();
+        let mut text = format!(
+            "{}: its backend decides about listeners as before ([mount.callback]), also over plain HTTP, where logins can be read on the way",
+            shown(path)
+        );
+        if urls.iter().any(|u| !u.is_https()) {
+            text += ". It is asked over http://, which works only on this machine or in a private network: otherwise nobody gets in until the address is https://";
+        }
+        if urls.iter().any(|u| u.target().contains('?')) {
+            text += ". If there is a secret in its address, it is in the new config now: let nobody else read that file";
+        }
+        self.add(line, true, text);
     }
 
     fn mount_setting(
@@ -767,6 +829,63 @@ impl<'a> Map<'a> {
         let given = self.secret(name, item, what);
         self.shared.insert(name, given.clone());
         Some(given)
+    }
+}
+
+/// What an `<authentication>` of a mount becomes. The names of the options are in every icecast.xml that uses
+/// them; what they do was observed (`tests/fixtures/observed/icecast-2.4.4`, "URL authentication").
+fn login(item: Item) -> Login {
+    let other = |why: String| Login::Other(why);
+    match item.attribute("type") {
+        Some("url") => {}
+        Some(kind) => {
+            return other(format!(
+                "type {}: make the users anew, docs/DEPLOY.md",
+                shown(kind)
+            ));
+        }
+        None => return other("it has no type".into()),
+    }
+    let mut callback: Settings = vec![("format", "icecast".into())];
+    for option in item.items() {
+        let name = option
+            .attribute("name")
+            .filter(|_| option.name() == "option");
+        let Some(name) = name else {
+            return other(format!("<{}> in it", option.name().escape_default()));
+        };
+        let value = option.attribute("value").unwrap_or_default().trim();
+        let key = match name {
+            "listener_add" => "url",
+            "listener_remove" => "remove_url",
+            "auth_header" => "allow_header",
+            "timelimit_header" => "time_limit_header",
+            _ => return other(format!("option {}", shown(name))),
+        };
+        if callback.iter().any(|(k, _)| *k == key) {
+            return other(format!("option {} is there twice", shown(name)));
+        }
+        if value.is_empty() {
+            continue;
+        }
+        if key.ends_with("url")
+            && let Err(why) = value.parse::<RelayUrl>()
+        {
+            // The address may hold a secret: it isn't shown.
+            return other(format!("the address in {name} can't be used: {why}"));
+        }
+        let value = match key {
+            "time_limit_header" => value.trim_end_matches(':').trim_end(),
+            _ => value,
+        };
+        callback.push((key, value.into()));
+    }
+    if !callback.iter().any(|(k, _)| *k == "url") {
+        return other("it has no listener_add".into());
+    }
+    match write::callback_problem(&callback) {
+        Some(why) => other(why),
+        None => Login::Callback(callback),
     }
 }
 

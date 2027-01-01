@@ -4,7 +4,7 @@ use cmx_core::config::{Config, MountConfig, Tls};
 
 use super::*;
 
-const FILES: [(&str, &str); 6] = [
+const FILES: [(&str, &str); 7] = [
     (
         "one-mount",
         include_str!("../../tests/icecast/one-mount.xml"),
@@ -20,6 +20,7 @@ const FILES: [(&str, &str); 6] = [
     ("relays", include_str!("../../tests/icecast/relays.xml")),
     ("https", include_str!("../../tests/icecast/https.xml")),
     ("private", include_str!("../../tests/icecast/private.xml")),
+    ("url-auth", include_str!("../../tests/icecast/url-auth.xml")),
 ];
 
 fn file(name: &str) -> &'static str {
@@ -330,7 +331,9 @@ fn a_private_mount_never_becomes_public() {
         ..options()
     };
     let (i, c) = import_with(file("private"), &o);
-    assert!(c.mount("/premium").is_none() && c.mount("/members").is_none());
+    assert!(c.mount("/premium").is_none());
+    assert!(mount(&c, "/members").asks().is_some());
+    assert!(noted(&i, true, &["/members", "https://", "secret"]));
     assert!(c.mount("/live").is_some() && c.mount("/ok").is_some());
     assert_eq!(mount(&c, "/live").fallback, None);
     assert!(noted(&i, true, &["/premium", "left out"]));
@@ -363,6 +366,79 @@ fn a_private_mount_never_becomes_public() {
             },
         );
         assert!(c.mount("/x").is_none(), "{body}");
+    }
+}
+
+#[test]
+fn a_backend_for_listeners_is_taken_over() {
+    let (i, c) = import(file("url-auth"));
+    let members = mount(&c, "/members");
+    let asks = members.asks().unwrap();
+    assert!(members.asks_over_http() && members.is_private());
+    assert_eq!(asks.url.target(), "/add");
+    assert_eq!(asks.remove_url.as_ref().unwrap().target(), "/remove");
+    assert_eq!(asks.allow_header(), ("X-Member", "yes"));
+    assert_eq!(asks.time_limit_header(), "X-Seconds");
+    assert_eq!(members.fallback.as_deref(), Some("/spare"));
+    assert_eq!(mount(&c, "/plain").asks().unwrap().allow_header().1, "1");
+    // Who listens there was never asked about.
+    assert_eq!(mount(&c, "/open").fallback, None);
+    assert!(noted(&i, true, &["/open", "fallback", "/plain"]));
+    assert!(c.mount("/studio").is_none());
+    assert!(noted(&i, true, &["/studio", "left out", "stream_auth"]));
+
+    // From the defaults, for mounts without one of their own, wherever they come from.
+    let add = "<option name=\"listener_add\" value=\"https://h.example/a\"/>";
+    let defaults = format!(
+        "<mount type=\"default\"><authentication type=\"url\">{add}</authentication></mount>"
+    );
+    let named = ["/named".to_owned()];
+    let options = Options {
+        mounts: &named,
+        ..options()
+    };
+    let body = format!(
+        "{defaults}<mount><mount-name>/x</mount-name></mount><relay><server>h</server><mount>/r</mount></relay>\
+        <mount><mount-name>/own</mount-name><authentication type=\"htpasswd\"/></mount>"
+    );
+    let (_, c) = import_with(&icecast(&body), &options);
+    for path in ["/x", "/r", "/named"] {
+        assert!(mount(&c, path).asks().is_some(), "{path}");
+    }
+    assert!(c.mount("/own").is_none());
+
+    for (options, why) in [
+        (String::new(), "no listener_add"),
+        (format!("{add}{add}"), "twice"),
+        (
+            format!("{add}<option name=\"username\" value=\"hunter2\"/>"),
+            "username",
+        ),
+        (
+            add.replace("https://h", "https://u:hunter2@h"),
+            "can't be used",
+        ),
+        (
+            add.replace("https://h.example", "http://8.8.8.8/hunter2"),
+            "must be https://",
+        ),
+        (
+            format!("{add}<option name=\"auth_header\" value=\"hunter2\"/>"),
+            "a header and its value",
+        ),
+        (format!("{add}<role/>"), "<role>"),
+    ] {
+        let body = format!(
+            "<mount><mount-name>/x</mount-name><authentication type=\"url\">{options}</authentication></mount>"
+        );
+        let (i, c) = import(&icecast(&body));
+        assert!(c.mount("/x").is_none(), "{options}");
+        assert!(
+            noted(&i, true, &["/x", "left out", why]),
+            "{why}: {:?}",
+            i.notes
+        );
+        assert!(!visible(&i).contains("hunter2"), "{options}");
     }
 }
 
@@ -457,7 +533,17 @@ fn visible(i: &Imported) -> String {
 fn no_password_is_shown() {
     for (name, text) in FILES {
         let (i, _) = import(text);
-        let seen = visible(&i);
+        // The address of a backend is a setting, also with a secret in it: a note says so.
+        let (config, rest): (Vec<_>, Vec<_>) = visible(&Imported {
+            config: String::new(),
+            ..i.clone()
+        })
+        .lines()
+        .chain(i.config.lines())
+        .map(str::to_owned)
+        .partition(|l| l.starts_with("url = \"http://auth.example.com/"));
+        assert_eq!(config.len(), usize::from(name == "private"));
+        let seen = rest.join("\n");
         for word in [
             "studio77",
             "relay-pw",

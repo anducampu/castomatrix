@@ -44,6 +44,19 @@ pub(super) fn mount_problem(path: &str, values: &Settings) -> Option<String> {
     Some(why.strip_prefix(&own).map_or(why.clone(), str::to_owned))
 }
 
+/// Why the server would refuse a mount with this `[mount.callback]`.
+pub(super) fn callback_problem(callback: &Settings) -> Option<String> {
+    let private: Settings = vec![
+        ("path", "/a".into()),
+        ("access", "private".into()),
+        ("auth", vec!["callback"].into()),
+        ("require_tls", false.into()),
+    ];
+    let mount = table("[[mount]]", &private);
+    let why = table_problem(&format!("{mount}{}", table("[mount.callback]", callback)))?;
+    Some(why.trim_start_matches("/a: ").to_owned())
+}
+
 /// The `[mount.relay]` table.
 pub(super) fn relay(relay: &Relay) -> String {
     let mut values: Settings = vec![("url", relay.url.as_str().into())];
