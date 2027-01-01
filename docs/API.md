@@ -110,7 +110,7 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listeners/00c1…
   every mount that your token is for. The answer names those mounts.
 - **Addresses are personal data.** Only `operator` and `admin` see them, and the server's log has who asked for a list, not what
   was in it. Nothing is kept: the list is of those connected now.
-- **`user`** is who logged in, on a private mount.
+- **`user`** is who logged in, on a private mount: the user name, or the `sub` of a signed token.
 - **Player names** are what players say about themselves, cut to 128 characters. The server keeps up to 4,096 different ones; the
   rest show as `other`.
 

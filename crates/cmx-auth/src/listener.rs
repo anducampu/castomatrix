@@ -246,7 +246,7 @@ impl Refused {
             Self::Claim(_) => "bad_claim",
             Self::Unsupported(_) => "unsupported_claim",
             Self::Audience => "wrong_audience",
-            Self::Expired => "expired",
+            Self::Expired => "expired_token",
             Self::NotYet => "not_valid_yet",
             Self::TooLong => "valid_too_long",
             Self::Mount => "wrong_mount",
@@ -951,5 +951,30 @@ mod tests {
         };
         assert!(from("192.0.2.7").is_ok());
         assert_eq!(from("192.0.2.8").unwrap_err(), Refused::Address);
+    }
+
+    /// Programs read them.
+    #[test]
+    fn the_reasons_are_in_the_schema_of_the_audit_log() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../docs/schema/audit-v1.json")).unwrap();
+        let known = schema["properties"]["reason"]["examples"]
+            .as_array()
+            .unwrap();
+        for why in [
+            Refused::Unreadable,
+            Refused::UnknownKey,
+            Refused::Signature,
+            Refused::Claim("aud"),
+            Refused::Unsupported("tier"),
+            Refused::Audience,
+            Refused::Expired,
+            Refused::NotYet,
+            Refused::TooLong,
+            Refused::Mount,
+            Refused::Address,
+        ] {
+            assert!(known.contains(&json!(why.reason())), "{why:?}");
+        }
     }
 }

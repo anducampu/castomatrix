@@ -37,7 +37,7 @@ origin/edge scaling, deep per-mount configuration, and a modern security and ope
   took 5% of its vCPU; one core carried 15,000 on loopback. Measurements, including a
   comparison with Icecast 2.4.4 (also where Icecast is ahead): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-New on `main`: private mounts, whose listeners log in with a user name and password.
+New on `main`: private mounts, whose listeners log in with a user name and password, or come with a link that your website signed.
 
 Planned: signed links and personal keys for listeners, limits per user (v0.3); transcoding, YP,
 file fallbacks (v0.4); HLS, WebRTC and scale-out (v0.5+).

@@ -1543,7 +1543,7 @@
               "string",
               "null"
             ],
-            "description": "Who logged in, on a private mount. null: nobody had to."
+            "description": "Who logged in, on a private mount: the user name, or the sub of a signed token. null: nobody had to, or the token has no sub."
           },
           "since": {
             "type": "string",
@@ -2496,6 +2496,16 @@
               "unknown_token",
               "expired_token",
               "not_allowed",
+              "unreadable_token",
+              "unknown_key",
+              "wrong_signature",
+              "bad_claim",
+              "unsupported_claim",
+              "wrong_audience",
+              "not_valid_yet",
+              "valid_too_long",
+              "wrong_mount",
+              "wrong_address",
               "mount_in_use",
               "closed",
               "idle",

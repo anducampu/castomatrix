@@ -214,6 +214,20 @@ A wrong password got `401` from every program.
 
 The ✗ on `crossorigin` and on `fetch` of sound: streams send no CORS headers, on public mounts either. Only the JSON channels do.
 
+Signed links and the cookie (`docs/DEPLOY.md`, section 2), in the same run. A forged token got `401` from every program.
+
+| Program | Link with `?token=` |
+| --- | --- |
+| curl, ffmpeg 6.1, mpv 0.37, VLC 3.0.20 | ✓ |
+
+| In a web page | Chromium 159 | Firefox 161 |
+| --- | --- | --- |
+| Link in `<audio>` or `EventSource`, page on the same site or another | ✓ | ✓ |
+| Cookie from `POST /auth/session`, page on the same site (another origin) | ✓ | ✓ |
+| Cookie, page on another site | ✗ | ✗ |
+
+The last ✗ is meant to be: the cookie is `SameSite=Lax`, and browsers block cookies of other sites more and more.
+
 ## Network
 
 | Path | Result |

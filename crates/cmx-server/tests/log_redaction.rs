@@ -334,7 +334,7 @@ metadata_password_env = "META"
         "locked_out",
         "token_used",
         "wrong_signature",
-        "expired",
+        "expired_token",
     ];
     let read = || {
         let files = std::fs::read_dir(state.join("audit")).unwrap();

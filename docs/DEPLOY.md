@@ -276,9 +276,84 @@ Players ask for the login, or take it in the address: `https://ana:PASSWORD@stre
 - **Fallbacks:** a public mount can't fall back to a private one. A private one can fall back to a public one, or to a private one that all its
   users may hear: the same names with the same secrets.
 - **Web pages** from `cors_origins` can read the titles with the login (`fetch` with an `Authorization` header). The default there is `[]`, and
-  `["*"]` is refused. Sound in a page plays only if the browser already has the login, or in Firefox from the address. Signed links for
-  web players are planned for v0.3.
+  `["*"]` is refused. Sound in a page plays only if the browser already has the login, or in Firefox from the address. For a web
+  player use signed links, below.
 - **To let listeners in by address instead,** without a login: `allow_cidrs`.
+
+### Private mounts: signed links for your website or app
+
+(On `main`, for v0.3.) Your website knows who may listen. It signs a token for each listener, good for some minutes, and the player opens
+`https://stream.example.com/premium/live?token=…`. The server has only the public key: it can check tokens and make none, and asks nobody.
+
+```sh
+castomatrix keygen listener.pem     # the private key: for the website. Prints the block for the config.
+```
+
+```toml
+[listener_tokens]
+audience = "stream.example.com"     # the "aud" of every token: your choice, the same on both sides
+max_ttl = "15m"                     # a token can't be good for longer (at most 7d)
+
+[[listener_tokens.key]]             # several are possible: to change keys without a gap, or one per website
+id = "k_04986295"
+algorithm = "EdDSA"
+public_key = "MCowBQYDK2VwAyEA…"
+mounts = ["/premium/*"]             # the most its tokens can open; left out: every mount with "token"
+
+[[mount]]
+path = "/premium/live"
+source_password_env = "CMX_SOURCE_PREMIUM"
+access = "private"
+auth = ["token"]                    # or ["token", "basic"]
+cors_origins = ["https://www.example.com"]
+```
+
+To try it without a website:
+
+```sh
+castomatrix token issue --key listener.pem --audience stream.example.com --mounts /premium/live --sub u123
+```
+
+**The token** is a JSON Web Token, signed with `EdDSA` (Ed25519) or `ES256` (`keygen --algorithm ES256`), with the key's `id` as `kid` in its header.
+Every language has a library for that.
+
+| Claim | |
+| --- | --- |
+| `aud`, `exp` | needed: the audience, and until when it can be used to connect |
+| `mounts` | needed: `"/premium/live"`, `"/premium/*"` for all below, or a list |
+| `sub` | your ID of the user, as text: shown in the API's list of listeners and in the debug log. No names or addresses, please |
+| `jti` | an ID of the token, for the debug log |
+| `nbf` | not before this time |
+| `ip`, `cidr` | only from this address or network. Not if your pages come over IPv4 and the stream over IPv6, or the other way round |
+| `tier`, `max_streams`, `session_ttl` | not there yet: a token that has one is refused, so that nobody relies on it |
+
+Clocks may differ by a minute.
+
+- **It is checked when the player connects.** Who listens goes on after `exp`. To connect again, also after a dropped connection, takes a good token. So a
+  link saved in VLC or in a radio works for `max_ttl` and no longer.
+- **The player shows it** as `?token=` in the address, as `Authorization: Bearer …`, or as a cookie. The first of these that is there counts.
+- **Web players on the same site** (`www.example.com` and `stream.example.com`) can use the cookie, so that the token is in no address:
+
+  ```js
+  await fetch("https://stream.example.com/auth/session", {
+    method: "POST", credentials: "include", headers: { Authorization: "Bearer " + token },
+  });
+  audio.src = "https://stream.example.com/premium/live";
+  new EventSource("https://stream.example.com/premium/live/metadata", { withCredentials: true });
+  ```
+
+  The page has to be in `cors_origins`. The cookie ends with the token: send a fresh one before that, and the titles go on after a dropped
+  connection too. `DELETE` on the same address removes it. Tokens over 3,800 bytes don't fit.
+- **On another site** browsers don't send the cookie. There the link works, for sound and titles. An `EventSource` that lost its connection tries the old link
+  again: open a new one with a fresh token.
+- **A link can be passed on** while it is good. Keep `max_ttl` short.
+- **Logs:** this server never writes a token into its log. A proxy in front of it writes addresses, with the token, unless told otherwise.
+- **Refused tokens** all get the same `401`; the reason is in the debug log and in the audit log. Only forged or unreadable ones count towards the lockout: one
+  player with an old link doesn't lock out its neighbours.
+- **A reload** disconnects the listeners of a key that was removed, replaced, or may not open their mount any more. To change keys: add the new one,
+  let the website sign with it, and remove the old one when its listeners may go.
+- **A fallback** to another private mount needs `"token"` there too, and every key that may open the first has to be allowed to open the second.
+- HTTPS, lists and refusals are as for logins, above.
 
 ## 3. Sizing: from 1 vCPU to many cores
 

@@ -362,21 +362,25 @@ The token is a JWT, because every language has a library for it. Its pitfalls ar
 
   | Claim | Meaning |
   | --- | --- |
-  | `aud` (required) | Must match this server's `token_audience`, so a token for another service or station is useless here |
-  | `exp` (required) | Must be no more than `max_token_ttl` ahead (default 15 min) |
+  | `aud` (required) | Must match this server's `listener_tokens.audience`, so a token for another service or station is useless here |
+  | `exp` (required) | Must be no more than `max_token_ttl` ahead (`max_ttl`, default 15 min, at most 7 days). Clocks may differ by a minute, here and for `nbf` |
   | `sub` | The platform's opaque user ID; Castomatrix never needs names or emails |
-  | `mounts` | Mount paths or globs (`/premium/*`) |
+  | `mounts` (required, until there are tiers) | A mount path, everything below one (`/premium/*`), or a list |
   | `tier` | Maps to mounts in config, instead of listing mounts in the token |
   | `max_streams` | Concurrent streams allowed for this `sub` |
   | `session_ttl` | Maximum listening time for this connection |
   | `ip` / `cidr` | Optional binding to the listener's address |
   | `jti` | Token ID, for revocation |
 
+  A claim in this table that a version can't enforce refuses the token (now `tier`, `max_streams`, `session_ttl`). Others are ignored.
+- **A key can be for some mounts only** (`mounts` in `[[listener_tokens.key]]`), so that two stations on one server can't sign for each other.
+
 - **Checked at connect.** Streams last hours, so a token only needs to be valid when the connection starts. A mount can set `enforce_expiry = true`: the server then ends the session at `exp` or `session_ttl`, for previews and pay-per-event access. Players reconnect with a fresh token.
 - **Where the token goes:**
   - `Authorization: Bearer` for apps.
   - `?token=` in the URL for `<audio>`, VLC and radios.
-  - A cookie set by `POST /auth/session`, which exchanges a token for an `HttpOnly; Secure; SameSite` cookie. This keeps tokens out of browser history.
+  - A cookie set by `POST /auth/session`, which exchanges a token for an `HttpOnly; Secure; SameSite` cookie. This keeps tokens out of browser history. The cookie is the token itself and ends with it: no session store, and every edge understands it.
+  - The first of these that is there counts: the address, the header, the cookie. A cookie that isn't good is the same as none.
 - **Tooling for platforms:** `castomatrix keygen` writes the key pair. `castomatrix token issue --sub u123 --mounts /premium --ttl 15m` makes test tokens. The docs include ten-line signing examples for Node, Python, PHP and Go with standard JWT libraries.
 
 Typical flow: the user logs in on the platform → the platform's backend signs a token → the player opens `https://stream.example.com/premium?token=…`.
@@ -394,10 +398,10 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
 
 - **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Over plain HTTP the login is not even checked; only the machine itself may use it. Some legacy radios can't do modern TLS, so a mount can allow plain HTTP for `key` credentials only; the setting comes with them. `check-config` warns, and the docs recommend `max_streams = 1` and key rotation for such mounts.
 - Private mounts are not on the status page or in the status JSON. CORS on them never allows `*`; what their channels send is `Cache-Control: no-store`.
-- A fallback lets nobody in: a public mount can't fall back to a private one, and a private one only to one that all its users may hear. Nor does an operator's move.
+- A fallback lets nobody in: a public mount can't fall back to a private one, and a private one only to one that all its users may hear. For tokens, which aren't known beforehand, every key that may open the first has to be allowed to open the second. Nor does an operator's move.
 - A reload ends the sessions of those who would not get in any more, and reports them as drops.
 - Credentials are never logged. Logs show only `sub`, `jti`, or a key ID (its hash prefix).
-- Failed credential checks count towards a per-IP lockout of the listeners' own, and hashes are checked in a queue of their own, so a radio with an old password can't lock out or hold up an encoder at the same address. A deny response is the same whatever the reason (unknown key, expired token, wrong mount), so a refused client learns nothing.
+- Failed credential checks count towards a per-IP lockout of the listeners' own, and hashes are checked in a queue of their own, so a radio with an old password can't lock out or hold up an encoder at the same address. Of signed tokens only possible forgeries count (unreadable, unknown key, wrong signature), not an old link. A deny response is the same whatever the reason (unknown key, expired token, wrong mount), so a refused client learns nothing.
 - The auth backend has a 2 s timeout and fails closed by default (`callback_fail = "deny" | "allow"`). Its answers are cached briefly, so a slow backend can't stall the server.
 - `Referer`/`Origin` checks are offered against hotlinking only. They are not treated as security.
 - Keys, revocations and session state live in a small embedded database (v0.3, see "Technology stack"), so they survive restarts. With edges (v0.5) the origin stays the authority for concurrent-stream counts.
