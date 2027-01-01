@@ -17,7 +17,7 @@ use cmx_icy::response::ResponseHead;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::{Allowed, Credential, LOG_EVERY, Question, Trouble};
+use super::{Allowed, Credential, LOG_EVERY, Question, Trouble, Turns};
 use crate::conn::Peer;
 use crate::http_client::{Authorities, Client, Failure};
 
@@ -31,9 +31,9 @@ const ATTEMPTS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(5),
 ];
-/// How long an answer is waited for after the listener was told to try again: a late "yes" has been
+/// How much longer an answer is waited for after the listener was told to try again: a late "yes" has been
 /// counted there, and needs its remove.
-const LATE: Duration = Duration::from_secs(15);
+const LATE: Duration = Duration::from_secs(5);
 
 /// A number for each question, which the admin endpoints show too: small, since backends keep it in
 /// columns for small numbers.
@@ -345,14 +345,15 @@ impl Icecast {
         }
     }
 
-    /// Asks about a listener. `None`: a no.
+    /// Asks about a listener. `None`: a no. Gives the `turns` back unless the question is still on its way.
     pub(super) async fn ask(
         &self,
         q: &Question,
         mount: &str,
         peer: Peer,
         limit: Duration,
-    ) -> Result<Option<Allowed>, Trouble> {
+        turns: Turns,
+    ) -> (Result<Option<Allowed>, Trouble>, Option<Turns>) {
         let number = next_client();
         let form = Form::new(q, mount, peer, number);
         let sub = match &q.credential {
@@ -365,27 +366,30 @@ impl Icecast {
         let queue = self.queue.clone();
         // On its own, so that it goes on if nobody waits any more.
         let answer = tokio::spawn(async move {
-            let (lines, body) = (form.headers(), form.add());
-            let head = client.post_alone(&lines, body.as_bytes());
-            let head = match timeout(LATE, head).await {
-                Ok(head) => head.map_err(Trouble::Failure)?,
-                Err(_) => return Err(Trouble::Failure(Failure::Timeout)),
+            let answer = async {
+                let (lines, body) = (form.headers(), form.add());
+                let head = client.post_alone(&lines, body.as_bytes());
+                let head = match timeout(limit + LATE, head).await {
+                    Ok(head) => head.map_err(Trouble::Failure)?,
+                    Err(_) => return Err(Trouble::Failure(Failure::Timeout)),
+                };
+                Ok(headers.read(&head)?.map(|session_ttl| Allowed {
+                    sub,
+                    mounts: Vec::new(),
+                    session_ttl,
+                    removal: Some(Removal {
+                        client: number,
+                        since: Instant::now(),
+                        message: queue.map(|q| (q, form)),
+                    }),
+                }))
             };
-            Ok(headers.read(&head)?.map(|session_ttl| Allowed {
-                sub,
-                mounts: Vec::new(),
-                session_ttl,
-                removal: Some(Removal {
-                    client: number,
-                    since: Instant::now(),
-                    message: queue.map(|q| (q, form)),
-                }),
-            }))
+            (answer.await, turns)
         });
         match timeout(limit, answer).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(Trouble::Answer("asking failed".into())),
-            Err(_) => Err(Trouble::Failure(Failure::Timeout)),
+            Ok(Ok((answer, turns))) => (answer, Some(turns)),
+            Ok(Err(_)) => (Err(Trouble::Answer("asking failed".into())), None),
+            Err(_) => (Err(Trouble::Failure(Failure::Timeout)), None),
         }
     }
 }

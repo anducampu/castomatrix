@@ -209,7 +209,7 @@ fn callback_change(old: &super::MountConfig, new: &super::MountConfig) -> Option
         what: format!("mount {}: callback", new.path),
         detail: if drops {
             format!(
-                "{} → {} (those whom the first let in are disconnected)",
+                "{} → {} (another backend, or asked in another way: those whom it let in are disconnected)",
                 a.url, b.url
             )
         } else {
@@ -228,7 +228,7 @@ fn require_tls_change(old: &super::MountConfig, new: &super::MountConfig) -> Opt
     let detail = if new.require_tls {
         "false → true (those who came over plain HTTP are disconnected)"
     } else {
-        "true → false (listen keys are taken over plain HTTP too)"
+        "true → false (listen keys, and logins for a callback in Icecast's format, are taken over plain HTTP too)"
     };
     Some(Change {
         what: format!("mount {}: require_tls", new.path),

@@ -721,17 +721,17 @@ fn logged_out(what: &str, old: &Config, new: &Config, ctx: &Ctx) -> Option<usize
             };
             let tokens = gone(AuthMethod::Token).then(|| here.clients_with_tokens());
             let keys = gone(AuthMethod::Key).then(|| here.keyed().all());
-            let asked = gone(AuthMethod::Callback).then(|| here.asked_now());
+            let asked = gone(AuthMethod::Callback).then(|| here.asked().all());
             return Some(tokens.unwrap_or(0) + keys.unwrap_or(0) + asked.unwrap_or(0));
         }
         if setting == "callback" {
             let here = ctx.mounts.get(&m.path)?;
-            let url = |c: &Config| Some(c.mount(&m.path)?.asks()?.url.clone());
-            let other = url(old) != url(new);
-            return other.then(|| here.asked_now());
+            let (before, after) = (old.mount(&m.path)?.asks()?, new.mount(&m.path)?.asks()?);
+            return (!before.is_same_backend(after)).then(|| here.asked().all());
         }
         if setting == "require_tls" {
-            return Some(ctx.mounts.get(&m.path)?.keyed().plain());
+            let here = ctx.mounts.get(&m.path)?;
+            return Some(here.keyed().plain() + here.asked().plain());
         }
         let user = m
             .users()

@@ -22,7 +22,7 @@ use cmx_core::config::listener_tokens::MountPattern;
 use cmx_core::config::{CallbackConfig, CallbackFail, CallbackFormat, Config, MountConfig};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{Instant, timeout};
 
 use crate::conn::{Ctx, Peer};
@@ -215,19 +215,47 @@ fn usable_sub(sub: &str) -> bool {
 }
 
 /// How many clients of one mount the backend let in.
+#[derive(Debug, Default)]
+pub(crate) struct Clients {
+    all: AtomicUsize,
+    /// Those who came over plain HTTP.
+    plain: AtomicUsize,
+}
+
+impl Clients {
+    pub(crate) fn all(&self) -> usize {
+        self.all.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn plain(&self) -> usize {
+        self.plain.load(Ordering::Acquire)
+    }
+}
+
+/// One of them.
 #[derive(Debug)]
-struct Counted(Arc<AtomicUsize>);
+struct Counted {
+    clients: Arc<Clients>,
+    plain: bool,
+}
 
 impl Counted {
-    fn new(clients: &Arc<AtomicUsize>) -> Self {
-        clients.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(clients))
+    fn new(clients: &Arc<Clients>, plain: bool) -> Self {
+        clients.all.fetch_add(1, Ordering::AcqRel);
+        clients.plain.fetch_add(plain.into(), Ordering::AcqRel);
+        Self {
+            clients: Arc::clone(clients),
+            plain,
+        }
     }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.clients.all.fetch_sub(1, Ordering::AcqRel);
+        self.clients
+            .plain
+            .fetch_sub(self.plain.into(), Ordering::AcqRel);
     }
 }
 
@@ -241,6 +269,8 @@ pub(crate) struct Consent {
     mount: Arc<str>,
     /// The session ID that the backend knows.
     session: Option<Box<str>>,
+    /// It came over plain HTTP.
+    plain: bool,
     counted: Counted,
 }
 
@@ -268,17 +298,19 @@ impl Consent {
         config
             .asks()
             .is_some_and(|c| c.is_same_backend(&self.settings))
+            && !(self.plain && config.require_tls)
             && (*self.mount == *mount || self.allowed.mounts.iter().any(|m| m.contains(mount)))
     }
 
     /// The same client on a mount with these `clients`; `None`: it is there already.
-    pub(crate) fn on(&self, clients: &Arc<AtomicUsize>) -> Option<Self> {
-        (!Arc::ptr_eq(&self.counted.0, clients)).then(|| Self {
+    pub(crate) fn on(&self, clients: &Arc<Clients>) -> Option<Self> {
+        (!Arc::ptr_eq(&self.counted.clients, clients)).then(|| Self {
             allowed: Arc::clone(&self.allowed),
             settings: Arc::clone(&self.settings),
             mount: Arc::clone(&self.mount),
             session: self.session.clone(),
-            counted: Counted::new(clients),
+            plain: self.plain,
+            counted: Counted::new(clients, self.plain),
         })
     }
 }
@@ -362,8 +394,6 @@ struct State {
     counted: Memory<()>,
     /// Questions on their way.
     flights: HashMap<Print, watch::Receiver<Option<Outcome>>>,
-    /// Who waits, by address.
-    addresses: HashMap<lockout::Key, Address>,
     /// Who got no answer in time since the last one that came.
     timeouts: HashSet<lockout::Key>,
     down_until: Option<Instant>,
@@ -384,8 +414,10 @@ pub(crate) struct Backend {
     /// Random, for this backend in this process.
     key: hmac::Key,
     places: Semaphore,
-    asking: Semaphore,
+    asking: Arc<Semaphore>,
     state: Mutex<State>,
+    /// Who waits for answers.
+    addresses: Arc<Addresses>,
     counts: [AtomicU64; Count::ALL.len()],
     micros: AtomicU64,
 }
@@ -403,30 +435,65 @@ impl Drop for Flight<'_> {
     }
 }
 
-/// Somebody from an address who waits for an answer, whoever asks.
-struct Here<'a> {
-    backend: &'a Backend,
+/// Those who wait for answers, or whose question is still on its way, by address.
+#[derive(Default)]
+struct Addresses(Mutex<HashMap<lockout::Key, Address>>);
+
+struct Address {
+    here: usize,
+    /// For questions sent.
+    turns: Arc<Semaphore>,
+}
+
+impl Addresses {
+    fn lock(&self) -> MutexGuard<'_, HashMap<lockout::Key, Address>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One more from there. `None`: there are too many.
+    fn join(self: &Arc<Self>, address: lockout::Key) -> Option<Here> {
+        let mut all = self.lock();
+        let a = all.entry(address).or_insert_with(|| Address {
+            here: 0,
+            turns: Arc::new(Semaphore::new(PER_ADDRESS)),
+        });
+        if a.here >= PER_ADDRESS + WAITING_PER_ADDRESS {
+            return None;
+        }
+        a.here += 1;
+        Some(Here {
+            turns: Arc::clone(&a.turns),
+            addresses: Arc::clone(self),
+            address,
+        })
+    }
+}
+
+/// One of them.
+struct Here {
+    addresses: Arc<Addresses>,
     address: lockout::Key,
     turns: Arc<Semaphore>,
 }
 
-impl Drop for Here<'_> {
+impl Drop for Here {
     fn drop(&mut self) {
-        let mut state = self.backend.state();
-        if let Some(a) = state.addresses.get_mut(&self.address) {
+        let mut all = self.addresses.lock();
+        if let Some(a) = all.get_mut(&self.address) {
             a.here -= 1;
             if a.here == 0 {
-                state.addresses.remove(&self.address);
+                all.remove(&self.address);
             }
         }
     }
 }
 
-/// Those from one address who wait for answers.
-struct Address {
-    here: usize,
-    /// For questions sent.
-    turns: Arc<Semaphore>,
+/// The turn of an address, and a place among the questions on their way.
+struct Turns {
+    _turn: OwnedSemaphorePermit,
+    /// Dropped last: the turns are counted for as long as somebody is there.
+    _here: Here,
+    asking: Option<OwnedSemaphorePermit>,
 }
 
 enum Trouble {
@@ -465,17 +532,17 @@ impl Backend {
             client: Client::new(settings.url.clone(), authorities),
             key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             places: Semaphore::new(ASKING + WAITING),
-            asking: Semaphore::new(ASKING),
+            asking: Arc::new(Semaphore::new(ASKING)),
             state: Mutex::new(State {
                 answers: Memory::new(),
                 counted: Memory::new(),
                 flights: HashMap::new(),
-                addresses: HashMap::new(),
                 timeouts: HashSet::new(),
                 down_until: None,
                 logged: None,
                 unsaid: 0,
             }),
+            addresses: Arc::default(),
             counts: Default::default(),
             micros: AtomicU64::new(0),
         })
@@ -548,14 +615,16 @@ impl Backend {
         allowed: Arc<Allowed>,
         q: Question,
         mount: &Arc<str>,
-        clients: &Arc<AtomicUsize>,
+        clients: &Arc<Clients>,
+        plain: bool,
     ) -> Consent {
         Consent {
             allowed,
             settings: Arc::clone(&self.settings),
             mount: Arc::clone(mount),
             session: q.session,
-            counted: Counted::new(clients),
+            plain,
+            counted: Counted::new(clients, plain),
         }
     }
 
@@ -603,7 +672,7 @@ impl Backend {
             return known;
         }
         // The address first: one that asks all day takes no more than its share of the places.
-        let here = self.here(peer);
+        let here = self.addresses.join(lockout::Key::of(peer));
         let place = here.as_ref().and_then(|_| self.places.try_acquire().ok());
         let (Some(here), Some(_place)) = (here, place) else {
             self.count(Count::Busy);
@@ -641,11 +710,17 @@ impl Backend {
             });
             return answer.unwrap_or(Outcome::Busy);
         }
-        let turn = timeout(limit, async {
-            let turn = here.turns.acquire().await.ok()?;
-            Some((turn, self.asking.acquire().await.ok()?))
+        let all = Arc::clone(&self.asking);
+        let turn = timeout(limit, async move {
+            let turn = Arc::clone(&here.turns).acquire_owned().await.ok()?;
+            let asking = all.acquire_owned().await.ok()?;
+            Some(Turns {
+                _turn: turn,
+                asking: Some(asking),
+                _here: here,
+            })
         });
-        let Some((turn, asking)) = turn.await.ok().flatten() else {
+        let Some(turns) = turn.await.ok().flatten() else {
             self.count(Count::Busy);
             return Outcome::Busy;
         };
@@ -653,46 +728,41 @@ impl Backend {
         if let Err(left) = ctx.listener_lockout.check(peer) {
             return Outcome::LockedOut(left);
         }
-        let outcome = self.ask(q, peer, print, limit).await;
-        drop(asking);
+        let (outcome, turns) = self.ask(q, peer, print, limit, turns).await;
         // Before the next from this address gets its turn.
         if matches!(outcome, Outcome::Refused) && q.has_login() {
             self.count_refusal(ctx, q, peer);
         }
-        drop(turn);
+        drop(turns);
         if let Some(flight) = flight {
             flight.done.send_replace(Some(outcome.clone()));
         }
         outcome
     }
 
-    /// A place among those from `peer`'s address. `None`: there are too many.
-    fn here(&self, peer: Peer) -> Option<Here<'_>> {
-        let address = lockout::Key::of(peer);
-        let mut state = self.state();
-        let a = state.addresses.entry(address).or_insert_with(|| Address {
-            here: 0,
-            turns: Arc::new(Semaphore::new(PER_ADDRESS)),
-        });
-        if a.here >= PER_ADDRESS + WAITING_PER_ADDRESS {
-            return None;
-        }
-        a.here += 1;
-        Some(Here {
-            backend: self,
-            address,
-            turns: Arc::clone(&a.turns),
-        })
-    }
-
-    async fn ask(&self, q: &Question, peer: Peer, print: Print, limit: Duration) -> Outcome {
+    async fn ask(
+        &self,
+        q: &Question,
+        peer: Peer,
+        print: Print,
+        limit: Duration,
+        mut turns: Turns,
+    ) -> (Outcome, Option<Turns>) {
         let started = Instant::now();
-        let answer = match &self.icecast {
-            Some(i) => i.ask(q, &self.mount, peer, limit).await.map(|a| match a {
-                Some(allowed) => Verdict::Yes(allowed, Duration::ZERO),
-                None => Verdict::No,
-            }),
-            None => self.ask_json(q, peer, limit).await,
+        let (answer, turns) = match &self.icecast {
+            Some(i) => {
+                let (answer, turns) = i.ask(q, &self.mount, peer, limit, turns).await;
+                let verdict = |a: Option<Allowed>| match a {
+                    Some(allowed) => Verdict::Yes(allowed, Duration::ZERO),
+                    None => Verdict::No,
+                };
+                (answer.map(verdict), turns)
+            }
+            None => {
+                let answer = self.ask_json(q, peer, limit).await;
+                turns.asking = None;
+                (answer, Some(turns))
+            }
         };
         let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.micros.fetch_add(took, Ordering::Relaxed);
@@ -702,7 +772,7 @@ impl Backend {
             Ok(Verdict::No) => (Outcome::Refused, REFUSE_FOR),
             Err(why) => {
                 self.count(Count::Failed);
-                return self.in_trouble(&why, peer, now);
+                return (self.in_trouble(&why, peer, now), turns);
             }
         };
         self.count(if matches!(outcome, Outcome::Refused) {
@@ -716,7 +786,8 @@ impl Backend {
         }
         state.down_until = None;
         state.timeouts.clear();
-        outcome
+        drop(state);
+        (outcome, turns)
     }
 
     async fn ask_json(

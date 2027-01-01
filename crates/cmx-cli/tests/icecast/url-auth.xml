@@ -11,7 +11,7 @@
       <option name="timelimit_header" value="X-Seconds:"/>
     </authentication></mount>
   <mount><mount-name>/spare</mount-name>
-    <authentication type="url"><option name="listener_add" value="http://127.0.0.1:8090/add"/></authentication></mount>
+    <authentication type="url"><option name="listener_add" value="http://127.0.0.1:8090/add"/><option name="auth_header" value="X-Member: yes"/></authentication></mount>
   <mount><mount-name>/plain</mount-name>
     <authentication type="url"><option name="listener_add" value="http://127.0.0.1:8090/plain"/></authentication></mount>
   <mount><mount-name>/open</mount-name><fallback-mount>/plain</fallback-mount></mount>

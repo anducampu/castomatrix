@@ -207,7 +207,7 @@ impl Config {
             if !self.all_may_hear(m, next) {
                 return Some(if m.is_private() {
                     format!(
-                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls; for a callback, the same url and format, and the same require_tls)",
+                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls; for a callback, the same url, format, allow_header and require_tls)",
                         next.path
                     )
                 } else {

@@ -392,7 +392,7 @@ pub(crate) async fn admit(
         Shown::Cookie(token) => return by_token(ctx, mount, token, peer, true),
         Shown::Key(key) => return crate::keyed::admit(ctx, mount, &key, peer, !safe),
         Shown::Api(token) => return by_api_token(ctx, mount, token, peer),
-        Shown::Ask(question) => return by_asking(ctx, mount, question, peer).await,
+        Shown::Ask(question) => return by_asking(ctx, mount, question, peer, !safe).await,
     };
     let user = std::str::from_utf8(&sent.user)
         .ok()
@@ -449,12 +449,13 @@ fn by_token(
     }
 }
 
-/// Asks the station's backend.
+/// Asks the station's backend. `plain`: the login came over plain HTTP.
 async fn by_asking(
     ctx: &Ctx,
     mount: Arc<MountRuntime>,
     question: Question,
     peer: Peer,
+    plain: bool,
 ) -> Result<Admitted, Denied> {
     // A reload is going on.
     let backend = ctx.callbacks.of(&mount.path).ok_or(Denied::Busy)?;
@@ -471,7 +472,7 @@ async fn by_asking(
             return Err(Denied::Login);
         }
     };
-    let consent = backend.consent(allowed, question, &mount.path, mount.asked());
+    let consent = backend.consent(allowed, question, &mount.path, mount.asked(), plain);
     // The settings may have changed meanwhile.
     if !consent.may_hear(&mount.path, &mount.config()) {
         return Err(Denied::Busy);

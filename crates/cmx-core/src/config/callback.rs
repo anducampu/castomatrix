@@ -80,9 +80,14 @@ impl CallbackConfig {
             .unwrap_or("icecast-auth-timelimit")
     }
 
-    /// Whether whom this one let in may stay where `other` is asked: the same backend.
+    /// Whether whom this one let in may stay where `other` is asked: the same backend, whose answers mean
+    /// the same.
     pub fn is_same_backend(&self, other: &Self) -> bool {
-        self.url == other.url && self.format == other.format
+        let ((name, value), (theirs, other_value)) = (self.allow_header(), other.allow_header());
+        self.url == other.url
+            && self.format == other.format
+            && name.eq_ignore_ascii_case(theirs)
+            && value == other_value
     }
 
     fn format_problem(&self) -> Option<String> {
@@ -410,11 +415,17 @@ mod tests {
                 "\"callback\"",
                 &format!("{GOOD}\nformat = \"icecast\""),
             ),
+            // Here the same answer would mean something else.
+            mount(
+                "/b",
+                "\"callback\"",
+                &format!("{GOOD}\nallow_header = \"x-other: 1\"\nformat = \"icecast\""),
+            ),
             "[[mount]]\npath = \"/b\"\naccess = \"private\"\nauth = [\"key\"]\n".to_owned(),
         ] {
             let e = parse(&(first.clone() + &other)).unwrap_err();
             assert!(
-                e.contains("for a callback, the same url and format,"),
+                e.contains("for a callback, the same url, format, allow_header"),
                 "{e}"
             );
         }

@@ -132,7 +132,7 @@ pub(crate) struct MountRuntime {
     /// Of both, those with a listen key.
     keyed: Arc<crate::keyed::Clients>,
     /// Of both, those whom the backend let in.
-    asked: Arc<AtomicUsize>,
+    asked: Arc<crate::callback::Clients>,
     /// Counters for `/metrics`.
     metrics: crate::metrics::MountMetrics,
     /// Current metadata; `None` until the first update. Sent only under `meta_log`'s lock.
@@ -801,13 +801,8 @@ impl MountRuntime {
     }
 
     /// How many are here whom the backend let in.
-    pub(crate) fn asked(&self) -> &Arc<AtomicUsize> {
+    pub(crate) fn asked(&self) -> &Arc<crate::callback::Clients> {
         &self.asked
-    }
-
-    /// Their number.
-    pub(crate) fn asked_now(&self) -> usize {
-        self.asked.load(Ordering::Acquire)
     }
 
     /// Listeners and metadata clients who came with a token.
@@ -815,7 +810,7 @@ impl MountRuntime {
         let config = self.config();
         let named: usize = config.users().map(|(name, _)| self.clients_of(name)).sum();
         (self.listeners() + self.push_clients())
-            .saturating_sub(named + self.keyed.all() + self.asked_now())
+            .saturating_sub(named + self.keyed.all() + self.asked.all())
     }
 
     /// Listeners and metadata clients logged in as `name`.

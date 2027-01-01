@@ -199,9 +199,12 @@ impl Map<'_> {
                 }
                 // Nobody is asked again there.
                 Login::Callback(there) => {
-                    let url = |c: &Settings| c.iter().find(|(k, _)| *k == "url").cloned();
+                    let decides = |c: &Settings| {
+                        let keys = ["url", "allow_header"];
+                        keys.map(|k| c.iter().find(|(key, _)| *key == k).cloned())
+                    };
                     let same = match self.login(&path) {
-                        Login::Callback(here) => url(&here) == url(&there),
+                        Login::Callback(here) => decides(&here) == decides(&there),
                         _ => false,
                     };
                     if !same {

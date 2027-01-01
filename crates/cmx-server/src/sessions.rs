@@ -320,8 +320,9 @@ struct Inner {
     moves: HashMap<u32, Move>,
     /// Listeners that were moved so far; each got a new number.
     moved: u64,
-    /// [`Joined::client`] of those who have one.
-    clients: HashMap<Place, u32>,
+    /// [`Joined::client`] of those who have one, with their own number, the newest last. Of each: a
+    /// listener can choose the ID, and come twice with the same.
+    clients: HashMap<Place, Vec<(u64, u32)>>,
     /// Listeners that may stay for some time only, by their number: until when, and their mount.
     limited: HashMap<u64, (u32, u32)>,
     /// The same by time.
@@ -335,6 +336,17 @@ impl Inner {
     fn limit(&mut self, number: u64, mount: u32, until: u32) {
         self.limited.insert(number, (until, mount));
         self.due.insert((until, number));
+    }
+
+    /// The listener `number` left this place: the number that its backend knows, if it has one.
+    fn forget_client(&mut self, place: &Place, number: u64) -> Option<u32> {
+        let same_id = self.clients.get_mut(place)?;
+        let at = same_id.iter().position(|(n, _)| *n == number)?;
+        let (_, client) = same_id.remove(at);
+        if same_id.is_empty() {
+            self.clients.remove(place);
+        }
+        Some(client)
     }
 
     /// It is not waited for any more: until when it might have stayed.
@@ -369,7 +381,6 @@ impl Inner {
             if e.connected == 0 {
                 e.left = now;
                 e.generation = self.generation;
-                self.clients.remove(place);
                 self.departed
                     .push_back((place.clone(), self.generation, now));
             }
@@ -383,7 +394,6 @@ impl Inner {
     }
 
     fn remove(&mut self, id: &Place) {
-        self.clients.remove(id);
         if let Some(e) = self.map.remove(id) {
             self.players.give_back(e.player);
             self.users.give_back(e.user);
@@ -522,7 +532,8 @@ impl Sessions {
             https: joined.https,
         };
         if let Some(client) = joined.client {
-            inner.clients.insert(place.clone(), client);
+            let same_id = inner.clients.entry(place.clone()).or_default();
+            same_id.push((number, client));
         }
         if let Some(old) = inner.map.insert(place, entry) {
             inner.players.give_back(old.player);
@@ -636,7 +647,8 @@ impl Sessions {
         inner
             .clients
             .get(place)
-            .map_or_else(hash, |n| u64::from(*n))
+            .and_then(|all| all.last())
+            .map_or_else(hash, |(_, n)| u64::from(*n))
     }
 
     /// The ID of the listener on `mount` with this [`Shown::number`]. Looks at every listener, so
@@ -653,7 +665,12 @@ impl Sessions {
             let inner = sessions.lock();
             let mount = inner.mount(&mount)?;
             let mut there = inner.map.iter().filter(|(p, e)| {
-                e.connected > 0 && p.mount == mount && sessions.number(&inner, p) == number
+                let known =
+                    |all: &Vec<(u64, u32)>| all.iter().any(|(_, n)| u64::from(*n) == number);
+                e.connected > 0
+                    && p.mount == mount
+                    && (inner.clients.get(p).is_some_and(known)
+                        || sessions.number(&inner, p) == number)
             });
             there.next().map(|(p, _)| p.id.id())
         });
@@ -847,8 +864,9 @@ impl SessionGuard {
                 listen_key: inner.listen_keys.again(e.listen_key),
                 https: e.https,
             };
-            if let Some(client) = inner.clients.get(&place).copied() {
-                inner.clients.insert(new.clone(), client);
+            if let Some(client) = inner.forget_client(&place, number) {
+                let same_id = inner.clients.entry(new.clone()).or_default();
+                same_id.push((inner.joined, client));
             }
             if let Some(old) = inner.map.insert(new, entry) {
                 inner.players.give_back(old.player);
@@ -890,6 +908,7 @@ impl Drop for SessionGuard {
         let inner = &mut *guard;
         inner.leave(&place, now);
         inner.unlimit(self.number());
+        inner.forget_client(&place, self.number());
         if inner.over.remove(&self.number()) {
             self.sessions.calls.0.fetch_sub(1, Ordering::Release);
         }

@@ -1020,6 +1020,56 @@ async fn icecasts_time_limit_moves_and_reloads() {
 }
 
 #[tokio::test]
+async fn logins_over_plain_http_end_when_that_is_forbidden() {
+    let backend = Backend::start(|_| raw("200 OK", LETS_IN, "")).await;
+    let srv = start("", &backend.icecast("/a", "")).await;
+    srv.source("/a").await;
+    let mut readable = plain(&srv, 1, "/a", "").await;
+    let mut safe = srv.get(1, "/a", "").await;
+    assert_eq!((readable.status(), safe.status()), (200, 200));
+    let strict = srv.config.replace("require_tls = false", "");
+    let changes = srv.reload(&strict).await;
+    let change = changes
+        .iter()
+        .find(|c| c.what.ends_with("require_tls"))
+        .unwrap();
+    assert!(change.drops && change.detail.contains('1'), "{change:?}");
+    sleep(Duration::from_millis(300)).await;
+    assert!(readable.ends().await && !safe.ends().await);
+}
+
+#[tokio::test]
+async fn the_same_session_id_hides_nobody_from_the_backend() {
+    let backend = Backend::start(|_| raw("200 OK", LETS_IN, "")).await;
+    let srv = start("", &backend.icecast("/a", "")).await;
+    srv.source("/a").await;
+    let mut both = Vec::new();
+    for client in [1, 2] {
+        both.push(plain(&srv, client, "/a?session=abcdefgh12345678", "").await);
+        assert_eq!(both.last().unwrap().status(), 200);
+    }
+    let first = backend.told("listener_add")[0]["client"].clone();
+    let id = first.as_str().unwrap();
+    let kill = format!("GET /admin/killclient?mount=/a&id={id} HTTP/1.1\r\nHost: x\r\n{ADMIN}\r\n");
+    assert_eq!(send(srv.addr, "127.0.0.1", &kill).await.status(), 200);
+    assert!(both[0].ends().await);
+    let gone = backend.removes(2).await;
+    assert!(gone.iter().any(|g| g["client"] == first), "{gone:?}");
+}
+
+#[tokio::test]
+async fn a_question_keeps_its_place_until_it_is_answered() {
+    let backend = Backend::start(|_| Reply::Hang).await;
+    let quick = backend.icecast("/a", "") + "timeout = \"100ms\"\n";
+    let srv = start("", &quick).await;
+    srv.source("/a").await;
+    for _ in 0..12 {
+        assert_eq!(plain(&srv, 1, "/a", "").await.status(), 503);
+    }
+    assert_eq!(backend.questions(), 4, "at once from one address");
+}
+
+#[tokio::test]
 async fn removes_are_tried_again_and_sent_before_the_server_stops() {
     let tries = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&tries);
