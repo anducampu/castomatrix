@@ -928,6 +928,8 @@ async fn a_backend_for_icecast_is_asked_and_told_who_left() {
         "{head}"
     );
     assert!(head.contains("Connection: close"), "{head}");
+    // VLC would come a second time, without the login.
+    assert!(!radio.head.contains("icy-name"), "{}", radio.head);
     for (field, value) in [
         ("action", "listener_add"),
         ("server", "radio.test"),

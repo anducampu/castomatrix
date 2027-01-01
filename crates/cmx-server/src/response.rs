@@ -131,7 +131,9 @@ pub(crate) fn listener_head(
     if let Some(v) = icy.genre {
         icy_line("icy-genre", v);
     }
-    icy_line("icy-name", icy.name);
+    if let Some(v) = icy.name {
+        icy_line("icy-name", v);
+    }
     icy_line("icy-pub", if icy.public { "1" } else { "0" });
     if let Some(v) = icy.url {
         icy_line("icy-url", v);
@@ -155,7 +157,7 @@ pub(crate) fn listener_head(
 
 /// The `icy-*` values for one listener response.
 pub(crate) struct IcyHeaders<'a> {
-    pub(crate) name: &'a str,
+    pub(crate) name: Option<&'a str>,
     pub(crate) genre: Option<&'a str>,
     pub(crate) description: Option<&'a str>,
     pub(crate) url: Option<&'a str>,
@@ -291,7 +293,7 @@ mod tests {
     #[test]
     fn listener_head_matches_observed_icecast_layout() {
         let icy = IcyHeaders {
-            name: "Obs MP3",
+            name: Some("Obs MP3"),
             genre: Some("Test"),
             description: Some("observe"),
             url: Some("http://example.invalid"),
@@ -317,7 +319,7 @@ mod tests {
             Version::Http11,
             "audio/mpeg",
             &IcyHeaders {
-                name: "S",
+                name: Some("S"),
                 genre: None,
                 description: None,
                 url: None,

@@ -241,8 +241,11 @@ where
     let src = &info.source;
     let cfg = ctx.cfg();
     let announced = Announced::new(settings, src, &cfg.server.name);
+    // Observed: VLC 3.0.20 opens a stream with an `icy-name` a second time, for its titles, and leaves the
+    // login out. Over HTTPS it doesn't.
+    let forgets_login = !https && !wants_icy && head.header("authorization").is_some();
     let icy = IcyHeaders {
-        name: announced.name,
+        name: Some(announced.name).filter(|_| !forgets_login),
         genre: announced.genre,
         description: announced.description,
         url: announced.url,
