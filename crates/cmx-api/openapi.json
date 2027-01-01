@@ -1771,6 +1771,7 @@
           "player",
           "user",
           "listen_key",
+          "preview",
           "since",
           "https",
           "connections"
@@ -1809,6 +1810,10 @@
               "null"
             ],
             "description": "The ID of the listen key it came with. null: without one. other: there are more than 65,000 different ones."
+          },
+          "preview": {
+            "type": "boolean",
+            "description": "It came without a login and hears a preview: it has to go when that is over."
           },
           "since": {
             "type": "string",

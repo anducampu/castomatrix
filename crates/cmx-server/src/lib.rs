@@ -27,6 +27,7 @@ mod logins;
 mod metrics;
 mod mounts;
 mod page;
+mod preview;
 mod proxy;
 mod pull;
 mod relays;
@@ -314,6 +315,7 @@ impl Server {
                 listener_logins: logins::Logins::for_listeners(&cfg.limits),
                 listener_lockout: lockout::Lockout::new(&cfg.limits).with_audit(Arc::clone(&audit)),
                 callbacks: callback::Callbacks::default(),
+                previews: preview::Previews::default(),
                 audit,
                 started: std::time::SystemTime::now(),
                 readiness: health::Readiness::default(),
@@ -726,6 +728,10 @@ fn logged_out(what: &str, old: &Config, new: &Config, ctx: &Ctx) -> Option<usize
             let keys = gone(AuthMethod::Key).then(|| here.keyed().all());
             let asked = gone(AuthMethod::Callback).then(|| here.asked().all());
             return Some(tokens.unwrap_or(0) + keys.unwrap_or(0) + asked.unwrap_or(0));
+        }
+        if setting == "preview" {
+            let here = ctx.mounts.get(&m.path)?;
+            return Some(here.previews().load(std::sync::atomic::Ordering::Acquire));
         }
         if setting == "callback" {
             let here = ctx.mounts.get(&m.path)?;

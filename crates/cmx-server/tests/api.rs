@@ -1428,3 +1428,28 @@ async fn a_listener_goes_when_the_key_expires_and_not_when_it_was_renewed() {
         assert!(took.is_none(), "{took:?}");
     }
 }
+
+#[tokio::test]
+async fn the_list_says_who_hears_a_preview() {
+    let mounts = STATIONS.replacen("auth = [\"key\"]", "auth = [\"key\"]\npreview = \"60s\"", 1);
+    let srv = start("previews", &mounts).await;
+    let (_, admin) = srv.make(json!({ "name": "A", "role": "admin" })).await;
+    srv.source("/a/one", BASIC).await;
+    let (_, key) = srv.key(&admin, "radio", "u1", json!(["/a/*"])).await;
+    let (_, _paid) = srv
+        .open(&format!("/a/one?session=session-paid&key={key}"))
+        .await;
+    let (status, _free) = srv.open("/a/one?session=session-free").await;
+    assert_eq!(status, 200);
+    let list = srv
+        .ask("GET", "/api/v1/mounts/a/one/listeners", &admin, "")
+        .await
+        .json();
+    let list = list["listeners"].as_array().unwrap().iter();
+    let list: Vec<_> = list.map(|l| (l["id"].clone(), &l["preview"])).collect();
+    let (yes, no) = (json!(true), json!(false));
+    assert_eq!(
+        list,
+        [(json!("session-free"), &yes), (json!("session-paid"), &no)]
+    );
+}

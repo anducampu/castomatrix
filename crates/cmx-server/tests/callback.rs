@@ -1221,3 +1221,44 @@ async fn who_is_let_in_without_an_answer_is_not_counted() {
         assert!(!a.ends().await);
     }
 }
+
+#[tokio::test]
+async fn only_a_no_about_nobody_leads_to_a_preview() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_down = Arc::clone(&down);
+    let backend = Backend::start(move |q| {
+        if is_down.load(Ordering::SeqCst) {
+            return raw("500 Internal Server Error", "", "");
+        }
+        Reply::Json(json!({ "allow": q["query"] == "ticket=good" }))
+    })
+    .await;
+    let open = "[[mount]]\npath = \"/msg\"\nsource_password_env = \"PW\"\n";
+    let private = backend.mount("/p", "").replace(
+        "auth = [\"callback\"]\n",
+        "auth = [\"callback\"]\non_denied = \"/msg\"\npreview = \"60s\"\n",
+    );
+    let srv = start("", &(private + open)).await;
+    for mount in ["/p", "/msg"] {
+        srv.source(mount).await;
+    }
+    let played = async |client: u8, path: &str, more: &str| {
+        let a = srv.get(client, path, more).await;
+        let denied = a
+            .head
+            .lines()
+            .find_map(|l| l.strip_prefix("Castomatrix-Denied: "));
+        (a.status(), denied.map(str::to_owned))
+    };
+    let said = |why: &str| (200, Some(why.to_owned()));
+    assert_eq!(played(1, "/p", "").await, said("preview"));
+    assert_eq!(backend.questions(), 1, "it is asked first");
+    assert_eq!(played(2, "/p?session=abcdefgh", "").await, said("preview"));
+    assert_eq!(played(3, "/p?ticket=old", "").await, said("login"));
+    let sent = login("ana", "wrong");
+    assert_eq!(played(4, "/p", &sent).await, said("login"));
+    assert_eq!(played(5, "/p?ticket=good", "").await, (200, None));
+    // Trouble is no "no".
+    down.store(true, Ordering::SeqCst);
+    assert_eq!(played(6, "/p", "").await, (503, None));
+}

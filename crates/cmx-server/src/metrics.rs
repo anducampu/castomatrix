@@ -106,6 +106,8 @@ pub(crate) struct MountMetrics {
     /// Streams that ended because their user started another one, and those refused (`max_streams`).
     pub(crate) streams_replaced: AtomicU64,
     pub(crate) streams_refused: AtomicU64,
+    /// Previews that began.
+    pub(crate) previews: AtomicU64,
     /// Listeners who heard another mount instead, by [`crate::denied::Why`].
     pub(crate) denied_played: [AtomicU64; 2],
 }
@@ -458,9 +460,16 @@ pub(crate) fn render(ctx: &Ctx) -> String {
             let _ = writeln!(out, "{name}{{mount=\"{mount}\",result=\"{result}\"}} {n}");
         }
     }
+    let name = "castomatrix_previews_total";
+    let help = "Previews that began: listeners without a login, for a limited time (preview).";
+    header(&mut out, name, "counter", help);
+    for m in mounts.iter().filter(|m| m.config().is_private()) {
+        let (mount, n) = (label(&m.path), &m.metrics().previews);
+        let n = n.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{name}{{mount=\"{mount}\"}} {n}");
+    }
     let name = "castomatrix_denied_played_total";
-    let help =
-        "Listeners who were refused and heard another mount instead (on_denied, on_too_many).";
+    let help = "Listeners who were refused, or whose preview ended, and heard another mount instead (on_denied, on_too_many).";
     header(&mut out, name, "counter", help);
     for m in mounts.iter().filter(|m| m.config().is_private()) {
         let (mount, m) = (label(&m.path), m.metrics());

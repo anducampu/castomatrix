@@ -422,6 +422,8 @@ macro_rules! mount_settings {
             enforce_expiry: bool,
             on_denied: Option<String>,
             on_too_many: Option<String>,
+            preview: Option<Duration>,
+            preview_every: Option<Duration>,
             basic: Option<BasicConfig>,
             callback: Option<CallbackConfig>,
             relay: Option<RelayConfig>,
@@ -448,6 +450,8 @@ macro_rules! mount_settings {
                     enforce_expiry: self.enforce_expiry,
                     on_denied: self.on_denied,
                     on_too_many: self.on_too_many,
+                    preview: self.preview,
+                    preview_every: self.preview_every,
                     basic: self.basic,
                     callback: self.callback,
                     relay: self.relay,
@@ -730,6 +734,12 @@ pub struct MountConfig {
     /// The same for users with too many streams: `429`, or a public mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_too_many: Option<String>,
+    /// How long somebody without a login may listen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Duration>,
+    /// After how long the same player at the same address may do so again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_every: Option<Duration>,
     /// The users of a private mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basic: Option<BasicConfig>,
@@ -894,7 +904,7 @@ impl fmt::Display for Warning {
             ),
             Self::LoginNotAskedFor { mount } => write!(
                 f,
-                "mount {mount}: with on_denied nobody is asked for a user name and password, and most players send those only when asked; links with a ticket or token work"
+                "mount {mount}: with on_denied or preview nobody is asked for a user name and password, and most players send those only when asked; links with a ticket or token work"
             ),
             Self::SharedUsers { keys: (a, b) } => write!(
                 f,

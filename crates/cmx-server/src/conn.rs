@@ -40,6 +40,8 @@ pub(crate) struct Ctx {
     pub(crate) listener_lockout: crate::lockout::Lockout,
     /// The backends that decide about listeners of some private mounts.
     pub(crate) callbacks: crate::callback::Callbacks,
+    /// Who listened without a login.
+    pub(crate) previews: crate::preview::Previews,
     /// When the server started (`server_start` in status JSON).
     pub(crate) started: std::time::SystemTime,
     /// Server-wide counters for `/metrics`.

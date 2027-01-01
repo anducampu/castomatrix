@@ -195,6 +195,7 @@ struct Entry {
     /// The same for the ID of the listen key.
     listen_key: u16,
     https: bool,
+    preview: bool,
 }
 
 /// What the table keeps about a new listener.
@@ -217,6 +218,8 @@ pub(crate) struct Joined<'a> {
     /// Whose stream it is, if somebody may not have too many.
     pub(crate) counted: Option<Counted<'a>>,
     pub(crate) https: bool,
+    /// It has no login, and `limit` is how long that may go on.
+    pub(crate) preview: bool,
 }
 
 impl Joined<'_> {
@@ -234,6 +237,8 @@ pub(crate) enum Over {
     Time,
     /// Another device of the same user took its place.
     Replaced,
+    /// Its preview is over. Not told to leave yet: perhaps another mount goes on.
+    Preview,
 }
 
 /// A listener as the API shows it.
@@ -244,6 +249,7 @@ pub(crate) struct Shown {
     pub(crate) player: Option<String>,
     pub(crate) user: Option<String>,
     pub(crate) listen_key: Option<String>,
+    pub(crate) preview: bool,
     pub(crate) since: SystemTime,
     pub(crate) https: bool,
     /// Connected with this ID; the rest is about the newest.
@@ -344,8 +350,9 @@ struct Inner {
     /// [`Joined::client`] of those who have one, with their own number, the newest last. Of each: a
     /// listener can choose the ID, and come twice with the same.
     clients: HashMap<Place, Vec<(u64, u32)>>,
-    /// Listeners that may stay for some time only, by their number: until when, and their mount.
-    limited: HashMap<u64, (u32, u32)>,
+    /// Listeners that may stay for some time only, by their number: until when, their mount, and what it is
+    /// that is over then.
+    limited: HashMap<u64, (u32, u32, Over)>,
     /// The same by time.
     due: BTreeSet<(u32, u64)>,
     /// Those who have to go and are still there.
@@ -355,8 +362,8 @@ struct Inner {
 
 impl Inner {
     /// The listener `number` on `mount` may stay until `until`.
-    fn limit(&mut self, number: u64, mount: u32, until: u32) {
-        self.limited.insert(number, (until, mount));
+    fn limit(&mut self, number: u64, mount: u32, until: u32, why: Over) {
+        self.limited.insert(number, (until, mount, why));
         self.due.insert((until, number));
     }
 
@@ -371,11 +378,55 @@ impl Inner {
         Some(client)
     }
 
-    /// It is not waited for any more: until when it might have stayed.
-    fn unlimit(&mut self, number: u64) -> Option<u32> {
-        let (until, _) = self.limited.remove(&number)?;
+    /// It is not waited for any more: until when it might have stayed, and why not longer.
+    fn unlimit(&mut self, number: u64) -> Option<(u32, Over)> {
+        let (until, _, why) = self.limited.remove(&number)?;
         self.due.remove(&(until, number));
-        Some(until)
+        Some((until, why))
+    }
+
+    /// The listener `number` goes from `place` to the mount `to`: its [`SessionGuard::packed`] there. A
+    /// preview ends with that, since they go to public mounts only.
+    fn go(&mut self, place: &Place, number: u64, to: &Arc<str>, now: u32) -> u64 {
+        let at = self.mount_or_new(to);
+        let new = Place {
+            id: place.id.clone(),
+            mount: at,
+        };
+        self.generation = self.generation.wrapping_add(1);
+        self.joined += 1;
+        self.moved += 1;
+        if let Some(e) = self.map.get(place) {
+            let entry = Entry {
+                // Another clock.
+                start_ms: NO_START,
+                address: e.address,
+                since: e.since,
+                left: CONNECTED,
+                connected: 1 + self.map.get(&new).map_or(0, |e| e.connected),
+                generation: self.generation,
+                player: self.players.again(e.player),
+                user: self.users.again(e.user),
+                listen_key: self.listen_keys.again(e.listen_key),
+                https: e.https,
+                preview: false,
+            };
+            if let Some(client) = self.forget_client(place, number) {
+                let same_id = self.clients.entry(new.clone()).or_default();
+                same_id.push((self.joined, client));
+            }
+            if let Some(old) = self.map.insert(new, entry) {
+                self.players.give_back(old.player);
+                self.users.give_back(old.user);
+                self.listen_keys.give_back(old.listen_key);
+            }
+        }
+        if let Some((until, why)) = self.unlimit(number).filter(|(_, w)| *w != Over::Preview) {
+            self.limit(self.joined, at, until, why);
+        }
+        self.streams.renumber(number, self.joined, at);
+        self.leave(place, now);
+        self.joined << MOUNT_BITS | u64::from(at)
     }
 
     /// Removes the session that left first, or an outdated queue entry.
@@ -587,6 +638,7 @@ impl Sessions {
             user: inner.users.take(joined.user, MAX_USERS),
             listen_key: inner.listen_keys.take(joined.listen_key, MAX_USERS),
             https: joined.https,
+            preview: joined.preview,
         };
         if let Some(client) = joined.client {
             let same_id = inner.clients.entry(place.clone()).or_default();
@@ -600,7 +652,12 @@ impl Sessions {
         if let Some(limit) = joined.limit {
             // Rounded up: nobody gets less.
             let until = (self.began.elapsed() + limit).as_secs() + 1;
-            inner.limit(number, at, u32::try_from(until).unwrap_or(u32::MAX));
+            let why = if joined.preview {
+                Over::Preview
+            } else {
+                Over::Time
+            };
+            inner.limit(number, at, u32::try_from(until).unwrap_or(u32::MAX), why);
         }
         inner.trim(self.max.load(Ordering::Relaxed), now);
         drop(guard);
@@ -690,6 +747,7 @@ impl Sessions {
             listen_key: inner.listen_keys.name(e.listen_key).map(str::to_owned),
             since: SystemTime::UNIX_EPOCH + Duration::from_secs(e.since.into()),
             https: e.https,
+            preview: e.preview,
             connections: e.connected,
             number: self.number(&inner, place),
         };
@@ -804,7 +862,8 @@ impl Sessions {
         told
     }
 
-    /// Tells the listeners whose time is up to leave. They see it ([`SessionGuard::is_cut`]) when their
+    /// Tells the listeners whose time is up to leave. They see it ([`SessionGuard::is_cut`], or
+    /// [`SessionGuard::preview_is_over`]) when their
     /// ring is nudged after this: the mounts they asked for.
     pub(crate) fn time_up(&self) -> Vec<Arc<str>> {
         let now = self.now();
@@ -813,9 +872,9 @@ impl Sessions {
         let mut mounts = BTreeSet::new();
         while let Some(&(until, number)) = inner.due.first().filter(|(until, _)| *until <= now) {
             inner.due.remove(&(until, number));
-            if let Some((_, mount)) = inner.limited.remove(&number) {
+            if let Some((_, mount, why)) = inner.limited.remove(&number) {
                 mounts.insert(mount);
-                inner.over.insert(number, Over::Time);
+                inner.over.insert(number, why);
                 self.calls.0.fetch_add(1, Ordering::Release);
             }
         }
@@ -900,44 +959,51 @@ impl SessionGuard {
         };
         m.moved += 1;
         m.decided();
-        let at = inner.mount_or_new(to);
-        let new = Place {
-            id: place.id.clone(),
-            mount: at,
+        let packed = inner.go(&place, number, to, now);
+        drop(guard);
+        self.packed = packed;
+        true
+    }
+
+    /// True if its preview is over, and it has not gone elsewhere.
+    pub(crate) fn preview_is_over(&self) -> bool {
+        self.over() == Some(Over::Preview)
+    }
+
+    /// Whether it came through HTTPS.
+    pub(crate) fn https(&self) -> bool {
+        let inner = self.sessions.lock();
+        inner.map.get(&self.place()).is_some_and(|e| e.https)
+    }
+
+    /// After its preview it goes on, on the mount `to`; `None`: here, where nobody has to log in any more.
+    /// False, with nothing changed: it is told to leave.
+    pub(crate) fn after_preview(&mut self, to: Option<&Arc<str>>) -> bool {
+        let (now, place, number) = (self.sessions.now(), self.place(), self.number());
+        let mut guard = self.sessions.lock();
+        let inner = &mut *guard;
+        if inner.cuts.get(&place).is_some_and(|c| number <= c.up_to)
+            || inner.over.get(&number) != Some(&Over::Preview)
+        {
+            return false;
+        }
+        inner.over.remove(&number);
+        self.sessions.calls.0.fetch_sub(1, Ordering::Release);
+        let Some(to) = to else {
+            if let Some(e) = inner.map.get_mut(&place) {
+                e.preview = false;
+            }
+            return true;
         };
-        inner.generation = inner.generation.wrapping_add(1);
-        inner.joined += 1;
-        inner.moved += 1;
-        let packed = inner.joined << MOUNT_BITS | u64::from(at);
-        if let Some(e) = inner.map.get(&place) {
-            let entry = Entry {
-                // Another clock.
-                start_ms: NO_START,
-                address: e.address,
-                since: e.since,
-                left: CONNECTED,
-                connected: 1 + inner.map.get(&new).map_or(0, |e| e.connected),
-                generation: inner.generation,
-                player: inner.players.again(e.player),
-                user: inner.users.again(e.user),
-                listen_key: inner.listen_keys.again(e.listen_key),
-                https: e.https,
-            };
-            if let Some(client) = inner.forget_client(&place, number) {
-                let same_id = inner.clients.entry(new.clone()).or_default();
-                same_id.push((inner.joined, client));
-            }
-            if let Some(old) = inner.map.insert(new, entry) {
-                inner.players.give_back(old.player);
-                inner.users.give_back(old.user);
-                inner.listen_keys.give_back(old.listen_key);
+        // It is not there any more for an operator who moves the others just now.
+        if let Some(m) = inner.moves.get_mut(&place.mount) {
+            if m.asks(number) {
+                m.decided();
+            } else {
+                m.stay.remove(&number);
             }
         }
-        if let Some(until) = inner.unlimit(number) {
-            inner.limit(inner.joined, at, until);
-        }
-        inner.streams.renumber(number, inner.joined, at);
-        inner.leave(&place, now);
+        let packed = inner.go(&place, number, to, now);
         drop(guard);
         self.packed = packed;
         true
@@ -953,7 +1019,8 @@ impl SessionGuard {
     pub(crate) fn is_cut(&self) -> bool {
         self.any_call() && {
             let inner = self.sessions.lock();
-            inner.over.contains_key(&self.number())
+            let over = inner.over.get(&self.number());
+            over.is_some_and(|why| *why != Over::Preview)
                 || inner
                     .cuts
                     .get(&self.place())
@@ -1134,6 +1201,51 @@ mod tests {
             drop(s.register(&format!("session-{i:03}"), &"/live".into(), &at(i)));
         }
         assert_eq!(s.start_ms("session-same", "/live"), Some(5));
+    }
+
+    #[test]
+    fn a_preview_that_is_over_is_called_and_not_cut() {
+        let s = old(10);
+        let msg: Arc<str> = "/msg".into();
+        let preview = |id: &str| {
+            let joined = Joined {
+                limit: Some(Duration::from_secs(0)),
+                preview: true,
+                ..Joined::default()
+            };
+            s.register(id, &"/live".into(), &joined)
+        };
+        let (mut a, mut b, mut c) = (
+            preview("session-a"),
+            preview("session-b"),
+            preview("session-c"),
+        );
+        assert!(s.page("/live", None, 9).0.iter().all(|l| l.preview));
+        assert!(!a.preview_is_over() && !a.after_preview(Some(&msg)));
+        // They end up to a second later than they might.
+        for guard in [&a, &b, &c] {
+            let mut inner = s.lock();
+            inner.unlimit(guard.number());
+            inner.limit(guard.number(), 0, 0, Over::Preview);
+        }
+        assert_eq!(s.time_up(), ["/live".into()]);
+        assert!(a.is_called() && a.preview_is_over() && !a.is_cut());
+        // One goes on elsewhere, while an operator moves everybody; one stays; one is told to leave.
+        let moving = s.ask_to_move(&"/live".into(), &"/other".into()).unwrap();
+        assert!(a.after_preview(Some(&msg)));
+        assert!(!a.is_called() && !a.after_preview(Some(&msg)));
+        assert_eq!(s.lock().moves[&0].left, 2);
+        drop(moving);
+        assert!(b.after_preview(None) && !b.is_called());
+        s.disconnect("session-c", |_| true);
+        assert!(c.is_cut() && !c.after_preview(Some(&msg)));
+        let (there, here) = (s.page("/msg", None, 9).0, s.page("/live", None, 9).0);
+        assert!(there.iter().chain(&here[..1]).all(|l| !l.preview));
+        assert_eq!((there.len(), here.len()), (1, 2));
+        drop((a, b, c));
+        let inner = s.lock();
+        assert!(inner.over.is_empty() && inner.limited.is_empty() && inner.due.is_empty());
+        assert_eq!(s.calls.0.load(Ordering::Acquire), 0);
     }
 
     #[test]

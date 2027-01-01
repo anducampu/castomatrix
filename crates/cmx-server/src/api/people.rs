@@ -60,6 +60,7 @@ pub(super) async fn list(
             player: l.player,
             user: l.user,
             listen_key: l.listen_key,
+            preview: l.preview,
             since: rfc3339_date(l.since),
             https: l.https,
             connections: l.connections,

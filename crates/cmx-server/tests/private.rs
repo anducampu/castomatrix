@@ -1988,3 +1988,235 @@ async fn a_radio_with_a_revoked_key_hears_why() {
         .await;
     assert_eq!((a.status(), denied(&a)), (200, None));
 }
+
+/// How many hear `/t`, and how many the message.
+fn hear(srv: &Srv) -> [usize; 2] {
+    ["/t", "/msg"].map(|m| srv.mounts.stats(m).unwrap().listeners)
+}
+
+/// Reads for so many seconds: whether it went on until then, and how many bytes came.
+async fn hears(a: &mut Answer, seconds: f32) -> (bool, usize) {
+    let (mut buf, mut sum) = (vec![0; 64 * 1024], 0);
+    let end = tokio::time::Instant::now() + Duration::from_secs_f32(seconds);
+    loop {
+        match tokio::time::timeout_at(end, a.stream.read(&mut buf)).await {
+            Err(_) => return (true, sum),
+            Ok(Ok(n)) if n > 0 => sum += n,
+            Ok(_) => return (false, sum),
+        }
+    }
+}
+
+const SHORT: &str = "preview = \"5s\"\npreview_every = \"1m\"";
+
+#[tokio::test]
+async fn after_a_preview_the_message_goes_on() {
+    let platform = Platform::new();
+    let srv = start("preview", "", &with_message(&platform, SHORT)).await;
+    for mount in ["/t", "/msg"] {
+        srv.source(mount).await;
+    }
+    // Who shows something that is not good is no newcomer.
+    for token in platform.refused() {
+        let a = srv.get(1, "/t", &bearer(&token)).await;
+        assert_eq!(denied(&a), Some("login"));
+        let a = srv.get(1, &format!("/t?token={token}"), "").await;
+        assert_eq!(denied(&a), Some("login"));
+    }
+    let head = srv.ask(1, "HEAD", "/t", "").await;
+    assert_eq!((head.status(), denied(&head)), (200, Some("preview")));
+    for path in &channels("/t")[1..] {
+        assert_eq!(srv.get(1, path, "").await.status(), 401, "{path}");
+    }
+    sleep(Duration::from_millis(300)).await;
+    let began = "castomatrix_previews_total{mount=\"/t\"}";
+    assert_eq!((srv.metric(began).await, hear(&srv)), (0, [0, 0]));
+
+    let mut a = srv.get(1, "/t?session=preview-1", "").await;
+    assert_eq!((a.status(), denied(&a)), (200, Some("preview")));
+    let (on, _) = hears(&mut a, 3.0).await;
+    assert!(on && hear(&srv) == [1, 0], "{:?}", hear(&srv));
+    // The same player again: the rest, some two seconds.
+    let mut again = srv.get(1, "/t", "").await;
+    assert_eq!(denied(&again), Some("preview"));
+    let ((first, _), (second, heard)) = tokio::join!(hears(&mut a, 5.0), hears(&mut again, 5.0));
+    assert!(first && second, "both go on on the same connection");
+    assert_eq!(hear(&srv), [0, 2]);
+    assert!(heard > 417 * 100, "{heard}");
+    assert_eq!(srv.metric(began).await, 1);
+    let played = "castomatrix_denied_played_total{mount=\"/t\",why=\"login\"}";
+    let before = srv.metric(played).await;
+    let a = srv.get(1, "/t", "").await;
+    assert_eq!(denied(&a), Some("login"), "no second one");
+    assert_eq!(srv.metric(played).await, before + 1);
+    // Another one behind the same address, and who has a login.
+    let a = srv.get(1, "/t", "User-Agent: other\r\n").await;
+    assert_eq!(denied(&a), Some("preview"));
+    let a = srv.get(1, "/t", &bearer(&platform.good())).await;
+    assert_eq!((a.status(), denied(&a)), (200, None));
+}
+
+#[tokio::test]
+async fn a_preview_ends_the_connection_if_nothing_can_go_on() {
+    let platform = Platform::new();
+    let base = with_message(&platform, SHORT);
+    let silent = base.replace("on_denied = \"/msg\"\n", "");
+    // Off air, full, and none at all.
+    let full = base.replace(MSG, "max_listeners = 1");
+    let (off, full, none) = (
+        start("preview-off", "", &base).await,
+        start("preview-full", "", &full).await,
+        start("preview-none", "", &silent).await,
+    );
+    full.source("/msg").await;
+    let _takes_it = full.get(7, "/msg", "").await;
+    for srv in [&off, &full, &none] {
+        srv.source("/t").await;
+    }
+    let one = async |srv: &Srv| {
+        let mut a = srv.get(1, "/t", "").await;
+        assert_eq!(denied(&a), Some("preview"));
+        assert!(hears(&mut a, 4.5).await.0, "not too early");
+        assert!(!hears(&mut a, 3.0).await.0, "not too late");
+        let a = srv.get(1, "/t", "").await;
+        assert_eq!((a.status(), denied(&a)), (401, None));
+        assert!(a.head.contains("WWW-Authenticate"));
+    };
+    tokio::join!(one(&off), one(&full), one(&none));
+}
+
+#[tokio::test]
+async fn previews_leave_half_of_the_places() {
+    let platform = Platform::new();
+    let config = with_message(&platform, &format!("{SHORT}\nmax_listeners = 5"));
+    let srv = start("preview-half", "", &config).await;
+    for mount in ["/t", "/msg"] {
+        srv.source(mount).await;
+    }
+    let mut here = Vec::new();
+    for (client, hears) in [(1, "preview"), (2, "preview"), (3, "login")] {
+        let a = srv.get(client, "/t", "").await;
+        assert_eq!(denied(&a), Some(hears), "{client}");
+        here.push(a);
+    }
+    for client in 4..7 {
+        let a = srv.get(client, "/t", &bearer(&platform.good())).await;
+        assert_eq!((a.status(), denied(&a)), (200, None), "{client}");
+        here.push(a);
+    }
+    assert_eq!(hear(&srv), [5, 1]);
+    drop(here.remove(0));
+    sleep(Duration::from_millis(300)).await;
+    // Refused for the lack of a place, it has not had its preview.
+    assert_eq!(denied(&srv.get(3, "/t", "").await), Some("preview"));
+
+    // The server's half is for all mounts together.
+    let limits = "max_listeners = 3\nmax_connections = 50";
+    let config = with_message(&platform, SHORT).replace(MSG, "max_listeners = 3");
+    let srv = start("preview-half-all", limits, &config).await;
+    for mount in ["/t", "/msg"] {
+        srv.source(mount).await;
+    }
+    let _first = srv.get(1, "/t", "").await;
+    assert_eq!(denied(&srv.get(2, "/t", "").await), Some("login"));
+}
+
+#[tokio::test]
+async fn reloads_moves_and_fallbacks_of_a_preview() {
+    let platform = Platform::new();
+    let more = "preview = \"30s\"\nfallback = \"/b\"";
+    let other = "[[mount]]\npath = \"/b\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"token\", \"key\"]\npreview = \"30s\"\n";
+    let srv = start(
+        "preview-reload",
+        "",
+        &(with_message(&platform, more) + other),
+    )
+    .await;
+    for mount in ["/b", "/msg"] {
+        srv.source(mount).await;
+    }
+    let mut a = srv.get(1, "/t", "").await;
+    assert_eq!(denied(&a), Some("preview"), "on the fallback");
+    srv.source("/t").await;
+    assert!(hears(&mut a, 0.5).await.0);
+
+    let moved = async |to: &str| {
+        let request = format!(
+            "GET /admin/moveclients?mount=/t&destination={to} HTTP/1.1\r\nHost: localhost\r\n{ADMIN}\r\n"
+        );
+        srv.send("127.0.0.1", &request).await;
+        hear(&srv)
+    };
+    assert_eq!(moved("/b").await, [1, 0], "that one is private");
+    assert_eq!(moved("/msg").await, [0, 1]);
+
+    // Without `preview` there, nobody without a login may stay.
+    let mut a = srv.get(2, "/t", "").await;
+    let mut good = srv.get(3, "/t", &bearer(&platform.good())).await;
+    let without = srv.config.replace("preview = \"30s\"\n", "");
+    let changes = srv.reload(&without).await;
+    let change = changes
+        .iter()
+        .find(|c| c.what == "mount /t: preview")
+        .unwrap();
+    assert!(change.drops && change.detail.contains("1 "), "{change:?}");
+    assert!(a.ends().await && !good.ends().await);
+    assert_eq!(denied(&srv.get(2, "/t", "").await), Some("login"));
+
+    // A change of the length is for the next ones, and a mount that opens is open.
+    let short = srv.config.replace(
+        "preview = \"30s\"",
+        "preview = \"5s\"\npreview_every = \"1m\"",
+    );
+    srv.reload(&short).await;
+    let mut a = srv.get(4, "/t", "").await;
+    assert_eq!(denied(&a), Some("preview"));
+    let tail = short.find("[[mount]]\npath = \"/t\"").unwrap();
+    let end = short.find("fallback = \"/b\"").unwrap();
+    let mut open = short.clone();
+    open.replace_range(
+        tail..end + "fallback = \"/b\"".len(),
+        "[[mount]]\npath = \"/t\"\nsource_password_env = \"PW\"",
+    );
+    srv.reload(&open).await;
+    assert!(hears(&mut a, 8.0).await.0, "nobody has to go now");
+    assert_eq!(hear(&srv)[0], 2);
+}
+
+#[tokio::test]
+async fn a_relay_without_a_login_gets_no_preview() {
+    let platform = Platform::new();
+    let origin = start("preview-origin", "", &with_message(&platform, SHORT)).await;
+    for mount in ["/t", "/msg"] {
+        origin.source(mount).await;
+    }
+    let relay = format!(
+        "[[mount]]\npath = \"/r\"\n[mount.relay]\nurl = \"http://{}/t\"\n",
+        origin.addr
+    );
+    // Over plain HTTP from this machine, which is private.
+    let edge = start("preview-edge", "", &relay).await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(edge.mounts.stats("/r").unwrap().content_type.is_none());
+    let refused = "castomatrix_relay_failures_total{mount=\"/r\",reason=\"refused\"}";
+    assert!(edge.metric(refused).await > 0);
+}
+
+#[tokio::test]
+async fn the_message_can_be_a_relay_on_demand() {
+    let platform = Platform::new();
+    let origin = start("message-origin", "", MOUNTS).await;
+    origin.source("/open").await;
+    let more = format!(
+        "[mount.relay]\nurl = \"http://{}/open\"\non_demand = true",
+        origin.addr
+    );
+    let config = with_message(&platform, "").replace(MSG, &more).replace(
+        "path = \"/msg\"\nsource_password_env = \"PW\"",
+        "path = \"/msg\"",
+    );
+    let srv = start("message-edge", "", &config).await;
+    let mut a = srv.get(1, "/t", "").await;
+    assert_eq!((a.status(), denied(&a)), (200, Some("login")));
+    assert!(hears(&mut a, 0.5).await.1 > 417);
+}

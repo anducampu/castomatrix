@@ -407,15 +407,20 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
                     "{o} → {nn} (read now; an environment variable's new value needs a restart, server.secrets_file is read on every reload)"
                 ),
                 "max_streams" | "on_limit" | "user_group" | "enforce_expiry" | "on_denied"
-                | "on_too_many" => {
+                | "on_too_many" | "preview_every" => {
                     format!("{o} → {nn} (new connections)")
                 }
+                "preview" if n.preview.is_none() => {
+                    format!("{o} → {nn} (listeners without a login are disconnected)")
+                }
+                "preview" => format!("{o} → {nn} (new connections)"),
                 "access" if n.is_private() => {
                     format!("{o} → {nn} (its listeners are disconnected and have to log in)")
                 }
                 _ => format!("{o} → {nn} (new connections and source sessions)"),
             };
-            let drops = key == "access" && n.is_private();
+            let ends = key == "access" || key == "preview" && n.preview.is_none();
+            let drops = ends && n.is_private();
             changes.push(Change {
                 what: format!("mount {}: {key}", m.path),
                 detail,

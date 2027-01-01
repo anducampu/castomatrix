@@ -118,7 +118,9 @@ impl Config {
                 && m.asks()
                     .is_none_or(|c| other.asks().is_some_and(|o| o.is_same_backend(c)))
         };
-        !other.is_private() || m.is_private() && users() && tokens() && keys() && callback()
+        let previews = || m.preview.is_none() || other.preview.is_some();
+        !other.is_private()
+            || m.is_private() && previews() && users() && tokens() && keys() && callback()
     }
 
     pub(super) fn validate_access(&self) -> Result<(), ConfigError> {
@@ -213,7 +215,7 @@ impl Config {
             if !self.all_may_hear(m, next) {
                 return Some(if m.is_private() {
                     format!(
-                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls; for a callback, the same url, format, allow_header and require_tls)",
+                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls; for a callback, the same url, format, allow_header and require_tls; for preview, a preview there too)",
                         next.path
                     )
                 } else {

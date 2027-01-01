@@ -134,6 +134,8 @@ pub struct Listener {
     pub user: Option<String>,
     /// The ID of the listen key it came with.
     pub listen_key: Option<String>,
+    /// Without a login, for a limited time.
+    pub preview: bool,
     pub since: String,
     pub https: bool,
     /// Connected with this ID. The rest is about the newest of them.

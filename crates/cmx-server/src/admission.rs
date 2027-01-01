@@ -31,6 +31,7 @@ use crate::keyed::Keyed;
 use crate::logins::{Login, Secret};
 use crate::metrics::AuthKind;
 use crate::mounts::MountRuntime;
+use crate::preview::Preview;
 use crate::response;
 use crate::streams::{Counted, Who};
 
@@ -44,9 +45,18 @@ pub(crate) enum User {
     Key(Keyed),
     /// Whoever the station's backend let in.
     Asked(Consent),
+    /// Nobody knows who: for a minute or so.
+    Preview(Preview),
 }
 
 impl User {
+    pub(crate) fn preview(&self) -> Option<&Preview> {
+        match self {
+            Self::Preview(p) => Some(p),
+            _ => None,
+        }
+    }
+
     /// The name of a user with a password, or what the platform calls them (`sub`).
     pub(crate) fn name(&self) -> Option<&str> {
         match self {
@@ -54,13 +64,14 @@ impl User {
             Self::Token(t) => t.subject(),
             Self::Key(k) => k.key().sub.as_deref(),
             Self::Asked(c) => c.sub(),
+            Self::Preview(_) => None,
         }
     }
 
     /// The ID of the listen key they came with.
     pub(crate) fn listen_key(&self) -> Option<&str> {
         match self {
-            Self::Named(_) | Self::Token(_) | Self::Asked(_) => None,
+            Self::Named(_) | Self::Token(_) | Self::Asked(_) | Self::Preview(_) => None,
             Self::Key(k) => Some(&k.key().id),
         }
     }
@@ -75,7 +86,8 @@ impl User {
                 t.session_ttl().into_iter().chain(left).min()
             }
             Self::Asked(c) => c.session_ttl(),
-            Self::Named(_) | Self::Key(_) => None,
+            // That of a preview runs from its first connection: `crate::preview`.
+            Self::Named(_) | Self::Key(_) | Self::Preview(_) => None,
         }
     }
 
@@ -87,6 +99,7 @@ impl User {
             Self::Named(u) => (Some(Who::Login(&u.name)), None, None),
             Self::Token(t) => (sub, t.max_streams(), None),
             Self::Key(k) => (sub, None, Some((k.key().id.as_str(), k.key().max_streams))),
+            Self::Preview(_) => return None,
             Self::Asked(c) if c.counts_itself() => return None,
             Self::Asked(c) => (sub, c.max_streams(), None),
         };
@@ -136,7 +149,7 @@ pub(crate) struct Users(HashMap<Box<str>, Arc<User>>);
 fn named(user: &Arc<User>) -> Option<&Named> {
     match &**user {
         User::Named(u) => Some(u),
-        User::Token(_) | User::Key(_) | User::Asked(_) => None,
+        User::Token(_) | User::Key(_) | User::Asked(_) | User::Preview(_) => None,
     }
 }
 
@@ -388,9 +401,46 @@ fn in_query(head: &RequestHead, name: &str) -> Option<Vec<u8>> {
     Some(found.1).filter(|v| !v.is_empty())
 }
 
-/// Decides about a request for `mount`. For the history, which is part of the API, an access token that may
-/// look at the mounts will do as well. `safe`: it came over HTTPS, or from this machine.
+/// Whether a request has nothing that somebody meant as a login. A cookie is none: the browser sends it by
+/// itself, and a bad one counts as no login ([`by_token`]).
+fn has_login(head: &RequestHead, config: &MountConfig) -> bool {
+    let query = cmx_icy::query::parse(head.query.as_deref().unwrap_or_default());
+    // For a backend anything can be one.
+    let login = |name: &str| {
+        name == "token" || name == "key" || config.takes(AuthMethod::Callback) && name != "session"
+    };
+    head.header("authorization").is_some() || query.iter().any(|(k, v)| login(k) && !v.is_empty())
+}
+
+/// Decides about a request for `mount`: [`log_in`], and if nobody tried to, perhaps a preview of the sound.
 pub(crate) async fn admit(
+    ctx: &Ctx,
+    mount: Arc<MountRuntime>,
+    head: &RequestHead,
+    peer: Peer,
+    channel: Channel,
+    safe: bool,
+) -> Result<Admitted, Denied> {
+    let asked_for = Arc::clone(&mount);
+    let denied = match log_in(ctx, mount, head, peer, channel, safe).await {
+        Err(Denied::Login) if channel == Channel::Audio => Denied::Login,
+        other => return other,
+    };
+    if has_login(head, &asked_for.config()) {
+        return Err(denied);
+    }
+    let player = head.header("user-agent");
+    let preview = Preview::of(ctx, &asked_for, peer, player).ok_or(denied)?;
+    tracing::debug!(mount = %asked_for.path, %peer, "listener without a login hears a preview");
+    Ok(Admitted {
+        mount: asked_for,
+        user: Some(Arc::new(User::Preview(preview))),
+    })
+}
+
+/// Who a request for `mount` comes from. For the history, which is part of the API, an access token that may
+/// look at the mounts will do as well. `safe`: it came over HTTPS, or from this machine.
+async fn log_in(
     ctx: &Ctx,
     mount: Arc<MountRuntime>,
     head: &RequestHead,

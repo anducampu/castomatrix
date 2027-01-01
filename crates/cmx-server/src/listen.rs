@@ -65,6 +65,8 @@ pub(crate) enum End {
     TimeUp,
     /// `max_streams`.
     Replaced,
+    /// `preview`, and `on_denied` can't go on on this connection.
+    PreviewOver,
 }
 
 impl End {
@@ -83,6 +85,7 @@ impl End {
             Self::Disconnected => "disconnected by an operator",
             Self::LoggedOut => "its login is not valid any more",
             Self::TimeUp => "its time is up (session_ttl, or its token has expired)",
+            Self::PreviewOver => "its preview is over",
             Self::Replaced => "its user started another stream (max_streams)",
         }
     }
@@ -371,11 +374,11 @@ where
         extra.insert(0, ("Castomatrix-Start-Time", start.as_str()));
     }
     extra.extend(hsts.as_deref().map(|v| ("Strict-Transport-Security", v)));
-    extra.extend(
-        instead
-            .as_ref()
-            .map(|i| (crate::denied::HEADER, i.why().as_str())),
-    );
+    let preview = user.as_ref().and_then(|u| u.preview());
+    let why = instead.as_ref().map(|i| i.why().as_str());
+    // A relay that forgot its login must not pass on the minute, and the message after it.
+    let why = why.or(preview.map(|_| "preview"));
+    extra.extend(why.map(|why| (crate::denied::HEADER, why)));
     let head_bytes = response::listener_head(
         version,
         &info.content_type,
@@ -387,16 +390,31 @@ where
         reply(&mut stream, head_bytes.as_bytes()).await;
         return Err(None);
     }
+    let mut limit = user.as_ref().and_then(|u| u.time_left(&config));
+    if let Some(p) = preview {
+        let times = config.preview();
+        let started = times.and_then(|(length, every)| ctx.previews.start(p, length, every));
+        let Some((left, new)) = started else {
+            let r = crate::admission::Denied::Login.answer(&head, &config, false, https);
+            drop((slot, reader));
+            let back = (stream, peer, head, hsts, https, ctx);
+            return Err(play_instead(back, &mount, Why::Login, r).await);
+        };
+        let begun = &mount.metrics().previews;
+        begun.fetch_add(u64::from(new), Ordering::Relaxed);
+        limit = Some(left);
+    }
     let joined = Joined {
         start_ms: on_requested.then_some(start_ms),
         address: peer.address(),
         player: head.header_str("user-agent"),
         user: user.as_ref().and_then(|u| u.name()),
         listen_key: user.as_ref().and_then(|u| u.listen_key()),
-        limit: user.as_ref().and_then(|u| u.time_left(&config)),
+        limit,
         client: user.as_ref().and_then(|u| u.client()),
         counted: user.as_ref().and_then(|u| u.counted(&config)),
         https,
+        preview: preview.is_some(),
     };
     let Ok((guard, nudge)) = ctx.sessions.enter(&session, path, &joined) else {
         let r = too_many(&head, &mount, peer, user.as_deref());
@@ -534,7 +552,7 @@ async fn close<S: Wire>(l: &mut Playing<S>, end: End) {
     log_end(l, end);
     let wait = match end {
         // It may be one that takes nothing.
-        End::Disconnected | End::LoggedOut | End::TimeUp | End::Replaced => {
+        End::Disconnected | End::LoggedOut | End::TimeUp | End::Replaced | End::PreviewOver => {
             Duration::from_millis(300)
         }
         _ => Duration::from_secs(1),
@@ -547,6 +565,7 @@ fn told<S>(l: &Playing<S>) -> End {
     match l.session.over() {
         Some(Over::Time) => End::TimeUp,
         Some(Over::Replaced) => End::Replaced,
+        Some(Over::Preview) => End::PreviewOver,
         None => End::Disconnected,
     }
 }
@@ -680,7 +699,11 @@ where
                 // Where the playing mount is in the (possibly rebuilt) chain, if still in it.
                 let mut at = chain.iter().position(|m| Arc::ptr_eq(m, &l.playing_mount));
                 // Not earlier: kept across a wait, this would be memory for every listener.
-                if relocate(l) {
+                let moved = match relocate(l) {
+                    Ok(moved) => moved,
+                    Err(end) => return end.into(),
+                };
+                if moved {
                     chain = l.ctx.mounts.chain(&l.mount.path);
                     // The first that is live, not the fallback it may hear. If it hears that one
                     // already, it goes on where it is.
@@ -854,42 +877,77 @@ fn on_the_wire<'a>(
     wire
 }
 
+/// Whether the listener can go on with the mount `to` on this connection, and may. If there is room is seen
+/// when it takes a place.
+fn can_go<S>(l: &Playing<S>, to: &MountRuntime, https: bool) -> bool {
+    let config = to.config();
+    let preview = l.user.as_ref().is_some_and(|u| u.preview().is_some());
+    crate::transport::admits(&config.settings, l.peer.address())
+        && crate::transport::carries(&config, https)
+        && !(preview && config.is_private())
+        && to.admits(l.user.as_ref()).is_some()
+        && pick(&l.ctx.mounts.chain(&to.path), None, true)
+            .is_some_and(|(_, next)| can_continue(&l.playing, &next))
+}
+
 /// Makes the listener one of another mount, if it was asked to go there and can: that one sends what
-/// this connection can go on with, has room, and is for this client. Else it stays where it is.
-fn relocate<S>(l: &mut Playing<S>) -> bool {
+/// this connection can go on with, has room, and is for this client. Else it stays where it is. After a
+/// preview it goes to the `on_denied` mount like that, or has to leave.
+fn relocate<S>(l: &mut Playing<S>) -> Result<bool, End> {
+    if l.session.preview_is_over() && l.user.is_some() {
+        return after_preview(l).map(|()| true);
+    }
+    if l.session.preview_is_over() {
+        // A reload has made the mount public, and it is a listener like any other.
+        l.session.after_preview(None);
+    }
     let Some((to, https)) = l.session.destination() else {
-        return false;
+        return Ok(false);
     };
-    let old = Arc::clone(&l.mount);
-    let to = l.ctx.mounts.get(&to).filter(|to| {
-        let config = to.config();
-        crate::transport::admits(&config.settings, l.peer.address())
-            && crate::transport::carries(&config, https)
-            && to.admits(l.user.as_ref()).is_some()
-            && pick(&l.ctx.mounts.chain(&to.path), None, true)
-                .is_some_and(|(_, next)| can_continue(&l.playing, &next))
-            && l.slot.go_to(to)
-    });
-    let Some(to) = to else {
+    let to = l.ctx.mounts.get(&to);
+    let Some(to) = to.filter(|to| can_go(l, to, https) && l.slot.go_to(to)) else {
         l.session.stays();
-        return false;
+        return Ok(false);
     };
     if !l.session.goes_to(&to.path) {
-        l.slot.go_back(&old);
-        return false;
+        l.slot.go_back(&l.mount);
+        return Ok(false);
     }
+    tracing::debug!(from = %l.mount.path, to = %to.path, peer = %l.peer, "listener moved by an operator");
+    settle(l, to);
+    Ok(true)
+}
+
+fn after_preview<S>(l: &mut Playing<S>) -> Result<(), End> {
+    let https = l.session.https();
+    let config = l.mount.config();
+    let to = config.denied_mount().and_then(|to| l.ctx.mounts.get(to));
+    let to = to
+        .filter(|to| can_go(l, to, https) && l.slot.go_to(to))
+        .ok_or(End::PreviewOver)?;
+    if !l.session.after_preview(Some(&to.path)) {
+        l.slot.go_back(&l.mount);
+        return Err(told(l));
+    }
+    let played = &l.mount.metrics().denied_played[Why::Login as usize];
+    played.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(from = %l.mount.path, to = %to.path, peer = %l.peer, "preview over, listener moved");
+    settle(l, to);
+    Ok(())
+}
+
+/// The listener has a place on the mount `to` and is one of its listeners from now on.
+fn settle<S>(l: &mut Playing<S>, to: Arc<MountRuntime>) {
     let config = to.config();
     l.fallback_override = config.settings.fallback_override;
     l.max_lag_skips = config.settings.max_lag_skips;
     l.chain_changed = to.chain_changed();
     // Once more: a reload may have come between looking and subscribing.
     l.chain_changed.mark_changed();
-    tracing::debug!(from = %old.path, to = %to.path, peer = %l.peer, "listener moved by an operator");
     if let Some(user) = to.admits(l.user.as_ref()) {
         l.user = user;
     }
     l.mount = to;
-    true
 }
 
 /// The mount of `chain` a listener should play: the first live one. With `fallback_override`
