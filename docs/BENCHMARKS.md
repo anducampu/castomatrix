@@ -68,7 +68,8 @@ encoders take over, the config is reloaded, and for some hours the network loses
 | 72 h, before v0.1 | No restart. Heap level at 6.9 MiB after 32 h; CPU 2.4%; 1 TB sent |
 | 24 h, v0.1.0 and v0.1.1 | Passed. Heap about 4.2 MiB; CPU 2.3–2.4% |
 | 48 h, listener threads (v0.2) | Passed with one exception: listeners that stall on purpose were cut 4 times while packets were lost, as in v0.1.1 |
-| 24 h, HTTPS (v0.2) | No restart, CPU 3.5%. **One limit missed:** the heap grew by 8.5 KiB an hour in the last six hours (limit 5), at 5.2 MiB. A longer run has to show whether it levels off |
+| 24 h, HTTPS (v0.2 preview) | No restart, CPU 3.5%. **One limit missed:** the heap rose too fast in the last six hours (limit 5 KiB an hour), at 5.2 MiB |
+| 72 h, HTTPS (the same build) | Passed. The heap levels off at about 5.4 MiB: 0.4 KiB an hour in the last 24 hours; CPU 3.6%; 1.5 TB sent |
 
 ## Run them yourself
 
