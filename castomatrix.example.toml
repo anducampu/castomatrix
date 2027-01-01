@@ -185,7 +185,8 @@ cors_origins = []
 # auth = ["token"]                 # or ["token", "basic"]
 
 # A private mount for radios and other devices that keep one address for years: each gets a listen key of its own,
-# https://stream.example.com/members?key=cmxk_... The keys are in the state file (server.state_dir).
+# https://stream.example.com/members?key=cmxk_... The keys are in the state file (server.state_dir). Make one with:
+# castomatrix listen-key create --name "Kitchen radio" --mount /members
 # [[mount]]
 # path = "/members"
 # source_password_env = "CMX_SOURCE_MEMBERS"

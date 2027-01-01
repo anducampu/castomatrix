@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """Who copes with the login of a private mount (docs/COMPATIBILITY.md): players and browsers get the user name and password in the
-URL, or as a page would send them, over HTTPS. And who copes with signed links and the cookie for web players. Takes one to two minutes, most of it until the browsers run. What isn't installed is left out.
+URL, or as a page would send them, over HTTPS. Who copes with signed links and the cookie for web players. And who with listen keys: in the address and as the
+password, over HTTPS and over plain HTTP. Takes one to two minutes, most of it until the browsers run. What isn't installed is left out.
 
     scripts/compat-private.py [castomatrix binary, target/release/castomatrix] [first port, 8700]
 
 Uses ffmpeg, curl, openssl, and if there: mpv, VLC, Firefox and Chromium (geckodriver, chromedriver). Everything listens on
-127.0.0.1, with a certificate of a test authority made for this run. No sound is played. KEEP=1 keeps the logs.
+127.0.0.1 or ::1, with a certificate of a test authority made for this run. No sound is played. KEEP=1 keeps the logs.
 """
-import concurrent.futures, http.server, json, os, pathlib, re, shutil, ssl, subprocess, sys, tempfile, threading, time, urllib.request
+import concurrent.futures, http.server, json, os, pathlib, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.request
 
 BINARY = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/release/castomatrix").resolve()
 FIRST = int(sys.argv[2]) if len(sys.argv) > 2 else 8700
-TLS, SOURCES, PAGE, GECKO, CHROME, GECKO_WS = (FIRST + i for i in range(6))
+TLS, SOURCES, PAGE, GECKO, CHROME, GECKO_WS, PLAIN, PLAIN_PAGE = (FIRST + i for i in range(8))
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="compat-private-"))
 SECS = 15
 PW, SOURCE_PW = os.urandom(12).hex(), os.urandom(12).hex()
 T = f"https://localhost:{TLS}/t"  # takes tokens
 LINK = FORGED = None
+# Leads to this machine, but isn't one of its own names: what comes over plain HTTP counts as coming from elsewhere.
+FAR = "radio.localhost"
+KEYS = {}
+CALLED = {}
 OPEN, LOGIN, WRONG = f"https://localhost:{TLS}/p", f"https://ana:{PW}@localhost:{TLS}/p", f"https://ana:wrong@localhost:{TLS}/p"
 running, failed, lock = [], [], threading.Lock()
 
@@ -63,7 +68,11 @@ def start():
     castomatrix("keygen", "other.pem")
     ID = re.search('id = "(.*)"', public)[1]
     LINK, FORGED = (T + "?token=" + castomatrix("token", "issue", "--key", k, "--key-id", ID, "--audience", "test", "--mounts", "/t", "--sub", "u123") for k in ("good.pem", "other.pem"))
-    (WORK / "cmx.toml").write_text(f'''[limits]
+    (WORK / "state").mkdir(mode=0o700)
+    (WORK / "cmx.toml").write_text(f'''[server]
+state_dir = "{WORK}/state"
+control_socket = "{WORK}/control.sock"
+[limits]
 auth_max_failures = 0
 [[listen]]
 address = "127.0.0.1:{TLS}"
@@ -72,6 +81,12 @@ tls = "on"
 [[listen]]
 address = "127.0.0.1:{SOURCES}"
 roles = ["sources"]
+[[listen]]
+address = "127.0.0.1:{PLAIN}"
+roles = ["listeners"]
+[[listen]]
+address = "[::1]:{PLAIN}"
+roles = ["listeners"]
 [[tls.certificate]]
 cert = "{WORK}/cert.pem"
 key = "{WORK}/key.pem"
@@ -89,16 +104,38 @@ source_password_env = "CMX_TEST"
 access = "private"
 auth = ["token"]
 cors_origins = ["https://localhost:{PAGE}", "https://127.0.0.1:{PAGE}"]
+[[mount]]
+path = "/k"
+source_password_env = "CMX_TEST"
+access = "private"
+auth = ["key"]
+cors_origins = ["https://localhost:{PAGE}"]
+[[mount]]
+path = "/old"
+source_password_env = "CMX_TEST"
+access = "private"
+auth = ["key"]
+require_tls = false
+cors_origins = ["http://{FAR}:{PLAIN_PAGE}"]
 [listener_tokens]
 audience = "test"
 {public}
 ''')
     spawn([BINARY, "run", "--config", WORK / "cmx.toml"], "server.log", env={**os.environ, "CMX_TEST": SOURCE_PW, "CMX_ANA": PW})
+    assert until((WORK / "control.sock").exists), "the server didn't start"
     time.sleep(1)
-    for mount in "pt":
+    key = castomatrix("listen-key", "create", "--socket", WORK / "control.sock", "--name", "Radio", "--sub", "u123", "--mount", "/k", "--mount", "/old", "--expires", "1d")
+    bad = key[:-32] + "0" * 32
+    tls, plain = f"localhost:{TLS}", f"{FAR}:{PLAIN}"
+    KEYS.update({"text": key, "https": f"https://{tls}/k?key={key}", "password": f"https://radio:{key}@{tls}/k", "wrong": f"https://{tls}/k?key={bad}",
+                 "http": f"http://{plain}/old?key={key}", "http password": f"http://radio:{key}@{plain}/old", "http refused": f"http://{plain}/k?key={key}"})
+    CALLED.update({LOGIN: "in the URL", WRONG: "a wrong one", LINK: "a signed link", FORGED: "a forged one", KEYS["https"]: "a listen key", KEYS["password"]: "a listen key as the password",
+                   KEYS["wrong"]: "a wrong listen key", KEYS["http"]: "a listen key, plain HTTP", KEYS["http password"]: "a listen key as the password, plain HTTP",
+                   KEYS["http refused"]: "a listen key, plain HTTP, not allowed"})
+    for mount in ("p", "t", "k", "old"):
         spawn(["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-c:a", "libmp3lame", "-b:a", "128k", "-metadata", "title=Secret Song",
                "-content_type", "audio/mpeg", "-f", "mp3", f"icecast://source:{SOURCE_PW}@localhost:{SOURCES}/{mount}"], f"source-{mount}.log")
-    for url in (LOGIN, LINK):
+    for url in (LOGIN, LINK, KEYS["https"], KEYS["http"]):
         assert until(lambda: curl("-m", 3, url)[1] > 20000, 20), "not on air"
 
 
@@ -109,18 +146,19 @@ def curl(*args):
 
 
 def by_curl():
-    for what, url, want in (("no login", OPEN, "401"), ("a wrong one", WRONG, "401"), ("in the URL", LOGIN, "200"), ("a signed link", LINK, "200"), ("a forged one", FORGED, "401")):
-        code, size = curl("-m", 4, url)
+    for what, url, want in (("no login", OPEN, "401"), ("a wrong one", WRONG, "401"), ("in the URL", LOGIN, "200"), ("a signed link", LINK, "200"), ("a forged one", FORGED, "401"),
+                            *((CALLED[KEYS[k]], KEYS[k], want) for k, want in (("https", "200"), ("password", "200"), ("wrong", "401"), ("http", "200"), ("http password", "200"), ("http refused", "403")))):
+        code, size = curl("-m", 2, url)
         row(code == want, "curl", what, code, f"{size} bytes")
 
 
 def called(url):
-    return {LOGIN: "in the URL", WRONG: "a wrong one", LINK: "a signed link", FORGED: "a forged one"}[url]
+    return CALLED[url]
 
 
 def by_ffmpeg(url, want):
-    p = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-stats", "-tls_verify", "1", "-ca_file", WORK / "ca.pem", "-i", url, "-t", "8", "-f", "null", "-"], capture_output=True, text=True, timeout=60)
-    row((p.returncode == 0) == want, "ffmpeg", called(url), "plays" if p.returncode == 0 else "401" if "401" in p.stderr else p.stderr[-80:])
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-stats", *(["-tls_verify", "1", "-ca_file", WORK / "ca.pem"] if url.startswith("https") else []), "-i", url, "-t", "8", "-f", "null", "-"], capture_output=True, text=True, timeout=60)
+    row((p.returncode == 0) == want, "ffmpeg", called(url), "plays" if p.returncode == 0 else next((c for c in ("401", "403") if c in p.stderr), p.stderr[-80:]))
 
 
 def by_mpv(url, want):
@@ -144,13 +182,14 @@ def by_vlc(url, want):
         p.terminate()
     text = (WORK / out).read_text(errors="replace")
     plays = "Stream buffering done" in text
-    row(plays == want, "VLC", called(url), "plays" if plays else "doesn't play")
+    # Over plain HTTP it opens the stream once more, as "icyx://", and leaves the login out.
+    row(None if url == KEYS["http password"] and not plays else plays == want, "VLC", called(url), "plays" if plays else "doesn't play")
 
 
 # What a page can do: a player with the login in its address; fetch with a header; and, once the browser knows the login, a player
 # and an event stream that use it.
 SCRIPT = """
-const [open, login, pw, t, link] = %s, out = window.out = {};
+const [open, login, pw, t, link, keyed, keyLogin, oldRadio] = %s, out = window.out = {};
 window.keep = [];
 window.play = (name, src, credentials) => {
   const a = new Audio(), o = out[name] = {played: 0, error: null};
@@ -176,7 +215,12 @@ window.elsewhere = () => {
   play('signed link on another site, audio', link, false); events('signed link on another site, event stream', titles, false);
   session().catch(e => { out['the cookie is given'] = {error: String(e)}; });
 };
+window.plain = () => {
+  play('listen key over plain HTTP, audio', oldRadio, false); events('listen key over plain HTTP, event stream', oldRadio.replace('/old?', '/old/metadata?'), false);
+};
 window.early = () => {
+  play('listen key, audio', keyed, false); events('listen key, event stream', keyed.replace('/k?', '/k/metadata?'), false);
+  play('audio, listen key as the password in the address', keyLogin, false);
   play('signed link, audio', link, false); events('signed link, event stream', titles, false);
   play('audio, login in the address', login, false);
   fetch(open + '/metadata.json', header).then(r => r.json()).then(j => { out['fetch with a header, titles'] = {ok: j.title === 'Secret Song'}; }, e => { out['fetch with a header, titles'] = {error: String(e)}; });
@@ -189,7 +233,7 @@ window.late = () => { play('audio, after a login', open, false); play('audio wit
 
 class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = ("<!doctype html><meta charset=utf-8><title>t</title><script>" + SCRIPT % json.dumps([OPEN, LOGIN, PW, T, LINK]) + "</script>").encode()
+        body = ("<!doctype html><meta charset=utf-8><title>t</title><script>" + SCRIPT % json.dumps([OPEN, LOGIN, PW, T, LINK, KEYS["https"], KEYS["password"], KEYS["http"]]) + "</script>").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
@@ -201,6 +245,10 @@ class Page(http.server.BaseHTTPRequestHandler):
 
 
 def page_server():
+    class V6(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+    for plain in (http.server.ThreadingHTTPServer(("127.0.0.1", PLAIN_PAGE), Page), V6(("::1", PLAIN_PAGE), Page)):
+        threading.Thread(target=plain.serve_forever, daemon=True).start()
     s = http.server.ThreadingHTTPServer(("127.0.0.1", PAGE), Page)
     c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     c.load_cert_chain(WORK / "cert.pem", WORK / "key.pem")
@@ -215,7 +263,7 @@ def works(o):
 def must(what, page):
     """How browsers treat logins, and cookies for another site, is theirs to decide, and sound has no CORS headers, on public mounts either:
     written down, not judged. What a listed page may read has to work, and so do signed links."""
-    return any(w in what for w in ("titles", "event", "signed", "cookie")) and not ("cookie" in what and page == "elsewhere")
+    return any(w in what for w in ("titles", "event", "signed", "cookie", "listen key")) and "as the password" not in what and not ("cookie" in what and page == "elsewhere")
 
 
 def browser(name, driver, port, options):
@@ -231,12 +279,13 @@ def browser(name, driver, port, options):
     run = lambda script: call("POST", path + "/execute/sync", {"script": script, "args": []})
     found = {}
     try:
-        for what in ("elsewhere", "early", "late"):
+        for what in ("elsewhere", "plain", "early", "late"):
             if what == "late":
                 # As if the login had been typed into the browser's own question.
                 call("POST", path + "/url", {"url": LOGIN + "/metadata.json"})
                 row("Secret Song" in call("GET", path + "/source"), f"{name} {version}", "opened with the login in the address bar")
-            call("POST", path + "/url", {"url": f"https://{'127.0.0.1' if what == 'elsewhere' else 'localhost'}:{PAGE}/"})
+            page = {"elsewhere": f"https://127.0.0.1:{PAGE}/", "plain": f"http://{FAR}:{PLAIN_PAGE}/"}.get(what, f"https://localhost:{PAGE}/")
+            call("POST", path + "/url", {"url": page})
             run(f"window.{what}()")
             # What may fail gets 6 s. A browser that has just started can take longer for its first sound.
             time.sleep(6)
@@ -252,7 +301,7 @@ def browser(name, driver, port, options):
 try:
     start()
     page_server()
-    tries = [(LOGIN, True), (WRONG, False), (LINK, True), (FORGED, False)]
+    tries = [(LOGIN, True), (WRONG, False), (LINK, True), (FORGED, False), *((KEYS[k], k != "wrong") for k in ("https", "password", "wrong", "http", "http password"))]
     jobs = [by_curl] + [lambda a=a: by_ffmpeg(*a) for a in tries]
     for tool, play in (("mpv", by_mpv), ("cvlc", by_vlc)):
         if shutil.which(tool):
@@ -267,7 +316,7 @@ try:
                 row(False, "error", repr(e))
     log = (WORK / "server.log").read_text()
     signature = LINK.rsplit(".", 1)[1]
-    row(not any(x in log for x in (PW, SOURCE_PW, signature)), "server", "no password or token in its log")
+    row(not any(x in log for x in (PW, SOURCE_PW, signature, KEYS["text"][-32:])), "server", "no password, token or key in its log")
 finally:
     for p in reversed(running):
         if p.poll() is None:

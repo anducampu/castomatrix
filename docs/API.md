@@ -18,6 +18,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | --- | --- |
 | `viewer` | see the server and its mounts |
 | `operator` | that, and on its mounts: see the source and the listeners, end them, set titles |
+| `keys` | manage the listen keys of its mounts, nothing else |
 | `admin` | everything, on every mount: also certificates, tokens and reloads |
 
 - **HTTPS only.** Over plain HTTP the answer is `403 https_required`, and that token should be revoked if it was a real one: it
@@ -50,6 +51,8 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | `GET /certificates` | names, expiry, what is wrong with the files | `admin` |
 | `GET /audit` | who was on air, who changed what, refused logins | `admin` |
 | `GET`, `POST /tokens`; `PATCH`, `DELETE /tokens/{id}` | lists, makes, changes and revokes tokens | `admin` |
+| `GET`, `POST /listen-keys` | lists and makes [listen keys](#listen-keys) | `keys` or `admin` |
+| `GET`, `PATCH`, `DELETE /listen-keys/{id}` | shows, changes or renews, and revokes one | `keys` or `admin` |
 | `POST /reload` | reads the config file again | `admin` |
 
 Mounts and settings are made in the config file only. The API shows them, and reloads the file.
@@ -97,8 +100,8 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/mounts/live/metada
 ```console
 $ curl -H "$AUTH" "https://stream.example.com/api/v1/mounts/live/listeners?limit=2"
 {"mount":"/live","total":412,"listeners":[
-  {"id":"00c1…","address":"192.0.2.7","player":"VLC/3.0.20 LibVLC/3.0.20","user":null,"since":"2026-12-30T09:12:44Z","https":true,"connections":1},
-  {"id":"01f4…","address":"2001:db8::7","player":null,"user":null,"since":"2026-12-30T08:01:02Z","https":false,"connections":1}],
+  {"id":"00c1…","address":"192.0.2.7","player":"VLC/3.0.20 LibVLC/3.0.20","user":null,"listen_key":null,"since":"2026-12-30T09:12:44Z","https":true,"connections":1},
+  {"id":"01f4…","address":"2001:db8::7","player":null,"user":"u123","listen_key":"7KQ2M9XA","since":"2026-12-30T08:01:02Z","https":false,"connections":1}],
  "next":"01f4…"}
 $ curl -H "$AUTH" "https://stream.example.com/api/v1/mounts/live/listeners?limit=2&after=01f4…"
 $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listeners/00c1…
@@ -110,9 +113,35 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listeners/00c1…
   every mount that your token is for. The answer names those mounts.
 - **Addresses are personal data.** Only `operator` and `admin` see them, and the server's log has who asked for a list, not what
   was in it. Nothing is kept: the list is of those connected now.
-- **`user`** is who logged in, on a private mount: the user name, or the `sub` of a signed token.
+- **`user`** is who logged in, on a private mount: the user name, or the `sub` of a signed token or a listen key. `listen_key` is the ID of that key.
 - **Player names** are what players say about themselves, cut to 128 characters. The server keeps up to 4,096 different ones; the
   rest show as `other`.
+
+## Listen keys
+
+Permanent logins for radios and apps, one for each device ([DEPLOY.md](DEPLOY.md#private-mounts-listen-keys-for-radios-and-apps)). For your website make a token with the role `keys`,
+which is good for nothing else:
+
+```console
+$ sudo castomatrix token create --name "Website" --role keys --mount "/premium/*"
+$ curl -H "$AUTH" -H 'Content-Type: application/json' https://stream.example.com/api/v1/listen-keys \
+    -d '{"name":"Kitchen radio","sub":"u123","mounts":["/premium/*"],"expires_in":31536000}'
+{"id":"7KQ2M9XA","name":"Kitchen radio","sub":"u123","mounts":["/premium/*"],"created":"2027-01-04T10:00:00Z",
+ "expires":"2028-01-04T10:00:00Z","expired":false,"last_used":null,"key":"cmxk_7KQ2M9XA_…"}
+$ curl -H "$AUTH" "https://stream.example.com/api/v1/listen-keys?sub=u123"
+$ curl -H "$AUTH" -H 'Content-Type: application/json' -X PATCH -d '{"expires_in":31536000}' \
+    https://stream.example.com/api/v1/listen-keys/7KQ2M9XA
+$ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listen-keys/7KQ2M9XA
+{"id":"7KQ2M9XA","disconnected":1}
+```
+
+- **`key` is in that one answer only.** The server keeps a hash. Show the user the finished address, `https://stream.example.com/premium/live?key=cmxk_…`.
+- **Renewing:** `PATCH` with `expires_in`, in seconds from now, or `null` for never. The key stays the same, so the device needs no new address. `name` and `mounts` can be changed too, `sub` can't.
+- **`disconnected`** says how many connections ended, sound and titles: all of the key's with `DELETE`, and with `PATCH` those on mounts that it no longer opens.
+- **Pages:** the oldest first, 100 at a time, at most 1000. While `next` isn't `null` there are more: send it as `after`, with the same `sub`.
+- **Only your own.** A `keys` token sees, makes and changes only keys whose mounts are all its own. Any other ID is `404 unknown_listen_key`.
+- **`sub` and `name`** are kept as you send them: an ID and a device, please, no names or e-mail addresses.
+- **Who made or revoked a key** is in the audit log, with the key's ID.
 
 ## Ending a source
 
@@ -131,7 +160,7 @@ $ curl -H "$AUTH" "https://stream.example.com/api/v1/audit?mount=/live&since=202
  "next":"2027-01-04_52113","unreadable":0}
 ```
 
-- **Newest first.** `since` and `until` take a day or a time in UTC (`2027-01-04T19:58:02Z`). `mount`, `token` (an ID) and `event` narrow it down.
+- **Newest first.** `since` and `until` take a day or a time in UTC (`2027-01-04T19:58:02Z`). `mount`, `token` (the ID of a token or a listen key) and `event` narrow it down.
 - **Pages:** 100 at a time, at most 1000. While `next` isn't `null` there may be more: send it as `cursor`, with the other parameters as before. A page can have fewer events than
   `limit`, or none, and still a `next`: the server stops looking after two seconds.
 - **Every event and field** is in [`schema/audit-v1.json`](schema/audit-v1.json). There will be more, so ignore those you don't know.

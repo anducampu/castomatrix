@@ -298,7 +298,7 @@ The defaults are safe. An operator has to opt out of security, never opt in.
 
 **Identity and access**
 
-- **Roles (RBAC):** `admin` (everything), `operator` (see and end sources and listeners, set titles), `source` (publish to named mounts and set their titles), `metadata` (only set the titles of named mounts), `viewer` (read stats). A role is bound to a user or to an API token.
+- **Roles (RBAC):** `admin` (everything), `operator` (see and end sources and listeners, set titles), `source` (publish to named mounts and set their titles), `metadata` (only set the titles of named mounts), `viewer` (read stats), `keys` (manage the listen keys of its own mounts, and nothing else: for a platform's website; of other mounts' keys it learns nothing, not even that they exist). A role is bound to a user or to an API token.
 - **Per-mount, per-DJ source tokens.** Each can be revoked and given an expiry. One leaked token no longer exposes every mount. Revoking one ends its source at once; an expired one starts nothing new, but a show on air goes on. Each has a priority for takeovers, which can be changed at any time.
 - **Form:** `cmxt_<ID>_<secret>`, 160 random bits, stored as SHA-256 (there is nothing to guess, so no slow hash). The ID is public and appears in logs.
 - **Control socket.** `castomatrix token` manages them on the server's own machine, through a Unix socket that answers only root and the server's user. So there is no default admin password.
@@ -348,7 +348,7 @@ A private mount lists one or more methods, tried in order (`auth = ["token", "ke
 | Method | Best for | How it works | Release |
 | --- | --- | --- | --- |
 | `token`: signed listener tokens | Web and app platforms, per-user premium access | The platform's backend signs a short JWT with its **private** Ed25519 key. Castomatrix holds only the **public** key, so a leaked server config can't mint tokens. No call to the platform per listener; it scales and works on edges | v0.3 |
-| `key`: personal listen keys | Devices that need a permanent URL (hardware radios, smart speakers, car and podcast apps) | A random 256-bit key (`cmxk_…`) per user and device, created through the API, stored only as a SHA-256 hash, revocable at any time | v0.3 |
+| `key`: personal listen keys | Devices that need a permanent URL (hardware radios, smart speakers, car and podcast apps) | A random key (`cmxk_…`) per user and device, created through the API or on the server, stored only as a SHA-256 hash, revocable at any time. See "Personal listen keys" | v0.3 |
 | `callback`: auth backend | Platforms that want to decide every connection themselves | Castomatrix POSTs `{mount, credential, ip, user_agent, session}` to the platform. The answer is allow or deny, plus `sub`, limits and how long to cache the decision. The Icecast `listener_add`/`listener_remove` form format is also supported | v0.3 |
 | `basic`: user and password | Small private streams (staff, family, studio monitor) | HTTP Basic against Argon2id hashes in the secrets file | v0.3 |
 | `mtls`: client certificates | Business-to-business feeds, studio links, relays | The TLS client certificate is checked against a CA and the allowed subjects | v0.4 |
@@ -385,6 +385,15 @@ The token is a JWT, because every language has a library for it. Its pitfalls ar
 
 Typical flow: the user logs in on the platform → the platform's backend signs a token → the player opens `https://stream.example.com/premium?token=…`.
 
+### Personal listen keys
+
+- **Form:** `cmxk_<ID>_<secret>`, 46 characters, 160 random bits, like access tokens: people type these into radios, and 160 bits can't be guessed either. The ID is public and appears in logs.
+- **What a key has:** a name (the device), `sub` (the same opaque user ID as in signed tokens), the mounts it opens (paths, or `/premium/*`), and optionally an expiry. At most 100,000 per server.
+- **Where it goes:** `?key=` in the address, `Authorization: Bearer`, or the password of a login with any user name, for players and relays that have only those fields. Not a cookie: web players have signed tokens.
+- **Checked at connect,** in memory. An expired key starts nothing new, and who listens goes on. Revoking a key, or taking a mount away from it, disconnects at once whoever it no longer lets in, sound and titles.
+- **Renewing keeps the key,** so a device keeps its address.
+- **If the state file can't be used,** keys are answered `503`, never let in.
+
 ### Features for monetised streams
 
 - **Concurrent-stream limits per user** (`max_streams`, default per mount) stop account sharing. When a user goes over the limit, the policy is `reject_new` or `kick_oldest` (the user's newest device wins, which is friendlier).
@@ -396,12 +405,12 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
 
 ### Security rules
 
-- **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Over plain HTTP the login is not even checked; only the machine itself may use it. Some legacy radios can't do modern TLS, so a mount can allow plain HTTP for `key` credentials only; the setting comes with them. `check-config` warns, and the docs recommend `max_streams = 1` and key rotation for such mounts.
+- **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Over plain HTTP the login is not even checked; only the machine itself may use it. Some legacy radios can't do modern TLS, so `require_tls = false` lets `key` credentials, and nothing else, in over plain HTTP. `check-config` warns, and the docs recommend a key for that one device and mount (later also `max_streams = 1`).
 - Private mounts are not on the status page or in the status JSON. CORS on them never allows `*`; what their channels send is `Cache-Control: no-store`.
-- A fallback lets nobody in: a public mount can't fall back to a private one, and a private one only to one that all its users may hear. For tokens, which aren't known beforehand, every key that may open the first has to be allowed to open the second. Nor does an operator's move.
+- A fallback lets nobody in: a public mount can't fall back to a private one, and a private one only to one that all its users may hear. For tokens, which aren't known beforehand, every key that may open the first has to be allowed to open the second. For listen keys the second mount has to take them too; whoever configures the fallback decides that both belong to the same offer. An operator's move lets nobody in either: a listen key has to name the other mount.
 - A reload ends the sessions of those who would not get in any more, and reports them as drops.
-- Credentials are never logged. Logs show only `sub`, `jti`, or a key ID (its hash prefix).
-- Failed credential checks count towards a per-IP lockout of the listeners' own, and hashes are checked in a queue of their own, so a radio with an old password can't lock out or hold up an encoder at the same address. Of signed tokens only possible forgeries count (unreadable, unknown key, wrong signature), not an old link. A deny response is the same whatever the reason (unknown key, expired token, wrong mount), so a refused client learns nothing.
+- Credentials are never logged. Logs show only `sub`, `jti`, or the public ID of a key.
+- Failed credential checks count towards a per-IP lockout of the listeners' own, and hashes are checked in a queue of their own, so a radio with an old password can't lock out or hold up an encoder at the same address. Of signed tokens only possible forgeries count (unreadable, unknown key, wrong signature), not an old link. A refused listen key of the right form never counts: a radio with a revoked key tries again all day and would lock out everybody behind its address, and there is nothing to guess. It is still in the metrics and the audit log. A deny response is the same whatever the reason (unknown key, expired token, wrong mount), so a refused client learns nothing.
 - The auth backend has a 2 s timeout and fails closed by default (`callback_fail = "deny" | "allow"`). Its answers are cached briefly, so a slow backend can't stall the server.
 - `Referer`/`Origin` checks are offered against hotlinking only. They are not treated as security.
 - Keys, revocations and session state live in a small embedded database (v0.3, see "Technology stack"), so they survive restarts. With edges (v0.5) the origin stays the authority for concurrent-stream counts.
@@ -634,6 +643,7 @@ Everything an operator does in the UI is also possible through the API and confi
   - The config file stays the only place where mounts and settings are made: the API shows mounts, and reloads the file.
   - Listener addresses are personal data: only operators and admins get them, and they are not in the log.
   - A reload through the API refuses to disconnect anybody unless told to (`allow_drops`), and can only show the changes (`dry_run`).
+  - `/listen-keys` makes, lists, changes and revokes listen keys, for `admin` and for `keys` tokens. Keys are shown once, when they are made.
   - `GET /audit` answers from the audit log, the newest first, with filters and pages.
   - How to use it: [`API.md`](API.md).
 - **Metrics:** Prometheus at `/metrics`, covering listeners per mount and rendition, relays, egress bytes, source bitrate and drops, buffer lag, slow-client skips, TLS handshakes, certificate expiry and auth failures. A Grafana dashboard ships in the repo.

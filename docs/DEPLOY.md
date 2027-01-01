@@ -153,6 +153,7 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 | `source` | publish to the named mounts and set their titles |
 | `metadata` | set the titles of the named mounts, nothing else: for playout software |
 | `viewer` | see the server and its mounts through the [REST API](API.md) |
+| `keys` | make, list, change and revoke [listen keys](#private-mounts-listen-keys-for-radios-and-apps) for the named mounts, nothing else: for your website. Here a mount can be `/premium/*` |
 | `operator` | that, and on the named mounts: see and end the source and listeners, set titles |
 | `admin` | everything, on every mount, also publish |
 
@@ -161,13 +162,14 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 - **Refused tokens** count towards the lockout, like wrong passwords. An encoder that keeps trying with an expired or
   revoked token locks its address out for a while, so change it there too.
 - **A mount without a password** takes sources with a token.
-- **Where they are:** in `/var/lib/castomatrix/state.redb` (`state_dir`), only as hashes. If that file can't be used, the
+- **Where they are:** in `/var/lib/castomatrix/state.redb` (`state_dir`), with the listen keys, only as hashes. If that file can't be used, the
   server stays on air with the passwords, answers tokens with `503`, and `/readyz` fails; the journal says why. Solve
   it, then reload.
 - **Backup:** `sudo castomatrix token backup /root/castomatrix-tokens.redb` writes a copy while the server runs. To use one, stop
   the server and put it in place of `state.redb`, with the same owner. Don't copy the file itself while the server runs: that copy may be
   damaged, and the server would refuse it. An upgrade that changes the file keeps a copy beside it
-  (`state.redb.v1`). An older version of the server refuses the changed file, and needs that copy.
+  (`state.redb.v1`, `state.redb.v2`). An older version of the server refuses the changed file, and needs that copy. What was made after the upgrade
+  isn't in it.
 - **The command** talks to the running server through `/run/castomatrix/control.sock` (`control_socket`), which answers
   only root and the service's own user. Two servers on one machine each need a `state_dir` and a `control_socket`.
 
@@ -188,9 +190,9 @@ TIME (UTC)           EVENT                MOUNT  BY                       ADDRES
 `--token`, `--event` and `--until` narrow it down, `--limit` shows more than 100 lines, `--json` is for programs. An `admin` token gets the same through the
 [REST API](API.md#audit-log).
 
-- **What is in it:** sources that connect, disconnect, replace another one or find the mount in use; relays that start or stop; tokens made, changed and revoked; copies of
+- **What is in it:** sources that connect, disconnect, replace another one or find the mount in use; relays that start or stop; tokens and listen keys made, changed and revoked; copies of
   the state file; sources and listeners that somebody ended; reloads with each changed setting; new certificates; the server's start and stop; refused logins and lockouts.
-- **What is not:** passwords, tokens (only their public ID and name), the user names sent with a login, listeners who come and go, and titles.
+- **What is not:** passwords, tokens and listen keys (only their public ID and name), the user names sent with a login, listeners who come and go, and titles.
 - **Counted, not listed one by one:** refused logins, in one line per address, mount and reason each minute, at most 100 a minute and 2,000 a day, and one for all the others; and uses of a token
   that change nothing, such as a dashboard's, in one line per token, address and kind each hour. An encoder that keeps trying while the mount is in use is one line at once, and a count each hour.
 - **Nobody can push out older lines** by making many: a source that connects more than 30 times in an hour is only counted for the rest of it, except for sessions of a minute or longer. The
@@ -277,7 +279,7 @@ Players ask for the login, or take it in the address: `https://ana:PASSWORD@stre
   users may hear: the same names with the same secrets.
 - **Web pages** from `cors_origins` can read the titles with the login (`fetch` with an `Authorization` header). The default there is `[]`, and
   `["*"]` is refused. Sound in a page plays only if the browser already has the login, or in Firefox from the address. For a web
-  player use signed links, below.
+  player use signed links, and for a radio a listen key, both below.
 - **To let listeners in by address instead,** without a login: `allow_cidrs`.
 
 ### Private mounts: signed links for your website or app
@@ -354,6 +356,55 @@ Clocks may differ by a minute.
   let the website sign with it, and remove the old one when its listeners may go.
 - **A fallback** to another private mount needs `"token"` there too, and every key that may open the first has to be allowed to open the second.
 - HTTPS, lists and refusals are as for logins, above.
+
+### Private mounts: listen keys for radios and apps
+
+(On `main`, for v0.3.) A radio in the kitchen keeps one address for years, so a link that ends after some minutes is no use to it. It gets a key of its own:
+a permanent login for one device, which can be revoked without touching the others.
+
+```toml
+[[mount]]
+path = "/premium/live"
+source_password_env = "CMX_SOURCE_PREMIUM"
+access = "private"
+auth = ["key"]                      # or ["token", "key"]: web players with links, radios with keys
+```
+
+```console
+$ sudo castomatrix listen-key create --name "Kitchen radio" --sub u123 --mount "/premium/*" --expires 52w
+cmxk_7KQ2M9XA_…
+$ sudo castomatrix listen-key list --sub u123
+ID        NAME           SUB   MOUNTS      EXPIRES     LAST USED
+7KQ2M9XA  Kitchen radio  u123  /premium/*  2027-12-31  never
+$ sudo castomatrix listen-key revoke 7KQ2M9XA
+7KQ2M9XA revoked; connections ended: 1
+```
+
+The radio's address is `https://stream.example.com/premium/live?key=cmxk_7KQ2M9XA_…`. Players and relays that have fields for a login take the key as the password, with any user name. Apps
+can send `Authorization: Bearer cmxk_…`.
+
+**From your website:** give it an access token that can manage listen keys for your mounts and nothing else, and use the [REST API](API.md#listen-keys):
+
+```sh
+sudo castomatrix token create --name "Website" --role keys --mount "/premium/*"
+```
+
+- **A key in an address is a password.** Whoever has the link can listen. Make one key for each device, so that you can revoke one alone.
+- **Revoked, or a mount taken away from it:** whoever listens with it is disconnected at once. The others play on.
+- **Renewing** a subscription changes only when the key expires (`PATCH` in the API), so the radio keeps its address.
+- **Expired:** the key starts nothing new. Who listens goes on until the player disconnects. To stop somebody now, revoke it.
+- **No personal data, please.** `--sub` is your own ID of the user, the same as in signed links, and `--name` says which device. Both are kept as you send them, and
+  the API and the log show them.
+- **Logs:** this server never writes a key into its log, only its ID. A proxy in front of it writes addresses, with the key, unless told otherwise.
+- **A refused key never locks an address out.** A radio with a revoked key tries again all day, and would lock out the whole household. It can't be guessed anyway. The
+  reason for a refusal is in the debug log and in the audit log; the radio gets the same `401` as everybody.
+- **Without a usable state file** keys are answered `503`: nobody gets in with one. Logins and signed links go on working.
+- **At most 100,000 keys** on one server. That many take about 50 MB of memory.
+- **A fallback** to another private mount needs `"key"` there too. An operator can move a listener only to a mount that its key names.
+
+**Radios that can't do HTTPS:** `require_tls = false` on the mount lets listen keys in over plain HTTP as well. Logins and signed links are still refused there. Anybody on the way
+can read such a key, so make one for that radio alone and for that mount alone. `check-config` warns about it. With `redirect_to_https = "browsers"` browsers go to HTTPS
+and radios play. VLC plays over plain HTTP with the key in the address, but not with the key as the password.
 
 ## 3. Sizing: from 1 vCPU to many cores
 
@@ -798,7 +849,7 @@ curl -s http://localhost:8000/status-json.xsl |
   you can, and never through a CDN.
 - `/metrics` bound to `127.0.0.1`.
 - Behind a proxy: `trusted_proxies`, so that the limits per address are about listeners (section 4).
-- Every mount is open to all listeners, unless it has `access = "private"` (listeners log in, over HTTPS) or `allow_cidrs`.
+- Every mount is open to all listeners, unless it has `access = "private"` (listeners log in, over HTTPS; with `require_tls = false`, listen keys also over plain HTTP) or `allow_cidrs`.
 - Relays with a login: `https://` only (section 10).
 - Wrong logins lock the client IP out: 5 within 10 minutes, by default (`[limits]`).
 - `systemd-analyze security castomatrix.service` shows what the hardened unit restricts.

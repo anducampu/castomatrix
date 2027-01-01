@@ -228,6 +228,19 @@ Signed links and the cookie (`docs/DEPLOY.md`, section 2), in the same run. A fo
 
 The last ✗ is meant to be: the cookie is `SameSite=Lax`, and browsers block cookies of other sites more and more.
 
+Listen keys (`docs/DEPLOY.md`, section 2), in the same run. A wrong key got `401` from every program. Plain HTTP is a mount with `require_tls = false`; without that, curl got `403`.
+
+| Program | `?key=`, HTTPS | `?key=`, plain HTTP | As the password (`https://radio:cmxk_…@…`) | The same, plain HTTP |
+| --- | --- | --- | --- | --- |
+| curl, ffmpeg 6.1, mpv 0.37 | ✓ | ✓ | ✓ | ✓ |
+| VLC 3.0.20 | ✓ | ✓ | ✓ | ✗ |
+| Castomatrix as a relay | – | – | – | ✓ (`cargo test`, on one machine) |
+| Chromium 159, Firefox 161: `<audio>` in a page | ✓ | ✓ | ✗ | – |
+| Chromium 159, Firefox 161: `EventSource` in a page | ✓ | ✓ | – | – |
+
+VLC's ✗: over plain HTTP it opens such a stream a second time, as `icyx://`, and leaves the login out. Put the key in the address there. The browsers' ✗: they don't send a login from the
+address of a sound by themselves, and this server doesn't make them ask for one where only keys are taken. No hardware radio was tried.
+
 ## Network
 
 | Path | Result |
