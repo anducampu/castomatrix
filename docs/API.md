@@ -127,7 +127,7 @@ $ sudo castomatrix token create --name "Website" --role keys --mount "/premium/*
 $ curl -H "$AUTH" -H 'Content-Type: application/json' https://stream.example.com/api/v1/listen-keys \
     -d '{"name":"Kitchen radio","sub":"u123","mounts":["/premium/*"],"expires_in":31536000}'
 {"id":"7KQ2M9XA","name":"Kitchen radio","sub":"u123","mounts":["/premium/*"],"created":"2027-01-04T10:00:00Z",
- "expires":"2028-01-04T10:00:00Z","expired":false,"last_used":null,"key":"cmxk_7KQ2M9XA_…"}
+ "expires":"2028-01-04T10:00:00Z","expired":false,"max_streams":null,"last_used":null,"key":"cmxk_7KQ2M9XA_…"}
 $ curl -H "$AUTH" "https://stream.example.com/api/v1/listen-keys?sub=u123"
 $ curl -H "$AUTH" -H 'Content-Type: application/json' -X PATCH -d '{"expires_in":31536000}' \
     https://stream.example.com/api/v1/listen-keys/7KQ2M9XA
@@ -137,6 +137,8 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listen-keys/7KQ2M9
 
 - **`key` is in that one answer only.** The server keeps a hash. Show the user the finished address, `https://stream.example.com/premium/live?key=cmxk_…`.
 - **Renewing:** `PATCH` with `expires_in`, in seconds from now, or `null` for never. The key stays the same, so the device needs no new address. `name` and `mounts` can be changed too, `sub` can't.
+- **`max_streams`**, when you make a key or with `PATCH`: how many streams may play with it at once, 1 to 1000; `null` for no limit of its own. What its user may play on all devices is a matter of the mount
+  ([DEPLOY.md](DEPLOY.md#private-mounts-limits-and-plans)). A new limit ends nobody: it counts when the next stream starts.
 - **`disconnected`** says how many connections ended, sound and titles: all of the key's with `DELETE`, and with `PATCH` those on mounts that it no longer opens.
 - **Pages:** the oldest first, 100 at a time, at most 1000. While `next` isn't `null` there are more: send it as `after`, with the same `sub`.
 - **Only your own.** A `keys` token sees, makes and changes only keys whose mounts are all its own. Any other ID is `404 unknown_listen_key`.

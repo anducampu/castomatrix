@@ -137,7 +137,9 @@ impl Streams {
                 Some((name, _)) => Arc::clone(name),
                 None => name.into(),
             };
-            let streams = self.by_name.entry(Arc::clone(&name)).or_default();
+            // Most play one, and an empty list makes room for four at first.
+            let one = || Vec::with_capacity(1);
+            let streams = self.by_name.entry(Arc::clone(&name)).or_insert_with(one);
             streams.push(Stream {
                 number,
                 mount,

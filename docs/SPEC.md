@@ -365,17 +365,17 @@ The token is a JWT, because every language has a library for it. Its pitfalls ar
   | `aud` (required) | Must match this server's `listener_tokens.audience`, so a token for another service or station is useless here |
   | `exp` (required) | Must be no more than `max_token_ttl` ahead (`max_ttl`, default 15 min, at most 7 days). Clocks may differ by a minute, here and for `nbf` |
   | `sub` | The platform's opaque user ID; Castomatrix never needs names or emails |
-  | `mounts` (required, until there are tiers) | A mount path, everything below one (`/premium/*`), or a list |
-  | `tier` | Maps to mounts in config, instead of listing mounts in the token |
-  | `max_streams` | Concurrent streams allowed for this `sub` |
+  | `mounts` (required without a `tier`) | A mount path, everything below one (`/premium/*`), or a list |
+  | `tier` | The platform's plan, which `[[tier]]` in the config maps to mounts. Besides `mounts`, or instead. An unknown one opens nothing |
+  | `max_streams` | Concurrent streams allowed for this `sub`, 1 to 1000. Refused without a `sub` |
   | `session_ttl` | Maximum listening time for this connection, in seconds. Its end is at most two seconds late |
   | `ip` / `cidr` | Optional binding to the listener's address |
   | `jti` | Token ID, for revocation |
 
-  A claim in this table that a version can't enforce refuses the token (now `tier`, `max_streams`). Others are ignored.
+  A claim in this table that can't be enforced refuses the token. Others are ignored.
 - **A key can be for some mounts only** (`mounts` in `[[listener_tokens.key]]`), so that two stations on one server can't sign for each other.
 
-- **Checked at connect.** Streams last hours, so a token only needs to be valid when the connection starts. A mount can set `enforce_expiry = true`: the server then ends the session at `exp` or `session_ttl`, for previews and pay-per-event access. Players reconnect with a fresh token.
+- **Checked at connect.** Streams last hours, so a token only needs to be valid when the connection starts. A mount can set `enforce_expiry = true`: the server then ends sound and titles at `exp` (plus the minute by which clocks may differ), for pay-per-event access. A listen key's expiry is enforced the same way, at the date it has then: one that was renewed plays on. `session_ttl` always ends the connection. Players reconnect with a fresh token.
 - **Where the token goes:**
   - `Authorization: Bearer` for apps.
   - `?token=` in the URL for `<audio>`, VLC and radios.
@@ -388,9 +388,9 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
 ### Personal listen keys
 
 - **Form:** `cmxk_<ID>_<secret>`, 46 characters, 160 random bits, like access tokens: people type these into radios, and 160 bits can't be guessed either. The ID is public and appears in logs.
-- **What a key has:** a name (the device), `sub` (the same opaque user ID as in signed tokens), the mounts it opens (paths, or `/premium/*`), and optionally an expiry. At most 100,000 per server.
+- **What a key has:** a name (the device), `sub` (the same opaque user ID as in signed tokens), the mounts it opens (paths, or `/premium/*`), and optionally an expiry and a limit of streams for this key. At most 100,000 per server.
 - **Where it goes:** `?key=` in the address, `Authorization: Bearer`, or the password of a login with any user name, for players and relays that have only those fields. Not a cookie: web players have signed tokens.
-- **Checked at connect,** in memory. An expired key starts nothing new, and who listens goes on. Revoking a key, or taking a mount away from it, disconnects at once whoever it no longer lets in, sound and titles.
+- **Checked at connect,** in memory. An expired key starts nothing new, and who listens goes on (unless the mount has `enforce_expiry`). Revoking a key, or taking a mount away from it, disconnects at once whoever it no longer lets in, sound and titles.
 - **Renewing keeps the key,** so a device keeps its address.
 - **If the state file can't be used,** keys are answered `503`, never let in.
 
@@ -402,13 +402,20 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
 - **Where it is:** `https://`, or an address of this machine or a private network, checked at the address that is connected to. Redirects are not followed.
 - **Bounded:** 32 questions at once for a mount, 4 for one address, 256 more wait; the rest get `503`. Nobody who listens waits for any of it. The same question is sent once.
 - **Remembered** (JSON): an allow for `cache_seconds` (30 s, at most 1 h), a refusal for 10 s, for one mount, login and address together; at most 10,000, as keyed fingerprints.
-- **Ends and moves:** `session_ttl` ends a connection. An answer with a limit that this version can't keep (`max_streams`, `tier`) can't be used. A fallback needs the same backend; an operator's move, the mount in the answer's `mounts`.
+- **Ends and moves:** `session_ttl` ends a connection. `max_streams` and `tier` are as in a token; an answer whose limit can't be kept (no `sub`, an unknown tier) can't be used. A tier without the mount is a refusal that doesn't count towards the lockout. A fallback needs the same backend; an operator's move, the mount in the answer's `mounts`.
 - **Icecast's format:** the form and header of Icecast 2.4.4, observed over the network. Nothing is remembered, since those backends count: every listener let in gets one `listener_remove`, from a queue of 10,000 with three attempts. The login is kept in memory for it while the listener is there.
 
 ### Features for monetised streams
 
-- **Concurrent-stream limits per user** (`max_streams`, default per mount) stop account sharing. When a user goes over the limit, the policy is `reject_new` or `kick_oldest` (the user's newest device wins, which is friendlier).
-- **Tiers.** `[[tier]] name = "premium" mounts = ["/live-hq", "/live-flac"]` maps token tiers to mounts, so the platform changes a user's plan without touching Castomatrix.
+- **Concurrent-stream limits per user** stop account sharing.
+  - **The user** is the `sub`, over tokens, listen keys and the backend's answers; logins with a password count by name, apart. Counted over all mounts with the same `user_group` (default: all), sound only.
+  - **The limit** is the newcomer's: from its token or answer, else the mount's `max_streams`, else none. A listen key can have one of its own besides.
+  - **`on_limit = "kick_oldest"`** (default: the user's newest device wins, which is friendlier) or `"reject_new"`. In both, an older stream of the same player at the same address goes first.
+  - **No swapping for ever:** a player that was thrown out is refused while there is no room, until it was quiet for 30 s; so is one that took its own place more than four times in a row.
+  - **The refusal** is `429` with `Retry-After: 30`, and doesn't count towards the lockout.
+  - **Whose streams can't be told** don't get in where the mount has a limit: a token or an answer without `sub`. A listen key without one does, as the operator made it so. Icecast's format and `max_streams` exclude each other.
+  - Looking and entering are one step under one lock. A reload disconnects nobody for a new limit.
+- **Tiers.** `[[tier]] name = "premium" mounts = ["/live-hq", "/live-flac"]` maps the `tier` of a token or answer to mounts, so the platform changes a user's plan without touching Castomatrix. What the signing key may open stays the most. A reload that takes a mount from a tier disconnects those who came with it.
 - **What a refused listener gets:** `on_denied = "401"` (default), or a fallback mount, for example a low-bitrate free stream or a "subscribe to listen" loop. A hardware radio can't show a 401 error, but it can play that message.
 - **Previews.** `preview = "60s"` lets anonymous listeners hear a private mount for a set time before they are moved to the `on_denied` mount.
 - **Instant revocation.** `POST /api/v1/sessions/revoke` with a `sub`, `jti` or `key` disconnects matching sessions within a second. Revoked `jti` values stay on a denylist until they expire.
@@ -416,7 +423,7 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
 
 ### Security rules
 
-- **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Over plain HTTP the login is not even checked; only the machine itself may use it. Some legacy radios can't do modern TLS, so `require_tls = false` lets `key` credentials, and nothing else, in over plain HTTP. The one exception is a callback in Icecast's format, whose stations have radios on plain HTTP today and would lose them all by moving. `check-config` warns, and the docs recommend a key for that one device and mount (later also `max_streams = 1`).
+- **HTTPS is required on private mounts by default** (`require_tls = true`), because a token or key sent over plain HTTP can be sniffed. Over plain HTTP the login is not even checked; only the machine itself may use it. Some legacy radios can't do modern TLS, so `require_tls = false` lets `key` credentials, and nothing else, in over plain HTTP. The one exception is a callback in Icecast's format, whose stations have radios on plain HTTP today and would lose them all by moving. `check-config` warns, and the docs recommend a key for that one device and mount (with `max_streams = 1`).
 - Private mounts are not on the status page or in the status JSON. CORS on them never allows `*`; what their channels send is `Cache-Control: no-store`.
 - A fallback lets nobody in: a public mount can't fall back to a private one, and a private one only to one that all its users may hear. For tokens, which aren't known beforehand, every key that may open the first has to be allowed to open the second. For listen keys the second mount has to take them too; whoever configures the fallback decides that both belong to the same offer. An operator's move lets nobody in either: a listen key has to name the other mount.
 - A reload ends the sessions of those who would not get in any more, and reports them as drops.

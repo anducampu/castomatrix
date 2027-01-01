@@ -251,6 +251,18 @@ The station's own backend (`[mount.callback]`, `docs/DEPLOY.md`, section 2), in 
 The backend in Icecast's format was told about everybody who left. `scripts/check-import.py` runs one such backend behind Icecast 2.4.4 and behind the imported config: it got the same questions in the same order.
 Behind Icecast 2.5.0 the order and the answers were the same too; its form has one field more (`server-instance`), and no `user` and `pass` without a login.
 
+One stream for each user (`max_streams = 1`, `docs/DEPLOY.md`, section 2), in the same run. The program plays; after 4 s a second device of the same user starts. It has to play on for 25 s, whatever the first one does.
+
+| The first device | The second one played on | The first one tried again, and got `429` |
+| --- | --- | --- |
+| curl, mpv 0.37 | ✓ | no |
+| ffmpeg 6.1, told to reconnect | ✓ | 4 times |
+| VLC 3.0.20 with `--loop`, HTTPS | ✓ | 16 times |
+| The same over plain HTTP | ✓ | 33 times |
+| Chromium 159, Firefox 161: `<audio>` in a page | ✓ | no |
+
+Each of them plays alone without throwing itself out, also VLC over plain HTTP, which opens its stream twice.
+
 ## Network
 
 | Path | Result |

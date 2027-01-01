@@ -322,17 +322,18 @@ Every language has a library for that.
 | Claim | |
 | --- | --- |
 | `aud`, `exp` | needed: the audience, and until when it can be used to connect |
-| `mounts` | needed: `"/premium/live"`, `"/premium/*"` for all below, or a list |
+| `mounts` | needed, unless there is a `tier`: `"/premium/live"`, `"/premium/*"` for all below, or a list |
 | `sub` | your ID of the user, as text: shown in the API's list of listeners and in the debug log. No names or addresses, please |
 | `jti` | an ID of the token, for the debug log |
 | `nbf` | not before this time |
 | `ip`, `cidr` | only from this address or network. Not if your pages come over IPv4 and the stream over IPv6, or the other way round |
 | `session_ttl` | the longest one connection may last, in seconds; the player can connect again while the token is good |
-| `tier`, `max_streams` | not there yet: a token that has one is refused, so that nobody relies on it |
+| `tier` | the user's plan: a `[[tier]]` of the config says which mounts that is, [below](#private-mounts-limits-and-plans) |
+| `max_streams` | how many streams the user may play at once, 1 to 1000; needs a `sub`. [Below](#private-mounts-limits-and-plans) too |
 
 Clocks may differ by a minute.
 
-- **It is checked when the player connects.** Who listens goes on after `exp`. To connect again, also after a dropped connection, takes a good token. So a
+- **It is checked when the player connects.** Who listens goes on after `exp` (unless the mount has `enforce_expiry`, below). To connect again, also after a dropped connection, takes a good token. So a
   link saved in VLC or in a radio works for `max_ttl` and no longer.
 - **The player shows it** as `?token=` in the address, as `Authorization: Bearer …`, or as a cookie. The first of these that is there counts.
 - **Web players on the same site** (`www.example.com` and `stream.example.com`) can use the cookie, so that the token is in no address:
@@ -375,8 +376,8 @@ auth = ["key"]                      # or ["token", "key"]: web players with link
 $ sudo castomatrix listen-key create --name "Kitchen radio" --sub u123 --mount "/premium/*" --expires 52w
 cmxk_7KQ2M9XA_…
 $ sudo castomatrix listen-key list --sub u123
-ID        NAME           SUB   MOUNTS      EXPIRES     LAST USED
-7KQ2M9XA  Kitchen radio  u123  /premium/*  2027-12-31  never
+ID        NAME           SUB   MOUNTS      STREAMS  EXPIRES     LAST USED
+7KQ2M9XA  Kitchen radio  u123  /premium/*  -        2027-12-31  never
 $ sudo castomatrix listen-key revoke 7KQ2M9XA
 7KQ2M9XA revoked; connections ended: 1
 ```
@@ -393,7 +394,7 @@ sudo castomatrix token create --name "Website" --role keys --mount "/premium/*"
 - **A key in an address is a password.** Whoever has the link can listen. Make one key for each device, so that you can revoke one alone.
 - **Revoked, or a mount taken away from it:** whoever listens with it is disconnected at once. The others play on.
 - **Renewing** a subscription changes only when the key expires (`PATCH` in the API), so the radio keeps its address.
-- **Expired:** the key starts nothing new. Who listens goes on until the player disconnects. To stop somebody now, revoke it.
+- **Expired:** the key starts nothing new. Who listens goes on until the player disconnects, unless the mount has `enforce_expiry` (below). To stop somebody now, revoke it.
 - **No personal data, please.** `--sub` is your own ID of the user, the same as in signed links, and `--name` says which device. Both are kept as you send them, and
   the API and the log show them.
 - **Logs:** this server never writes a key into its log, only its ID. A proxy in front of it writes addresses, with the key, unless told otherwise.
@@ -404,7 +405,7 @@ sudo castomatrix token create --name "Website" --role keys --mount "/premium/*"
 - **A fallback** to another private mount needs `"key"` there too. An operator can move a listener only to a mount that its key names.
 
 **Radios that can't do HTTPS:** `require_tls = false` on the mount lets listen keys in over plain HTTP as well. Logins and signed links are still refused there (but for a backend written for Icecast, below). Anybody on the way
-can read such a key, so make one for that radio alone and for that mount alone. `check-config` warns about it. With `redirect_to_https = "browsers"` browsers go to HTTPS
+can read such a key, so make one for that radio alone and for that mount alone, with `--max-streams 1`. `check-config` warns about it. With `redirect_to_https = "browsers"` browsers go to HTTPS
 and radios play. VLC shows no titles there if the key is the password; with the key in the address it does.
 
 ### Private mounts: your own backend decides
@@ -446,7 +447,8 @@ The secret is a variable in the environment (`/etc/castomatrix/secrets.env`), no
 | `cache_seconds` | how long the same login from the same address isn't asked about again. 30 if left out, at most 3600, 0 for never. A "no" is kept for 10 s |
 | `session_ttl` | the longest this connection may last, in seconds |
 | `mounts` | other mounts that an operator may move them to, like `["/premium/*"]` |
-| `max_streams`, `tier` | not there yet: an answer that has one can't be used, so that nobody relies on it |
+| `max_streams` | how many streams this user may play at once, 1 to 1000; needs a `sub`. [Below](#private-mounts-limits-and-plans) |
+| `tier` | the user's plan, a `[[tier]]` of the config. If that doesn't open the mount (nor do `mounts`), the answer is a "no" that doesn't count towards the lockout |
 
 - **Everybody is asked about,** also who shows no login: you may decide by the address. And only once, when they connect.
 - **No answer is not a "no".** If your site is down, slow, or sends something else (any status but 200, too), listeners get `503` and players try again. Who listens already isn't
@@ -489,6 +491,48 @@ It gets the same form with the same fields, and the listener's login in `Authori
 - **`secret_env` can't be used:** `Authorization` has the listener's login. Put a secret into the address (`?key=…`), and let only the server read the config then.
 - **Plain HTTP:** with `require_tls = false` names and passwords come in readable, which no other way to log in allows. It is there so that old radios go on working after a move; `check-config` warns. Give everybody
   else `https://` links.
+
+### Private mounts: limits and plans
+
+(On `main`, for v0.3.) So that one subscription isn't shared by twenty people, and so that your website only has to say "gold":
+
+```toml
+[[tier]]
+name = "gold"                       # what a token's or an answer's "tier" says
+mounts = ["/premium/*", "/flac"]
+
+[[mount]]
+path = "/premium/live"
+source_password_env = "CMX_SOURCE_PREMIUM"
+access = "private"
+auth = ["token", "key"]
+max_streams = 2                     # for each user; the token's or the backend's own number comes first
+# on_limit = "kick_oldest"          # "reject_new": the new device is refused, and the others play on
+# user_group = "radio-a"            # count together with the other mounts of this group only
+# enforce_expiry = false            # true: a stream ends when its token or listen key expires
+```
+
+**How many streams at once**
+
+- **A user** is the `sub`, the same in tokens, listen keys and your backend's answers: a phone with a link and a radio with a key are two streams of one user. Users with a password (`basic`) are counted by their name, apart from the others.
+- **All their streams count,** on whatever mount. Titles don't. With two stations on one server, give the mounts of each a `user_group` of its own, or user 17 of one counts as user 17 of the other. `check-config` warns when it looks like that.
+- **The number** is the one in the token or the answer, else the mount's `max_streams`, else none. That of the device that starts decides.
+- **`kick_oldest`:** the new device plays, and the one that started first stops. But an older stream from the same address and the same player goes before that: it is most likely the same device, whose lost connection isn't noticed yet.
+- **The device that had to stop** gets `429` when it tries again, for as long as there is no room, until it was quiet for 30 seconds. Most players come back by themselves, and two of them would cut each other off for ever. For the same reason a player that takes its own place more than four times in a row has to wait.
+- **`reject_new`:** the new device gets `429`. A player can still take the place of its own older stream.
+- **`429` is no wrong login:** nobody is locked out by it, and no browser asks for the password again.
+- **A listen key** can have a limit of its own besides (`castomatrix listen-key create --max-streams 1`, or the API). Both have to hold. With `1`, a key that was passed on is good for one device at a time.
+- **Without a `sub`** nobody can say whose streams to count. So on a mount with `max_streams` a token without one is refused, and an answer without one can't be used (`503`). A listen key without one gets in, as you made it that way; only its own limit holds.
+- **With a backend for Icecast** (`format = "icecast"`) `max_streams` is refused by `check-config`: that backend counts by itself. And who gets in because of `callback_fail = "allow"` isn't counted.
+- **`/metrics`:** `castomatrix_stream_limit_total`, by mount: streams that ended for a new one (`replaced`), and those that were `refused`.
+
+**Plans.** With `"tier": "gold"` a token needs no `mounts`; if it has both, it opens both. What the signing key may open stays the most. A tier that isn't in the config opens nothing: such a token is refused, and a
+backend's answer is `503`, with a line in the journal. To try it: `castomatrix token issue … --sub u123 --tier gold --max-streams 2`.
+
+**`enforce_expiry = true`** ends sound and titles a minute after the token's `exp` (clocks may differ by that much), and when a listen key expires. A key that is renewed meanwhile plays on. It is for events that are paid by time; web
+players then need a fresh token every `max_ttl`. `session_ttl` always ends a connection, with or without it.
+
+**A reload** disconnects nobody for a new limit: that counts from the next stream on. If a tier loses a mount, those who came with that tier are disconnected there.
 
 ## 3. Sizing: from 1 vCPU to many cores
 

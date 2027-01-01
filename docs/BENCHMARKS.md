@@ -74,6 +74,22 @@ was full, and no listener was dropped, slow or skipped. The longest gap stayed a
 - **With 100 ms** the limit is the 32 questions at once. The CPU time there includes serving those who are in already, for 7 s instead of 0.3 s.
 - **The memory** is that of the whole process, with what the allocator keeps after a rush, so it is higher than in the tables above.
 
+## Limits of streams
+
+2027-01-01, loopback, 5,000 users with signed tokens who connect as fast as they can, 250 at a time, each from an address of its own (`max_streams`, `docs/DEPLOY.md`, section 2). Two runs; the speeds differ by up to a third between them.
+
+| Listeners | New listeners per second | Server CPU for each | Memory for each |
+| --- | --- | --- | --- |
+| a public mount | 7,100–7,400 | 46 µs | 1.6–1.7 KiB |
+| a token without `sub`: not counted | 8,800–9,300 | 72–76 µs | 3.3–3.4 KiB |
+| a token with `sub`: counted | 8,900–9,300 | 72–74 µs | 3.7–3.8 KiB |
+| the same with `max_streams = 1` | 7,300–8,600 | 78–98 µs | 3.7–3.8 KiB |
+| then a second device of each, and the first has to go | 3,700–4,900 | 210–262 µs | – |
+
+- **Counting** costs 0.3 to 0.4 KiB for each listener and no CPU time that could be measured. Public mounts pay nothing.
+- **Who listened already** noticed nothing: the longest pause was 115 to 121 ms, and 157 ms in the last row, where 5,000 streams start and 5,000 end within a second or so. Audio goes out every 100 ms.
+- **The limit held:** after each run exactly one stream for each user was left.
+
 ## Endurance
 
 Every release runs for at least 24 hours on a 1 vCPU server with about 235 listeners. Some of them come and go; the source flaps, titles change,
@@ -93,4 +109,4 @@ encoders take over, the config is reloaded, and for some hours the network loses
 - `scripts/bench-icecast-compare.sh`: the comparison with Icecast.
 - `scripts/bench-cpu-fixed-clock.sh`: servers side by side at a fixed clock.
 - `scripts/bench-tls-surge.sh`, `scripts/bench-tls-stalled.sh`: TLS handshakes. `scripts/bench-login-flood.sh`: wrong logins.
-- `scripts/bench-callback.py`: a backend that decides about listeners.
+- `scripts/bench-callback.py`: a backend that decides about listeners. `scripts/bench-streams.py`: limits of streams.

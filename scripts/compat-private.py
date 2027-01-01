@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Who copes with the login of a private mount (docs/COMPATIBILITY.md): players and browsers get the user name and password in the
 URL, or as a page would send them, over HTTPS. Who copes with signed links and the cookie for web players. And who with listen keys: in the address and as the
-password, over HTTPS and over plain HTTP. And with a backend of the station that decides, asked with JSON and as Icecast asks. Takes one to two minutes, most of it until the browsers run. What isn't installed is left out.
+password, over HTTPS and over plain HTTP. And with a backend of the station that decides, asked with JSON and as Icecast asks. And who stops when their user starts a second
+device and may have only one (max_streams). Takes one to two minutes, most of it until the browsers run. What isn't installed is left out.
 
     scripts/compat-private.py [castomatrix binary, target/release/castomatrix] [first port, 8700]
 
@@ -24,6 +25,8 @@ KEYS = {}
 # Mounts whose backend decides: what the program is given, and whether it should play.
 ASKED = {}
 CALLED = {}
+# One mount for each program, whose users may play one stream: the address with a key.
+ONE = {}
 OPEN, LOGIN, WRONG = f"https://localhost:{TLS}/p", f"https://ana:{PW}@localhost:{TLS}/p", f"https://ana:wrong@localhost:{TLS}/p"
 running, failed, lock = [], [], threading.Lock()
 
@@ -69,6 +72,8 @@ def start():
     public = castomatrix("keygen", "good.pem")
     castomatrix("keygen", "other.pem")
     ID = re.search('id = "(.*)"', public)[1]
+    programs = [n for n, tool in (("curl", "curl"), ("ffmpeg", "ffmpeg"), ("mpv", "mpv"), ("VLC", "cvlc"), ("VLC-http", "cvlc"), ("Firefox", "geckodriver"), ("Chromium", "chromedriver"), ("Chromium", "chromium.chromedriver")) if shutil.which(tool)]
+    programs = list(dict.fromkeys(programs))
     LINK, FORGED = (T + "?token=" + castomatrix("token", "issue", "--key", k, "--key-id", ID, "--audience", "test", "--mounts", "/t", "--sub", "u123") for k in ("good.pem", "other.pem"))
     (WORK / "state").mkdir(mode=0o700)
     (WORK / "cmx.toml").write_text(f'''[server]
@@ -82,7 +87,7 @@ roles = ["listeners", "api"]
 tls = "on"
 [[listen]]
 address = "127.0.0.1:{SOURCES}"
-roles = ["sources"]
+roles = ["sources", "metrics"]
 [[listen]]
 address = "127.0.0.1:{PLAIN}"
 roles = ["listeners"]
@@ -140,7 +145,16 @@ remove_url = "http://127.0.0.1:{BACKEND}/remove"
 [listener_tokens]
 audience = "test"
 {public}
-''')
+''' + "".join(f'''[[mount]]
+path = "/one-{p}"
+source_password_env = "CMX_TEST"
+access = "private"
+auth = ["key"]
+require_tls = false
+max_streams = 1
+user_group = "{p}"
+cors_origins = ["https://localhost:{PAGE}"]
+''' for p in programs))
     spawn([BINARY, "run", "--config", WORK / "cmx.toml"], "server.log", env={**os.environ, "CMX_TEST": SOURCE_PW, "CMX_ANA": PW})
     assert until((WORK / "control.sock").exists), "the server didn't start"
     time.sleep(1)
@@ -152,11 +166,13 @@ audience = "test"
     CALLED.update({LOGIN: "in the URL", WRONG: "a wrong one", LINK: "a signed link", FORGED: "a forged one", KEYS["https"]: "a listen key", KEYS["password"]: "a listen key as the password",
                    KEYS["wrong"]: "a wrong listen key", KEYS["http"]: "a listen key, plain HTTP", KEYS["http password"]: "a listen key as the password, plain HTTP",
                    KEYS["http refused"]: "a listen key, plain HTTP, not allowed"})
+    one = castomatrix("listen-key", "create", "--socket", WORK / "control.sock", "--name", "One", "--sub", "u9", "--mount", "/*")
+    ONE.update({p: (f"http://{plain}" if p.endswith("http") else f"https://{tls}") + f"/one-{p}?key={one}" for p in programs})
     for what, url, plays in (("backend, login in the URL", f"https://ana:{PW}@{tls}/c", True), ("backend, a wrong login", f"https://ana:wrong@{tls}/c", False), ("backend, a ticket", f"https://{tls}/c?ticket={PW}", True),
                              ("Icecast's backend, login in the URL, plain HTTP", f"http://ana:{PW}@{plain}/i", True), ("Icecast's backend, a wrong login, plain HTTP", f"http://ana:wrong@{plain}/i", False),
                              ("Icecast's backend, a ticket, plain HTTP", f"http://{plain}/i?ticket={PW}", True)):
         CALLED[url], ASKED[url] = what, plays
-    for mount in ("p", "t", "k", "old", "c", "i"):
+    for mount in ("p", "t", "k", "old", "c", "i", *(f"one-{p}" for p in programs)):
         spawn(["ffmpeg", "-hide_banner", "-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-c:a", "libmp3lame", "-b:a", "128k", "-metadata", "title=Secret Song",
                "-content_type", "audio/mpeg", "-f", "mp3", f"icecast://source:{SOURCE_PW}@localhost:{SOURCES}/{mount}"], f"source-{mount}.log")
     for url in (LOGIN, LINK, KEYS["https"], KEYS["http"], *(u for u, plays in ASKED.items() if plays)):
@@ -174,6 +190,34 @@ def by_curl():
                             *((CALLED[KEYS[k]], KEYS[k], want) for k, want in (("https", "200"), ("password", "200"), ("wrong", "401"), ("http", "200"), ("http password", "200"), ("http refused", "403"))), *((CALLED[u], u, "200" if plays else "401") for u, plays in ASKED.items())):
         code, size = curl("-m", 2, url)
         row(code == want, "curl", what, code, f"{size} bytes")
+
+
+def metric(name, mount, more=""):
+    text = urllib.request.urlopen(f"http://127.0.0.1:{SOURCES}/metrics").read().decode()
+    return int(re.search(re.escape(f'{name}{{mount="/{mount}"{more}}}') + r" (\d+)", text)[1])
+
+
+def second_device(program):
+    """The program plays. Another device of the same user starts: it has to play on, whatever the program does then."""
+    mount = f"one-{program}"
+    of = lambda result: metric("castomatrix_stream_limit_total", mount, f',result="{result}"')
+    alone = until(lambda: metric("castomatrix_listeners", mount) == 1)
+    time.sleep(4)
+    alone = alone and metric("castomatrix_listeners", mount) == 1
+    itself, began = of("replaced"), time.monotonic()
+    code, size = curl("-m", 25, "-A", "another device", ONE[program])
+    lasted = time.monotonic() - began
+    # 128 kbit/s, and what it gets at the start.
+    row(alone and code == "200" and lasted > 24.5 and size > 24 * 16000 and of("replaced") == itself + 1, program, "one stream for each user, a second device starts",
+        f"it played {lasted:.0f} s, {size} bytes; the program was refused {of('refused')} times after that, and took its own place {itself} times before")
+
+
+def one_stream(program, *args):
+    p = spawn([*args, ONE[program], *(["-f", "null", "-"] if program == "ffmpeg" else [])], f"{program}-one.out")
+    try:
+        second_device(program)
+    finally:
+        p.terminate()
 
 
 def called(url):
@@ -333,13 +377,18 @@ def browser(name, driver, port, options):
     run = lambda script: call("POST", path + "/execute/sync", {"script": script, "args": []})
     found = {}
     try:
-        for what in ("elsewhere", "plain", "early", "late"):
+        for what in ("one", "elsewhere", "plain", "early", "late"):
             if what == "late":
                 # As if the login had been typed into the browser's own question.
                 call("POST", path + "/url", {"url": LOGIN + "/metadata.json"})
                 row("Secret Song" in call("GET", path + "/source"), f"{name} {version}", "opened with the login in the address bar")
             page = {"elsewhere": f"https://127.0.0.1:{PAGE}/", "plain": f"http://{FAR}:{PLAIN_PAGE}/"}.get(what, f"https://localhost:{PAGE}/")
             call("POST", path + "/url", {"url": page})
+            if what == "one":
+                run(f"window.play('one stream for each user, audio', {json.dumps(ONE[name])}, false)")
+                row(until(lambda: run("return window.out")["one stream for each user, audio"]["played"] > 3, 20), f"{name} {version}", "one stream for each user, audio", "plays alone")
+                second_device(name)
+                continue
             run(f"window.{what}()")
             # What may fail gets 6 s. A browser that has just started can take longer for its first sound.
             time.sleep(6)
@@ -359,6 +408,12 @@ try:
     page_server()
     tries = [(LOGIN, True), (WRONG, False), (LINK, True), (FORGED, False), *((KEYS[k], k != "wrong") for k in ("https", "password", "wrong", "http", "http password")), *ASKED.items()]
     jobs = [by_curl] + [lambda a=a: by_ffmpeg(*a) for a in tries]
+    jobs += [lambda a=a: one_stream(*a) for a in (
+        ("curl", "curl", "-sS", "--cacert", WORK / "ca.pem", "-o", "/dev/null", "--retry", "20", "--retry-all-errors", "--retry-max-time", "60"),
+        ("ffmpeg", "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-i"),
+        ("mpv", "mpv", "--no-config", "--no-video", "--ao=null", "--loop-file=inf", f"--tls-ca-file={WORK}/ca.pem"),
+        ("VLC", "cvlc", "--aout=dummy", "--no-video", "--loop", f"--gnutls-dir-trust={WORK}/trust"),
+        ("VLC-http", "cvlc", "--aout=dummy", "--no-video", "--loop")) if a[0] in ONE]
     for tool, play in (("mpv", by_mpv), ("cvlc", by_vlc)):
         if shutil.which(tool):
             jobs += [lambda play=play, a=a: play(*a) for a in tries]

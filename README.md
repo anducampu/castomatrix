@@ -38,9 +38,9 @@ origin/edge scaling, deep per-mount configuration, and a modern security and ope
   comparison with Icecast 2.4.4 (also where Icecast is ahead): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 New on `main`: private mounts, whose listeners log in with a user name and password, come with a link that your website signed, have a key of their
-own for a radio or an app, or are let in by your own backend, also one written for Icecast.
+own for a radio or an app, or are let in by your own backend, also one written for Icecast. Each user can play so many streams at once and no more.
 
-Planned: limits per user (v0.3); transcoding, YP,
+Planned: previews and listening records (v0.3); transcoding, YP,
 file fallbacks (v0.4); HLS, WebRTC and scale-out (v0.5+).
 See [`docs/SPEC.md`](docs/SPEC.md).
 
