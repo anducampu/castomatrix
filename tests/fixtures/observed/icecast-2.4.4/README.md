@@ -174,3 +174,7 @@ what that gets; output in `url-auth.txt`.
 7. **`icecast-auth-timelimit: 3`** ended the session after 2.3 s, and `listener_remove` came with `duration=3`.
 8. A backend that took 6 s was waited for.
 9. `HEAD`: `400`, and the backend isn't asked.
+10. **The header's value** only has to begin with the configured one (`1x` is taken for `1`).
+11. **A time limit of 0** ends the session at once (`404`, then `listener_remove`). One below 0, or that is no number: no limit.
+12. **`client` is the number in the admin list** (`/admin/listclients`, `ID`), so a backend can end a session with it.
+13. An `<authentication>` in the defaults of all mounts counts for mounts without a block of their own.

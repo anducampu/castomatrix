@@ -210,6 +210,8 @@ pub(crate) struct Joined<'a> {
     pub(crate) listen_key: Option<&'a str>,
     /// The longest that it may stay.
     pub(crate) limit: Option<Duration>,
+    /// The number that the station's backend knows it by.
+    pub(crate) client: Option<u32>,
     pub(crate) https: bool,
 }
 
@@ -318,6 +320,8 @@ struct Inner {
     moves: HashMap<u32, Move>,
     /// Listeners that were moved so far; each got a new number.
     moved: u64,
+    /// [`Joined::client`] of those who have one.
+    clients: HashMap<Place, u32>,
     /// Listeners that may stay for some time only, by their number: until when, and their mount.
     limited: HashMap<u64, (u32, u32)>,
     /// The same by time.
@@ -365,6 +369,7 @@ impl Inner {
             if e.connected == 0 {
                 e.left = now;
                 e.generation = self.generation;
+                self.clients.remove(place);
                 self.departed
                     .push_back((place.clone(), self.generation, now));
             }
@@ -378,6 +383,7 @@ impl Inner {
     }
 
     fn remove(&mut self, id: &Place) {
+        self.clients.remove(id);
         if let Some(e) = self.map.remove(id) {
             self.players.give_back(e.player);
             self.users.give_back(e.user);
@@ -515,6 +521,9 @@ impl Sessions {
             listen_key: inner.listen_keys.take(joined.listen_key, MAX_USERS),
             https: joined.https,
         };
+        if let Some(client) = joined.client {
+            inner.clients.insert(place.clone(), client);
+        }
         if let Some(old) = inner.map.insert(place, entry) {
             inner.players.give_back(old.player);
             inner.users.give_back(old.user);
@@ -589,22 +598,21 @@ impl Sessions {
         let Some(mount) = inner.mount(mount) else {
             return (Vec::new(), false);
         };
-        let mut found: Vec<(&Key, &Entry)> = inner
+        let mut found: Vec<(&Place, &Entry)> = inner
             .map
             .iter()
             .filter(|(p, e)| {
                 e.connected > 0 && p.mount == mount && after.as_ref().is_none_or(|a| p.id > *a)
             })
-            .map(|(p, e)| (&p.id, e))
             .collect();
         let more = found.len() > limit;
         if more {
-            found.select_nth_unstable_by(limit, |a, b| a.0.cmp(b.0));
+            found.select_nth_unstable_by(limit, |a, b| a.0.id.cmp(&b.0.id));
             found.truncate(limit);
         }
-        found.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let shown = |(id, e): (&Key, &Entry)| Shown {
-            id: id.id(),
+        found.sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
+        let shown = |(place, e): (&Place, &Entry)| Shown {
+            id: place.id.id(),
             address: Some(e.address)
                 .filter(|a| !a.is_unspecified())
                 .map(|a| IpAddr::V6(a).to_canonical()),
@@ -614,16 +622,21 @@ impl Sessions {
             since: SystemTime::UNIX_EPOCH + Duration::from_secs(e.since.into()),
             https: e.https,
             connections: e.connected,
-            number: self.number(id),
+            number: self.number(&inner, place),
         };
         (found.into_iter().map(shown).collect(), more)
     }
 
     /// The ID as a number, for Icecast's admin endpoints: the same until the server restarts, and at
     /// most 2^53, which every language can hold. Made with a secret, so nobody can choose an ID that
-    /// has somebody else's number.
-    fn number(&self, id: &Key) -> u64 {
-        (self.numbers.hash_one(id) >> 11).max(1)
+    /// has somebody else's number. A listener whom a backend for Icecast let in has the number that it
+    /// knows: it may end that one.
+    fn number(&self, inner: &Inner, place: &Place) -> u64 {
+        let hash = || (self.numbers.hash_one(&place.id) >> 11).max(1);
+        inner
+            .clients
+            .get(place)
+            .map_or_else(hash, |n| u64::from(*n))
     }
 
     /// The ID of the listener on `mount` with this [`Shown::number`]. Looks at every listener, so
@@ -640,7 +653,7 @@ impl Sessions {
             let inner = sessions.lock();
             let mount = inner.mount(&mount)?;
             let mut there = inner.map.iter().filter(|(p, e)| {
-                e.connected > 0 && p.mount == mount && sessions.number(&p.id) == number
+                e.connected > 0 && p.mount == mount && sessions.number(&inner, p) == number
             });
             there.next().map(|(p, _)| p.id.id())
         });
@@ -834,6 +847,9 @@ impl SessionGuard {
                 listen_key: inner.listen_keys.again(e.listen_key),
                 https: e.https,
             };
+            if let Some(client) = inner.clients.get(&place).copied() {
+                inner.clients.insert(new.clone(), client);
+            }
             if let Some(old) = inner.map.insert(new, entry) {
                 inner.players.give_back(old.player);
                 inner.users.give_back(old.user);

@@ -331,13 +331,38 @@ impl Client {
                 answer => return answer,
             }
         }
+        self.exchange(self.connect().await?, &request, most).await
+    }
+
+    async fn connect(&self) -> Result<Box<dyn Connection>, Failure> {
         let reach = if self.url.is_https() {
             Reach::Anywhere
         } else {
             Reach::Private
         };
-        let (stream, _) = open(&self.url, &self.authorities, reach).await?;
-        self.exchange(stream, &request, most).await
+        Ok(open(&self.url, &self.authorities, reach).await?.0)
+    }
+
+    /// The same over a connection of its own, so that it is never sent twice. Of the answer only the head
+    /// counts; the rest is read by the way, as some servers stop a script whose client has gone.
+    pub(crate) async fn post_alone(
+        &self,
+        headers: &str,
+        body: &[u8],
+    ) -> Result<ResponseHead, Failure> {
+        let more = format!("{headers}Content-Length: {}\r\n", body.len());
+        let request = [head("POST", &self.url, &more, false).as_bytes(), body].concat();
+        let mut stream = self.connect().await?;
+        if !write(&mut stream, &request).await {
+            return Err(Failure::NoAnswer);
+        }
+        let (mut stream, head, got) = answer(stream).await?;
+        let framing = head.body;
+        tokio::spawn(async move {
+            let rest = read_body(&mut stream, framing, got, MAX_ANSWER);
+            let _ = timeout(ANSWER_TIMEOUT, rest).await;
+        });
+        Ok(head)
     }
 
     /// A connection from before that is still open.

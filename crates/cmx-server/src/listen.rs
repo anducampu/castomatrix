@@ -306,6 +306,7 @@ where
         user: user.as_ref().and_then(|u| u.name()),
         listen_key: user.as_ref().and_then(|u| u.listen_key()),
         limit: user.as_ref().and_then(|u| u.session_ttl()),
+        client: user.as_ref().and_then(|u| u.client()),
         https,
     };
     let guard = ctx.sessions.register(&session, path, &joined);

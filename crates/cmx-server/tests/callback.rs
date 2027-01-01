@@ -30,6 +30,8 @@ enum Reply {
     Raw(Vec<u8>),
     /// So many milliseconds late.
     Late(u64, Value),
+    /// The same for an answer as it is.
+    LateRaw(u64, Box<Reply>),
     /// A byte every 50 ms.
     Drip(Value),
     Hang,
@@ -108,7 +110,13 @@ impl Backend {
                 .find_map(|l| l.strip_prefix("Content-Length: "));
             let mut body = vec![0; length.unwrap().parse().unwrap()];
             s.read_exact(&mut body).await.unwrap();
-            let question: Value = serde_json::from_slice(&body).unwrap();
+            let question: Value = if head.contains("x-www-form-urlencoded") {
+                let fields = cmx_icy::query::parse(std::str::from_utf8(&body).unwrap());
+                let text = |v: Vec<u8>| Value::from(String::from_utf8(v).unwrap());
+                fields.into_iter().map(|(k, v)| (k, text(v))).collect()
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
             self.asked.lock().unwrap().push((head, question.clone()));
             let ok = |v: &Value| match raw("200 OK", "", &v.to_string()) {
                 Reply::Raw(b) => b,
@@ -120,6 +128,11 @@ impl Backend {
                 Reply::Late(ms, v) => {
                     sleep(Duration::from_millis(ms)).await;
                     ok(&v)
+                }
+                Reply::LateRaw(ms, r) => {
+                    sleep(Duration::from_millis(ms)).await;
+                    let Reply::Raw(b) = *r else { unreachable!() };
+                    b
                 }
                 Reply::Drip(v) => {
                     for b in ok(&v) {
@@ -852,4 +865,224 @@ async fn passwords_go_only_to_a_backend_that_proves_its_name() {
     }
     srv.get(2, "/good", "").await;
     assert_eq!(backends[0].connections.load(Ordering::SeqCst), 1, "kept");
+}
+
+const LETS_IN: &str = "Icecast-Auth-User: 1\r\n";
+
+impl Backend {
+    /// A mount for a backend that was written for Icecast, also over plain HTTP.
+    fn icecast(&self, path: &str, more: &str) -> String {
+        let url = format!("http://127.0.0.1:{}", self.port);
+        format!(
+            "[[mount]]\npath = \"{path}\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"callback\"]\nrequire_tls = false\n{more}\n\
+             [mount.callback]\nformat = \"icecast\"\nurl = \"{url}/add\"\nremove_url = \"{url}/gone\"\n"
+        )
+    }
+
+    /// The forms for this action so far.
+    fn told(&self, action: &str) -> Vec<Value> {
+        let asked = self.asked.lock().unwrap();
+        let those = asked.iter().filter(|(_, q)| q["action"] == action);
+        those.map(|(_, q)| q.clone()).collect()
+    }
+
+    /// Waits for so many removes, and makes sure that no more come.
+    async fn removes(&self, n: usize) -> Vec<Value> {
+        for _ in 0..500 {
+            if self.told("listener_remove").len() >= n {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        sleep(Duration::from_millis(150)).await;
+        let told = self.told("listener_remove");
+        assert_eq!(told.len(), n, "{told:?}");
+        told
+    }
+}
+
+/// As a radio: over plain HTTP, from 203.0.114.`client`.
+async fn plain(srv: &Srv, client: u8, path: &str, more: &str) -> Answer {
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: radio.test:8000\r\nX-Forwarded-For: 203.0.114.{client}\r\nX-Forwarded-Proto: http\r\nUser-Agent: Old/1\r\n{more}\r\n"
+    );
+    send(srv.addr, "127.0.0.9", &request).await
+}
+
+#[tokio::test]
+async fn a_backend_for_icecast_is_asked_and_told_who_left() {
+    let backend = Backend::start(|q| {
+        let wrong = q["pass"] == "wrong";
+        raw("200 OK", if wrong { "" } else { LETS_IN }, "<html>")
+    })
+    .await;
+    let mounts = backend.icecast("/a", "max_listeners = 1") + &backend.icecast("/off", "");
+    let srv = start("", &mounts).await;
+    srv.source("/a").await;
+    let ana = login("ana", "p&w=1");
+    let radio = plain(&srv, 1, "/a?x=%26", &ana).await;
+    assert_eq!(radio.status(), 200);
+    let (head, add) = backend.last();
+    assert!(
+        head.starts_with("POST /add ") && head.contains(ana.trim_end()),
+        "{head}"
+    );
+    assert!(head.contains("Connection: close"), "{head}");
+    for (field, value) in [
+        ("action", "listener_add"),
+        ("server", "radio.test"),
+        ("port", "8000"),
+        ("mount", "/a?x=%26"),
+        ("user", "ana"),
+        ("pass", "p&w=1"),
+        ("ip", "203.0.114.1"),
+        ("agent", "Old/1"),
+    ] {
+        assert_eq!(add[field], value, "{field}");
+    }
+    // Full, off air, only the titles, and refused: whoever was let in is counted, and leaves.
+    assert_eq!(plain(&srv, 2, "/a", "").await.status(), 503);
+    assert_eq!(plain(&srv, 2, "/off", "").await.status(), 404);
+    assert_eq!(plain(&srv, 2, "/a/metadata.json", "").await.status(), 200);
+    let refused = plain(&srv, 2, "/a", &login("ana", "wrong")).await;
+    assert_eq!(refused.status(), 401);
+    assert!(refused.head.contains("WWW-Authenticate: Basic"));
+    let gone = backend.removes(3).await;
+    assert!(gone.iter().all(|g| g["duration"] == "0" && g["user"] == ""));
+    // The same one again is asked about again.
+    assert_eq!(plain(&srv, 2, "/off", "").await.status(), 404);
+    backend.removes(4).await;
+    assert_eq!(backend.told("listener_add").len(), 6);
+
+    sleep(Duration::from_millis(1100)).await;
+    // The backend can end a session by the number that it knows.
+    let client = add["client"].as_str().unwrap();
+    let kill =
+        format!("GET /admin/killclient?mount=/a&id={client} HTTP/1.1\r\nHost: x\r\n{ADMIN}\r\n");
+    assert_eq!(send(srv.addr, "127.0.0.1", &kill).await.status(), 200);
+    let gone = backend.removes(5).await.pop().unwrap();
+    for field in [
+        "server", "port", "client", "mount", "user", "pass", "ip", "agent",
+    ] {
+        assert_eq!(gone[field], add[field], "{field}");
+    }
+    assert!(
+        ["1", "2"].contains(&gone["duration"].as_str().unwrap()),
+        "{gone}"
+    );
+    drop(radio);
+    backend.removes(5).await;
+    let metrics = srv.metrics().await;
+    let sent = "castomatrix_callback_removes_total{mount=\"/a\",result=\"sent\"} 3";
+    assert!(metrics.contains(sent), "{metrics}");
+}
+
+#[tokio::test]
+async fn icecasts_time_limit_moves_and_reloads() {
+    let backend = Backend::start(|q| {
+        let limited = q["mount"].as_str().unwrap().ends_with("?short");
+        let limit = if limited {
+            "icecast-auth-timelimit: 2\r\n"
+        } else {
+            ""
+        };
+        raw("200 OK", &format!("{LETS_IN}{limit}"), "")
+    })
+    .await;
+    // The second may be heard by all whom this backend lets into the first.
+    let fallback = "fallback = \"/b\"";
+    let srv = start(
+        "",
+        &(backend.icecast("/a", fallback) + &backend.icecast("/b", "")),
+    )
+    .await;
+    srv.source("/a").await;
+    srv.source("/b").await;
+    let mut short = plain(&srv, 1, "/a?short", "").await;
+    let mut long = plain(&srv, 2, "/a", "").await;
+    sleep(Duration::from_millis(4200)).await;
+    assert!(short.ends().await && !long.ends().await);
+    let gone = backend.removes(1).await;
+    assert!(
+        ["2", "3", "4"].contains(&gone[0]["duration"].as_str().unwrap()),
+        "{gone:?}"
+    );
+    // Other settings of the same backend end nothing; another backend does.
+    let other = srv
+        .config
+        .replace("remove_url", "timeout = \"3s\"\nremove_url");
+    srv.reload(&other).await;
+    assert!(!long.ends().await);
+    srv.reload(&other.replace("/add", "/other")).await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(long.ends().await);
+    backend.removes(2).await;
+}
+
+#[tokio::test]
+async fn removes_are_tried_again_and_sent_before_the_server_stops() {
+    let tries = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&tries);
+    let backend = Backend::start(move |q| {
+        let first = q["action"] == "listener_remove" && count.fetch_add(1, Ordering::SeqCst) == 0;
+        raw(if first { "500 Oops" } else { "200 OK" }, LETS_IN, "")
+    })
+    .await;
+    let srv = start("", &backend.icecast("/a", "")).await;
+    srv.source("/a").await;
+    assert_eq!(plain(&srv, 1, "/a/metadata.json", "").await.status(), 200);
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(backend.removes(2).await.len(), 2, "the same one twice");
+    let radios = [
+        plain(&srv, 2, "/a", "").await,
+        plain(&srv, 3, "/a", "").await,
+    ];
+    drop(srv);
+    backend.removes(4).await;
+    drop(radios);
+}
+
+#[tokio::test]
+async fn a_late_yes_gets_its_remove() {
+    let backend = Backend::start(|q| {
+        let late = if q["action"] == "listener_add" {
+            900
+        } else {
+            0
+        };
+        Reply::LateRaw(late, Box::new(raw("200 OK", LETS_IN, "")))
+    })
+    .await;
+    let quick = backend.icecast("/a", "") + "timeout = \"200ms\"\n";
+    let srv = start("", &quick).await;
+    srv.source("/a").await;
+    assert_eq!(plain(&srv, 1, "/a", "").await.status(), 503);
+    backend.removes(1).await;
+}
+
+#[tokio::test]
+async fn over_plain_http_only_a_backend_for_icecast_gets_logins() {
+    let backend = Backend::start(|_| raw("200 OK", LETS_IN, "")).await;
+    let key = cmx_auth::listener::PrivateKey::generate(
+        cmx_core::config::listener_tokens::Algorithm::EdDsa,
+    )
+    .unwrap();
+    let tokens = format!(
+        "[listener_tokens]\naudience = \"radio.test\"\n[[listener_tokens.key]]\nid = \"k1\"\nalgorithm = \"EdDSA\"\npublic_key = \"{}\"\n",
+        key.public()
+    );
+    let both = backend
+        .icecast("/both", "")
+        .replace("\"callback\"]", "\"callback\", \"token\"]");
+    let srv = start("", &(both + &backend.mount("/json", "") + &tokens)).await;
+    srv.source("/both").await;
+    srv.source("/json").await;
+    // Anybody could read our own tokens, and they are nobody else's business.
+    assert_eq!(plain(&srv, 1, "/both?token=a.b.c", "").await.status(), 403);
+    let bearer = "Authorization: Bearer a.b.c\r\n";
+    assert_eq!(plain(&srv, 1, "/both", bearer).await.status(), 403);
+    assert_ne!(plain(&srv, 1, "/json", "").await.status(), 200);
+    assert_eq!(backend.questions(), 0);
+    assert_eq!(plain(&srv, 1, "/both?token=abc", "").await.status(), 200);
+    assert_eq!(backend.last().1["mount"], "/both?token=abc");
 }

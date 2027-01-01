@@ -114,8 +114,9 @@ impl Config {
         };
         // Nobody is asked again, so it has to be the same one.
         let callback = || {
-            m.asks()
-                .is_none_or(|c| other.asks().is_some_and(|o| o.url == c.url))
+            (!m.asks_over_http() || !other.require_tls)
+                && m.asks()
+                    .is_none_or(|c| other.asks().is_some_and(|o| o.is_same_backend(c)))
         };
         !other.is_private() || m.is_private() && users() && tokens() && keys() && callback()
     }
@@ -151,9 +152,9 @@ impl Config {
                         .into(),
                 );
             }
-            if !m.require_tls && !m.takes(AuthMethod::Key) {
+            if !m.require_tls && !m.takes(AuthMethod::Key) && !m.asks_over_http() {
                 return Some(
-                    "require_tls = false is for listen keys: without \"key\" in auth nobody could come over plain HTTP"
+                    "require_tls = false is for listen keys, and for a callback with format = \"icecast\": without one of them nobody could come over plain HTTP"
                         .into(),
                 );
             }
@@ -206,7 +207,7 @@ impl Config {
             if !self.all_may_hear(m, next) {
                 return Some(if m.is_private() {
                     format!(
-                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls; for a callback, the same url)",
+                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls; for a callback, the same url and format, and the same require_tls)",
                         next.path
                     )
                 } else {

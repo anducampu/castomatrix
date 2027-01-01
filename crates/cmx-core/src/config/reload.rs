@@ -204,7 +204,7 @@ fn callback_change(old: &super::MountConfig, new: &super::MountConfig) -> Option
     if a == b {
         return None;
     }
-    let drops = a.url != b.url;
+    let drops = !a.is_same_backend(b);
     Some(Change {
         what: format!("mount {}: callback", new.path),
         detail: if drops {

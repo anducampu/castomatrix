@@ -121,6 +121,27 @@ async fn credentials_never_reach_the_log() {
         "[[mount]]\npath = \"/cb\"\naccess = \"private\"\nauth = [\"callback\"]\n\
          [mount.callback]\nurl = \"http://127.0.0.1:{port}/a?key={KEY}\"\nsecret_env = \"CALLBACK\"\n"
     );
+    // One for Icecast that lets everybody in, and never takes it that they left.
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l2.local_addr().unwrap().port();
+    relays += &format!(
+        "[[mount]]\npath = \"/ice\"\naccess = \"private\"\nauth = [\"callback\"]\n\
+         [mount.callback]\nformat = \"icecast\"\nurl = \"http://127.0.0.1:{port}/a?key={KEY}\"\nremove_url = \"http://127.0.0.1:{port}/b?key={KEY}\"\n"
+    );
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l2.accept().await {
+            let mut b = vec![0u8; 8192];
+            let n = s.read(&mut b).await.unwrap_or(0);
+            let status = if b[..n].starts_with(b"POST /a") {
+                200
+            } else {
+                500
+            };
+            let answer =
+                format!("HTTP/1.1 {status} x\r\nicecast-auth-user: 1\r\nContent-Length: 0\r\n\r\n");
+            let _ = s.write_all(answer.as_bytes()).await;
+        }
+    });
     tokio::spawn(async move {
         while let Ok((mut s, _)) = l.accept().await {
             let mut b = vec![0u8; 8192];
@@ -342,6 +363,9 @@ metadata_password_env = "META"
         requests.push(format!(
             "GET /cb/metadata.json?ticket={KEY} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {login}\r\n\r\n"
         ));
+        requests.push(format!(
+            "GET /ice/metadata.json?ticket={KEY} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {login}\r\n\r\n"
+        ));
     }
     for token in &signed {
         for path in ["/p", "/p/metadata", "/p/metadata.json"] {
@@ -422,7 +446,15 @@ metadata_password_env = "META"
     drop(src);
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let mut log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let logged = || String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    // After its third attempt.
+    for _ in 0..150 {
+        if logged().contains("could not be told") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut log = logged();
     // The audit log is searched with it. It is written behind the requests, on a busy disk later than
     // the log.
     let expected = [
@@ -476,6 +508,7 @@ metadata_password_env = "META"
         "listener let in by the callback",
         "listener refused by the callback",
         "no answer about a listener from the callback",
+        "the callback could not be told that a listener left",
         "listener's cookie is not good",
         "the server answered 401",
         "relay redirected",

@@ -393,6 +393,7 @@ impl Config {
         }
         for c in shown.mounts.iter_mut().filter_map(|m| m.callback.as_mut()) {
             c.url = c.url.without_secrets();
+            c.remove_url = c.remove_url.as_ref().map(RelayUrl::without_secrets);
         }
         shown.to_effective_toml()
     }

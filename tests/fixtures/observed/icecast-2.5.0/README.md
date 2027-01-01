@@ -51,3 +51,4 @@ As 2.4.4 (`../icecast-2.4.4/README.md`; output in `url-auth.txt`), except:
 3. In `listener_remove`, `duration` comes right after `action`. The underscore is escaped (`listener%5fadd`).
 4. The time limit of 3 s ended the session after 3.0 s.
 5. `HEAD`: `405`, but the backend is asked, and told of the end (`duration=0`).
+6. With an `<authentication>` in the defaults of all mounts, the backend is also asked about the admin pages, and encoders without a block of their own could not log in.

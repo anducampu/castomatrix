@@ -10,6 +10,8 @@
 //!   a time, each counted before the next is sent, so that guessing in parallel gains next to nothing.
 //! - What a listener sent is never logged and not kept: only a keyed fingerprint is.
 
+mod icecast;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
@@ -17,7 +19,7 @@ use std::time::Duration;
 
 use aws_lc_rs::hmac;
 use cmx_core::config::listener_tokens::MountPattern;
-use cmx_core::config::{CallbackConfig, CallbackFail, Config, MountConfig, RelayUrl};
+use cmx_core::config::{CallbackConfig, CallbackFail, CallbackFormat, Config, MountConfig};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
@@ -90,6 +92,9 @@ pub(crate) struct Question {
     pub(crate) user_agent: Option<String>,
     /// The listener's session ID.
     pub(crate) session: Option<Box<str>>,
+    /// The name and port that the listener connected to, as far as it says so.
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 impl Question {
@@ -127,6 +132,8 @@ pub(crate) struct Allowed {
     mounts: Vec<MountPattern>,
     /// The longest that one connection may last.
     session_ttl: Option<Duration>,
+    /// A backend for Icecast is told when they have gone.
+    removal: Option<icecast::Removal>,
 }
 
 /// What an answer says.
@@ -173,11 +180,7 @@ pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Verdict, String> {
     let wrong = |name: &str| format!("\"{name}\" can't be used");
     let sub = match f.sub {
         None => None,
-        Some(Value::String(s))
-            if (1..=MAX_SUB).contains(&s.len()) && !s.chars().any(char::is_control) =>
-        {
-            Some(s.into())
-        }
+        Some(Value::String(s)) if usable_sub(&s) => Some(s.into()),
         Some(_) => return Err(wrong("sub")),
     };
     let mounts = match f.mounts {
@@ -200,9 +203,15 @@ pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Verdict, String> {
             sub,
             mounts,
             session_ttl,
+            removal: None,
         },
         keep.min(MAX_ALLOW_FOR),
     ))
+}
+
+/// Whether the log and the lists can show it.
+fn usable_sub(sub: &str) -> bool {
+    (1..=MAX_SUB).contains(&sub.len()) && !sub.chars().any(char::is_control)
 }
 
 /// How many clients of one mount the backend let in.
@@ -226,8 +235,8 @@ impl Drop for Counted {
 #[derive(Debug)]
 pub(crate) struct Consent {
     allowed: Arc<Allowed>,
-    /// Who said so.
-    url: Arc<RelayUrl>,
+    /// Of who said so.
+    settings: Arc<CallbackConfig>,
     /// The mount it was asked about.
     mount: Arc<str>,
     /// The session ID that the backend knows.
@@ -245,13 +254,20 @@ impl Consent {
         self.allowed.session_ttl
     }
 
+    /// The number that a backend for Icecast knows them by.
+    pub(crate) fn client(&self) -> Option<u32> {
+        self.allowed.removal.as_ref().map(|r| r.client)
+    }
+
     pub(crate) fn session(&self) -> Option<&str> {
         self.session.as_deref()
     }
 
     /// Whether it may have what `mount` sends: now, or after something changed.
     pub(crate) fn may_hear(&self, mount: &str, config: &MountConfig) -> bool {
-        config.asks().is_some_and(|c| c.url == *self.url)
+        config
+            .asks()
+            .is_some_and(|c| c.is_same_backend(&self.settings))
             && (*self.mount == *mount || self.allowed.mounts.iter().any(|m| m.contains(mount)))
     }
 
@@ -259,7 +275,7 @@ impl Consent {
     pub(crate) fn on(&self, clients: &Arc<AtomicUsize>) -> Option<Self> {
         (!Arc::ptr_eq(&self.counted.0, clients)).then(|| Self {
             allowed: Arc::clone(&self.allowed),
-            url: Arc::clone(&self.url),
+            settings: Arc::clone(&self.settings),
             mount: Arc::clone(&self.mount),
             session: self.session.clone(),
             counted: Counted::new(clients),
@@ -359,11 +375,12 @@ struct State {
 /// One mount's backend.
 pub(crate) struct Backend {
     mount: Box<str>,
-    settings: CallbackConfig,
-    url: Arc<RelayUrl>,
+    settings: Arc<CallbackConfig>,
     /// Never logged.
     secret: Option<String>,
     client: Client,
+    /// Asked in Icecast's format, if it is for that.
+    icecast: Option<icecast::Icecast>,
     /// Random, for this backend in this process.
     key: hmac::Key,
     places: Semaphore,
@@ -435,14 +452,16 @@ impl Backend {
         settings: &CallbackConfig,
         secret: Option<String>,
         authorities: Arc<Authorities>,
+        pending: &Arc<icecast::Pending>,
     ) -> Option<Self> {
         let mut key = [0u8; 32];
         aws_lc_rs::rand::fill(&mut key).ok()?;
         Some(Self {
             mount: mount.into(),
-            settings: settings.clone(),
-            url: Arc::new(settings.url.clone()),
+            settings: Arc::new(settings.clone()),
             secret,
+            icecast: (settings.format == CallbackFormat::Icecast)
+                .then(|| icecast::Icecast::new(mount, settings, &authorities, pending)),
             client: Client::new(settings.url.clone(), authorities),
             key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             places: Semaphore::new(ASKING + WAITING),
@@ -478,6 +497,12 @@ impl Backend {
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn seconds(&self) -> f64 {
         self.micros.load(Ordering::Relaxed) as f64 / 1e6
+    }
+
+    /// Messages about listeners who left, if it is told.
+    pub(crate) fn removed(&self) -> Option<&icecast::Removed> {
+        let told = self.settings.remove_url.is_some();
+        self.icecast.as_ref().filter(|_| told).map(|i| &*i.removed)
     }
 
     /// Questions on their way or waiting.
@@ -527,7 +552,7 @@ impl Backend {
     ) -> Consent {
         Consent {
             allowed,
-            url: Arc::clone(&self.url),
+            settings: Arc::clone(&self.settings),
             mount: Arc::clone(mount),
             session: q.session,
             counted: Counted::new(clients),
@@ -587,6 +612,8 @@ impl Backend {
         let (flight, other) = {
             let mut state = self.state();
             match state.flights.get(&print) {
+                // Such a backend counts: each listener is asked about.
+                _ if self.icecast.is_some() => (None, None),
                 Some(other) => (None, Some(other.clone())),
                 None => {
                     let (done, waiting) = watch::channel(None);
@@ -659,20 +686,13 @@ impl Backend {
     }
 
     async fn ask(&self, q: &Question, peer: Peer, print: Print, limit: Duration) -> Outcome {
-        let body = q.json(&self.mount, peer);
-        let mut headers = "Content-Type: application/json\r\n".to_owned();
-        if let Some(secret) = &self.secret {
-            headers += &format!("Authorization: Bearer {secret}\r\n");
-        }
         let started = Instant::now();
-        let answer = self.client.post(&headers, body.as_bytes(), MAX_ANSWER);
-        let answer = match timeout(limit, answer).await {
-            Ok(Ok((head, _))) if matches!(head.status, 502..=504) => {
-                Err(Trouble::Unavailable(head.status))
-            }
-            Ok(Ok((head, body))) => read_answer(head.status, &body).map_err(Trouble::Answer),
-            Ok(Err(e)) => Err(Trouble::Failure(e)),
-            Err(_) => Err(Trouble::Failure(Failure::Timeout)),
+        let answer = match &self.icecast {
+            Some(i) => i.ask(q, &self.mount, peer, limit).await.map(|a| match a {
+                Some(allowed) => Verdict::Yes(allowed, Duration::ZERO),
+                None => Verdict::No,
+            }),
+            None => self.ask_json(q, peer, limit).await,
         };
         let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.micros.fetch_add(took, Ordering::Relaxed);
@@ -691,10 +711,34 @@ impl Backend {
             Count::Allowed
         });
         let mut state = self.state();
-        state.answers.put(print, outcome.clone(), now, keep);
+        if self.icecast.is_none() {
+            state.answers.put(print, outcome.clone(), now, keep);
+        }
         state.down_until = None;
         state.timeouts.clear();
         outcome
+    }
+
+    async fn ask_json(
+        &self,
+        q: &Question,
+        peer: Peer,
+        limit: Duration,
+    ) -> Result<Verdict, Trouble> {
+        let body = q.json(&self.mount, peer);
+        let mut headers = "Content-Type: application/json\r\n".to_owned();
+        if let Some(secret) = &self.secret {
+            headers += &format!("Authorization: Bearer {secret}\r\n");
+        }
+        let answer = self.client.post(&headers, body.as_bytes(), MAX_ANSWER);
+        match timeout(limit, answer).await {
+            Ok(Ok((head, _))) if matches!(head.status, 502..=504) => {
+                Err(Trouble::Unavailable(head.status))
+            }
+            Ok(Ok((head, body))) => read_answer(head.status, &body).map_err(Trouble::Answer),
+            Ok(Err(e)) => Err(Trouble::Failure(e)),
+            Err(_) => Err(Trouble::Failure(Failure::Timeout)),
+        }
     }
 
     fn in_trouble(&self, why: &Trouble, peer: Peer, now: Instant) -> Outcome {
@@ -724,7 +768,7 @@ impl Backend {
                 "told to try again"
             };
             tracing::warn!(
-                mount = %self.mount, url = %self.url, error = %why, times,
+                mount = %self.mount, url = %self.settings.url, error = %why, times,
                 "no answer about a listener from the callback; listeners are {listeners}"
             );
         }
@@ -737,6 +781,8 @@ impl Backend {
 pub(crate) struct Callbacks {
     backends: RwLock<HashMap<String, Arc<Backend>>>,
     authorities: OnceLock<Arc<Authorities>>,
+    /// What backends are still to be told.
+    pending: Arc<icecast::Pending>,
 }
 
 impl std::fmt::Debug for Callbacks {
@@ -767,9 +813,15 @@ impl Callbacks {
                 secret.filter(|s| !s.is_empty() && s.bytes().all(|b| (b' '..=b'~').contains(&b)));
             let same = before
                 .remove(&m.path)
-                .filter(|b| b.settings == *settings && b.secret == secret);
+                .filter(|b| *b.settings == *settings && b.secret == secret);
             let backend = same.or_else(|| {
-                let new = Backend::new(&m.path, settings, secret, Arc::clone(authorities));
+                let new = Backend::new(
+                    &m.path,
+                    settings,
+                    secret,
+                    Arc::clone(authorities),
+                    &self.pending,
+                );
                 new.map(Arc::new)
             });
             if let Some(backend) = backend {
@@ -782,6 +834,13 @@ impl Callbacks {
         self.backends
             .write()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the backends have been told who left, for `limit` at most.
+    pub(crate) async fn settle(&self, limit: Duration) {
+        if timeout(limit, self.pending.settled()).await.is_err() {
+            tracing::warn!("stopping before the callbacks were told that all listeners left");
+        }
     }
 
     pub(crate) fn of(&self, mount: &str) -> Option<Arc<Backend>> {
@@ -825,6 +884,7 @@ mod tests {
             sub: Some("u1".into()),
             mounts: vec!["/a".parse().unwrap(), "/b/*".parse().unwrap()],
             session_ttl: Some(Duration::from_secs(9)),
+            removal: None,
         };
         assert_eq!(read(all), Ok(Verdict::Yes(allowed, Duration::from_secs(5))));
         assert_eq!(keep(r#"{"allow":true}"#), 30);

@@ -563,6 +563,18 @@ fn callbacks(out: &mut String, ctx: &Ctx) {
         let (mount, s) = (label(mount), backend.seconds());
         let _ = writeln!(out, "{name}{{mount=\"{mount}\"}} {s}");
     }
+    let removed = || backends.iter().filter_map(|(m, b)| Some((m, b.removed()?)));
+    if removed().next().is_some() {
+        let name = "castomatrix_callback_removes_total";
+        let help = "Listeners whose end the callback was told (format = \"icecast\"). lost: it didn't take it, or too many were waiting.";
+        header(out, name, "counter", help);
+        for (mount, r) in removed() {
+            for (result, n) in [("sent", &r.sent), ("lost", &r.lost)] {
+                let (mount, n) = (label(mount), n.load(std::sync::atomic::Ordering::Relaxed));
+                let _ = writeln!(out, "{name}{{mount=\"{mount}\",result=\"{result}\"}} {n}");
+            }
+        }
+    }
     let name = "castomatrix_callback_waiting";
     header(
         out,

@@ -658,6 +658,7 @@ impl Server {
         while loops.join_next().await.is_some() {}
         // Last: nothing hands listeners over any more.
         shards.stop().await;
+        ctx.callbacks.settle(Duration::from_secs(5)).await;
         ctx.access.save_use().await;
         ctx.audit.record(by_server(Event::ServerStopped));
         ctx.audit.close().await;

@@ -47,7 +47,7 @@ pub(crate) fn listed(mount: &MountSettings, client: Option<std::net::IpAddr>) ->
 
 /// How the mount is served: a private one over HTTPS, so that nobody can read the logins. With
 /// `require_tls = false` a request over plain HTTP goes on to [`crate::admission`], which takes
-/// listen keys only.
+/// listen keys only, and what goes to a backend for Icecast.
 fn transport(mount: &MountConfig) -> Transport {
     match mount.settings.access {
         Access::Public => mount.settings.transport,

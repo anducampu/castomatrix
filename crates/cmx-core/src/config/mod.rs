@@ -26,7 +26,7 @@ use thiserror::Error;
 use crate::password::{PREFIX, weakness};
 
 pub use access::{AuthMethod, BasicConfig};
-pub use callback::{CallbackConfig, CallbackFail};
+pub use callback::{CallbackConfig, CallbackFail, CallbackFormat};
 pub use listener_tokens::{ListenerKey, ListenerTokensConfig};
 pub use net::{
     Cidr, ListenAddress, ListenConfig, NetError, Networks, ProxyProtocol, Role, Tls, TrustedProxy,
@@ -777,6 +777,8 @@ pub enum Warning {
     CallbackSecretUnset { mount: String, var: String },
     /// Everybody gets in while the mount's backend doesn't answer.
     CallbackFailsOpen { mount: String },
+    /// A private mount with Icecast's callback format takes every login over plain HTTP.
+    LoginsOverHttp { mount: String },
     /// The mount's name ends like an endpoint of the REST API.
     MountLikeEndpoint { mount: String },
     /// Every client may name any address as its own in forwarding headers.
@@ -841,6 +843,10 @@ impl fmt::Display for Warning {
             Self::CallbackFailsOpen { mount } => write!(
                 f,
                 "mount {mount}: callback_fail = \"allow\" lets everybody in while the backend doesn't answer"
+            ),
+            Self::LoginsOverHttp { mount } => write!(
+                f,
+                "mount {mount}: require_tls = false takes names and passwords over plain HTTP, where anybody on the way can read them; that is for old radios, everybody else should get https:// links"
             ),
             Self::MountLikeEndpoint { mount } => write!(
                 f,
@@ -1390,14 +1396,21 @@ impl Config {
         if !self.has_https_for_listeners() {
             for m in self.mounts.iter().filter(|m| m.is_private()) {
                 // Radios can come all the same.
-                if m.require_tls || m.auth != [AuthMethod::Key] {
+                let over_http = |a: &AuthMethod| {
+                    *a == AuthMethod::Key || *a == AuthMethod::Callback && m.asks_over_http()
+                };
+                if m.require_tls || !m.auth.iter().all(over_http) {
                     out.push(Warning::PrivateWithoutHttps {
                         mount: m.path.clone(),
                     });
                 }
             }
         }
-        for m in self.mounts.iter().filter(|m| !m.require_tls) {
+        for m in self
+            .mounts
+            .iter()
+            .filter(|m| !m.require_tls && m.takes(AuthMethod::Key))
+        {
             out.push(Warning::KeysOverHttp {
                 mount: m.path.clone(),
             });
