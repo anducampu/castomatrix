@@ -41,3 +41,13 @@ As 2.4.4 (`../icecast-2.4.4/README.md`; output in `admin.txt`), except:
 3. **Unknown mount: `404`.** Errors are XML in a format of their own (`<report>`).
 4. `POST` works like `GET`; `HEAD` gets `405`.
 5. A listener that was moved from a fallback to a third mount was still connected 1.5 s after that one's source left.
+
+## URL authentication (2027-01-01)
+
+As 2.4.4 (`../icecast-2.4.4/README.md`; output in `url-auth.txt`), except:
+
+1. **One more field,** `server-instance` (a UUID), after `port`.
+2. **`user` and `pass` only with a login.** `Authorization: Basic Og==` is still in `listener_add` without one, but not in `listener_remove`.
+3. In `listener_remove`, `duration` comes right after `action`. The underscore is escaped (`listener%5fadd`).
+4. The time limit of 3 s ended the session after 3.0 s.
+5. `HEAD`: `405`, but the backend is asked, and told of the end (`duration=0`).

@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::store;
-use crate::pull::Authorities;
+use crate::http_client::Authorities;
 
 mod ask;
 mod cloudflare;

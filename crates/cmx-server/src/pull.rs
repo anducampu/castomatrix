@@ -25,10 +25,10 @@ use tokio::time::{Instant, sleep};
 
 mod dial;
 
-pub(crate) use dial::{Authorities, fetch};
 use dial::{Failure, Settings, Upstream, dial};
 
 use crate::conn::Ctx;
+use crate::http_client::Authorities;
 use crate::mounts::{Kicked, MountRuntime, SourceSlot};
 use crate::session::{End, Session};
 

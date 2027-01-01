@@ -17,6 +17,7 @@ mod cors;
 pub mod fuzzing;
 mod gate;
 mod health;
+mod http_client;
 mod keyed;
 mod listen;
 mod lockout;
@@ -196,7 +197,7 @@ pub struct Server {
     shards: Arc<shards::Shards>,
     check_certificates: Duration,
     /// What relays check `https://` servers against.
-    authorities: pull::Authorities,
+    authorities: http_client::Authorities,
     /// What proving names by DNS needs besides the config.
     outside: tls::dns::Outside,
     /// How long relays that run on demand go on without listeners.
@@ -336,7 +337,7 @@ impl Server {
             secrets,
             shards: Arc::new(shards),
             check_certificates: tls::CHECK_FILES_EVERY,
-            authorities: pull::Authorities::default(),
+            authorities: http_client::Authorities::default(),
             relay_linger: pull::LINGER,
         })
     }

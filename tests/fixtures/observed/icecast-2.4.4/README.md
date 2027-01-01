@@ -158,3 +158,19 @@ Requests with `curl --interface 127.x.y.z` to servers with files written for it.
    - A listener that was moved is listed on the new mount, and its connection ends when that one's source leaves.
 8. **A listener that hears a fallback is listed on the fallback,** no longer on the mount it asked for.
 9. **`killsource`** closes the encoder's connection; the fallback goes on as when it leaves by itself.
+
+## URL authentication (2027-01-01)
+
+What a server asks the backend of `<authentication type="url">` (`listener_add`, `listener_remove`), and what it makes of the answer. `scripts/observe-url-auth.py`, which has a backend of its own and prints
+what that gets; output in `url-auth.txt`.
+
+1. **The question** is a `POST` with `application/x-www-form-urlencoded`: `action=listener_add`, `server`, `port`, `client` (a number), `mount`, `user`, `pass`, `ip`, `agent`, in this order. `user` and `pass` are
+   there, empty, without a login too. In values everything but letters and digits is escaped, in lower case (`%2fu%2emp3`).
+2. **`mount` has the query of the address** (`/u.mp3?token=…`).
+3. **`Authorization: Basic`** has the listener's login; without one, an empty one (`Og==`).
+4. **A listener without a login** is asked about like the others.
+5. **`listener_remove`** has the same fields and the same `client`, and `duration` in whole seconds before `ip`.
+6. **Let in:** if the configured header is in the answer, also with status 403. Without it, or with another value: `401`. So too if the backend isn't there.
+7. **`icecast-auth-timelimit: 3`** ended the session after 2.3 s, and `listener_remove` came with `duration=3`.
+8. A backend that took 6 s was waited for.
+9. `HEAD`: `400`, and the backend isn't asked.

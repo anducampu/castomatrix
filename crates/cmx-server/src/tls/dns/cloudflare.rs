@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::DnsError;
-use crate::pull::{Authorities, fetch};
+use crate::http_client::{Authorities, fetch};
 
 pub(super) const API: &str = "https://api.cloudflare.com/client/v4";
 
