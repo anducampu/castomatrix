@@ -198,7 +198,7 @@ pub(crate) fn render(ctx: &Ctx, nonce: &str, client: Option<IpAddr>) -> String {
         escape(station)
     );
     for m in ctx.mounts.sorted() {
-        if !crate::transport::admits(&m.config().settings, client) {
+        if !crate::transport::listed(&m.config().settings, client) {
             continue;
         }
         card(&mut out, &m, station);

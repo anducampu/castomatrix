@@ -2,7 +2,7 @@
 //! (spec "Receiving metadata": ESP32 radios, widgets).
 //!
 //! - `200` with the event in format v1, `ETag: "<seq>"` and `Cache-Control: max-age=1`, so a
-//!   CDN absorbs polls.
+//!   CDN absorbs polls. Of a private mount nothing may be kept: `private, no-store`.
 //! - `304` without a body when `If-None-Match` holds the current tag (weak `W/"…"` and `*`
 //!   match too, RFC 9110 §13.1.2).
 //! - `204` before the mount's first title: a v1 event needs a `seq`, and a `404` would read as
@@ -12,15 +12,21 @@ use std::time::SystemTime;
 
 use cmx_icy::request::{Method, RequestHead};
 
+use crate::admission::Admitted;
 use crate::cors::Cors;
-use crate::mounts::MountRuntime;
 use crate::response::{self, SERVER};
 
 /// Answers `GET`/`HEAD /<mount>/metadata.json`.
-pub(crate) fn answer(head: &RequestHead, mount: &MountRuntime) -> Vec<u8> {
-    let cors = Cors::of(head, &mount.config().settings.cors_origins);
+pub(crate) fn answer(head: &RequestHead, mount: &Admitted) -> Vec<u8> {
+    let config = mount.config();
+    let cors = Cors::of(head, &config.settings);
+    let cache = if config.is_private() {
+        "private, no-store"
+    } else {
+        "max-age=1"
+    };
     let respond = |status, reason, extra: &[(&str, &str)], body| {
-        respond(head, &cors, status, reason, extra, body)
+        respond(head, &cors, cache, status, reason, extra, body)
     };
     let Some(state) = mount.metadata() else {
         return respond(204, "No Content", &[], None);
@@ -41,13 +47,14 @@ pub(crate) fn answer(head: &RequestHead, mount: &MountRuntime) -> Vec<u8> {
 fn respond(
     head: &RequestHead,
     cors: &Cors<'_>,
+    cache: &str,
     status: u16,
     reason: &str,
     extra: &[(&str, &str)],
     body: Option<&str>,
 ) -> Vec<u8> {
     let mut out = format!(
-        "{} {status} {reason}\r\nServer: {SERVER}\r\nDate: {}\r\nCache-Control: max-age=1\r\n\
+        "{} {status} {reason}\r\nServer: {SERVER}\r\nDate: {}\r\nCache-Control: {cache}\r\n\
          Connection: close\r\nX-Content-Type-Options: nosniff\r\n",
         head.version.as_str(),
         response::http_date(SystemTime::now()),

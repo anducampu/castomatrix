@@ -22,10 +22,11 @@ use cmx_icy::request::{Method, RequestHead, Version};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, sleep_until, timeout};
 
+use crate::admission::Admitted;
 use crate::conn::{Ctx, Peer};
 use crate::cors::Cors;
 use crate::lockout::Key;
-use crate::mounts::{MetaState, MountRuntime};
+use crate::mounts::MetaState;
 use crate::response::{self, SERVER};
 use crate::sessions::Sessions;
 use crate::wire::Wire;
@@ -117,7 +118,7 @@ pub(crate) async fn serve<S>(
     mut stream: S,
     peer: Peer,
     head: RequestHead,
-    mount: Arc<MountRuntime>,
+    mount: Admitted,
     hsts: Option<String>,
     ctx: Arc<Ctx>,
 ) where
@@ -156,6 +157,7 @@ pub(crate) enum End {
     WriteStalled,
     WriteError,
     MountRemoved,
+    LoggedOut,
 }
 
 impl End {
@@ -166,14 +168,20 @@ impl End {
             Self::WriteStalled => "write stalled (client too slow or gone)",
             Self::WriteError => "write error",
             Self::MountRemoved => "mount removed",
+            Self::LoggedOut => "its login is not valid any more",
         }
     }
 }
 
-fn response_head(version: Version, cors: &Cors<'_>) -> String {
+fn response_head(version: Version, cors: &Cors<'_>, private: bool) -> String {
+    let cache = if private {
+        "private, no-store"
+    } else {
+        "no-cache"
+    };
     let mut out = format!(
         "{} 200 OK\r\nServer: {SERVER}\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
-         Cache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\
+         Cache-Control: {cache}, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\
          X-Content-Type-Options: nosniff\r\n",
         version.as_str()
     );
@@ -237,23 +245,30 @@ fn sync_event(session: &str, start_ms: u64) -> String {
 pub(crate) async fn run<S>(
     mut stream: S,
     head: RequestHead,
-    mount: &MountRuntime,
+    admitted: &Admitted,
     hsts: Option<String>,
     sessions: &Sessions,
 ) -> End
 where
     S: AsyncRead + Wire,
 {
+    let (mount, user) = (&***admitted, admitted.user());
     let path = &*mount.path;
     let mut pending_sync = session_param(&head);
     let since = last_event_id(&head);
     let mut removed = mount.removed();
+    // A reload counts as a change too. Watched before looking, so one since the login is seen.
+    let mut changes = mount.chain_changed();
+    changes.borrow_and_update();
+    if mount.admits(user).is_none() {
+        return End::LoggedOut;
+    }
     // The first answer is built here and dropped: a replay can be hundreds of KB, and it
     // holds on to events the history has moved past.
     let (first, mut updates, mut last) = {
         let config = mount.config();
-        let cors = Cors::of(&head, &config.settings.cors_origins);
-        let mut out = response_head(head.version, &cors).into_bytes();
+        let cors = Cors::of(&head, &config.settings);
+        let mut out = response_head(head.version, &cors, config.is_private()).into_bytes();
         if let Some(value) = &hsts {
             out = crate::transport::with_header(out, "Strict-Transport-Security", value);
         }
@@ -342,6 +357,11 @@ where
             }
             // A reload removed the mount.
             () = async { let _ = removed.wait_for(|r| *r).await.map(|_| ()); } => return End::MountRemoved,
+            Ok(()) = changes.changed() => {
+                if mount.admits(user).is_none() {
+                    return End::LoggedOut;
+                }
+            }
             () = sleep_until(keepalive) => {
                 if let Err(end) = write(&mut stream, b": keepalive\n\n").await {
                     return end;
@@ -364,13 +384,13 @@ mod tests {
     use cmx_icy::request::{HeadLimits, parse_head};
     use cmx_meta::Metadata;
 
-    fn mount() -> Arc<MountRuntime> {
+    fn mount() -> Admitted {
         let cfg = cmx_core::config::Config::parse(
             "[[listen]]\naddress = \"127.0.0.1:8080\"\n[[mount]]\npath = \"/live\"\n",
         )
         .unwrap();
         let mounts = crate::mounts::Mounts::new(&cfg, &|_| None, || 0);
-        mounts.get("/live").unwrap()
+        Admitted::for_test(mounts.get("/live").unwrap())
     }
 
     /// Streams opened with no limit still count once a reload sets one.
@@ -406,7 +426,7 @@ mod tests {
         let m = mount();
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let task = {
-            let m = Arc::clone(&m);
+            let m = m.clone();
             tokio::spawn(async move { run(server, req(""), &m, None, &Sessions::new(10)).await })
         };
         let head = read_some(&mut client).await;
@@ -432,7 +452,7 @@ mod tests {
         // A tiny pipe that the client never drains.
         let (_client, server) = tokio::io::duplex(256);
         let task = {
-            let m = Arc::clone(&m);
+            let m = m.clone();
             tokio::spawn(async move { run(server, req(""), &m, None, &Sessions::new(10)).await })
         };
         tokio::task::yield_now().await;
@@ -459,7 +479,7 @@ mod tests {
         let old: Vec<_> = m.history().iter().map(Arc::downgrade).collect();
         let (mut client, server) = tokio::io::duplex(1024 * 1024);
         let task = {
-            let m = Arc::clone(&m);
+            let m = m.clone();
             let head = req("Last-Event-ID: 0\r\n");
             tokio::spawn(async move { run(server, head, &m, None, &Sessions::new(10)).await })
         };
@@ -481,7 +501,7 @@ mod tests {
         let m = mount();
         let (mut client, server) = tokio::io::duplex(1024 * 1024);
         let task = {
-            let m = Arc::clone(&m);
+            let m = m.clone();
             tokio::spawn(async move { run(server, req(""), &m, None, &Sessions::new(10)).await })
         };
         read_some(&mut client).await; // head

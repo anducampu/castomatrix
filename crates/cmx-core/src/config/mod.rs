@@ -6,6 +6,7 @@
 //! prints. That printed form parses back to the same [`Config`], but for the queries of relay
 //! URLs, which are not printed.
 
+pub mod access;
 pub mod net;
 pub mod relay;
 pub mod reload;
@@ -22,6 +23,7 @@ use thiserror::Error;
 
 use crate::password::{PREFIX, weakness};
 
+pub use access::{AuthMethod, BasicConfig};
 pub use net::{
     Cidr, ListenAddress, ListenConfig, NetError, Networks, ProxyProtocol, Role, Tls, TrustedProxy,
     read_cidr_file,
@@ -396,6 +398,9 @@ macro_rules! mount_settings {
             source_password_env: Option<String>,
             metadata_password_env: Option<String>,
             fallback: Option<String>,
+            #[serde(default)]
+            auth: Vec<AuthMethod>,
+            basic: Option<BasicConfig>,
             relay: Option<RelayConfig>,
             latency_profile: Option<LatencyProfile>,
             $( $name: Option<$ty>, )*
@@ -412,6 +417,8 @@ macro_rules! mount_settings {
                     source_password_env: self.source_password_env,
                     metadata_password_env: self.metadata_password_env,
                     fallback: self.fallback,
+                    auth: self.auth,
+                    basic: self.basic,
                     relay: self.relay,
                     settings: MountSettings {
                         latency_profile: $profile,
@@ -498,7 +505,7 @@ mount_settings! { limits, profile =>
     /// Networks that may not, also if `allow_cidrs` has them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     deny_cidrs: Vec<Cidr> = Vec::new(),
-    /// `public`, or `private` (listener authentication, from v0.2).
+    /// `public`, or `private`: listeners log in, and the mount is on no public list.
     access: Access = Access::Public,
 }
 
@@ -631,7 +638,7 @@ pub enum Access {
     /// Anyone.
     #[default]
     Public,
-    /// Listeners need a credential (spec "Listener authentication"), from v0.2.
+    /// Listeners need a credential (spec "Listener authentication").
     Private,
 }
 
@@ -667,9 +674,29 @@ pub struct MountConfig {
     pub fallback: Option<String>,
     #[serde(flatten)]
     pub settings: MountSettings,
+    /// How listeners log in to a private mount.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auth: Vec<AuthMethod>,
+    /// The users of a private mount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basic: Option<BasicConfig>,
     /// Pulls the stream from another server while no encoder publishes here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayConfig>,
+}
+
+impl RawMount {
+    /// A private mount doesn't get `cors_origins = ["*"]` from `[defaults.mount]` or the built-in
+    /// default.
+    fn without_open_cors(mut self, defaults: &MountLayer) -> Self {
+        let access = self.access.or(defaults.access).unwrap_or_default();
+        let inherited = defaults.cors_origins.as_ref();
+        let open = inherited.is_none_or(|list| list.iter().any(|o| o == "*"));
+        if access == Access::Private && self.cors_origins.is_none() && open {
+            self.cors_origins = Some(Vec::new());
+        }
+        self
+    }
 }
 
 /// The file as written, before inheritance.
@@ -723,6 +750,8 @@ pub enum Warning {
     CloudflarePort { addr: std::net::SocketAddr },
     /// Everybody in the mount's `allow_cidrs` is in its `deny_cidrs` too.
     MountForNobody { mount: String },
+    /// Listeners of a private mount need HTTPS, and no `[[listen]]` block for listeners has it.
+    PrivateWithoutHttps { mount: String },
     /// The mount's name ends like an endpoint of the REST API.
     MountLikeEndpoint { mount: String },
     /// Every client may name any address as its own in forwarding headers.
@@ -770,6 +799,10 @@ impl fmt::Display for Warning {
             Self::MountForNobody { mount } => write!(
                 f,
                 "mount {mount}: deny_cidrs has everybody that allow_cidrs lets in, so nobody can listen"
+            ),
+            Self::PrivateWithoutHttps { mount } => write!(
+                f,
+                "mount {mount} is private, which needs HTTPS: no [[listen]] block for listeners has tls or a trusted proxy, so only this machine can listen"
             ),
             Self::MountLikeEndpoint { mount } => write!(
                 f,
@@ -865,7 +898,10 @@ impl Config {
         let mounts = raw
             .mounts
             .into_iter()
-            .map(|m| m.resolve(&raw.defaults.mount, &limits))
+            .map(|m| {
+                m.without_open_cors(&raw.defaults.mount)
+                    .resolve(&raw.defaults.mount, &limits)
+            })
             .collect();
         let mut listen = raw.listen;
         for (i, l) in listen.iter_mut().enumerate() {
@@ -928,7 +964,7 @@ impl Config {
             if !is_env_name(var) {
                 // Not echoed: it may be the password itself.
                 return invalid(format!(
-                    "{purpose}: the value of the *_password_env setting is not an environment variable name (letters, digits and _, not starting with a digit)"
+                    "{purpose}: the value is the name of a secret, and this one is not an environment variable name (letters, digits and _, not starting with a digit)"
                 ));
             }
         }
@@ -1061,12 +1097,7 @@ impl Config {
             // can't read a premium stream's now-playing with a listener's credentials.
             if s.access == Access::Private && s.cors_origins.iter().any(|o| o == "*") {
                 return invalid(format!(
-                    "{path}: a private mount can't allow every origin (cors_origins = [\"*\"], the default); list the allowed origins or set []"
-                ));
-            }
-            if s.access == Access::Private {
-                return invalid(format!(
-                    "{path}: access = \"private\" (listener authentication) is available from v0.2"
+                    "{path}: a private mount can't allow every origin (cors_origins = [\"*\"]); list the allowed origins or set []"
                 ));
             }
             for (field, value) in [
@@ -1122,6 +1153,7 @@ impl Config {
         for mount in &self.mounts {
             self.check_fallback_chain(mount)?;
         }
+        self.validate_access()?;
         self.validate_relays()
     }
 
@@ -1248,6 +1280,9 @@ impl Config {
             if let Some(var) = mount.metadata_password_env.as_deref() {
                 vars.push((format!("mount {} metadata password", mount.path), var));
             }
+            for (_, var) in mount.users() {
+                vars.push((format!("mount {} listener password", mount.path), var));
+            }
         }
         vars
     }
@@ -1309,6 +1344,13 @@ impl Config {
             let (allow, deny) = (&m.settings.allow_cidrs, &m.settings.deny_cidrs);
             if !allow.is_empty() && allow.iter().all(|a| deny.iter().any(|d| d.covers(a))) {
                 out.push(Warning::MountForNobody {
+                    mount: m.path.clone(),
+                });
+            }
+        }
+        if !self.has_https_for_listeners() {
+            for m in self.mounts.iter().filter(|m| m.is_private()) {
+                out.push(Warning::PrivateWithoutHttps {
                     mount: m.path.clone(),
                 });
             }
@@ -2022,19 +2064,6 @@ mod tests {
                 "at most send_buffer",
             ),
             ("notsent_lowat = 0", "greater than 0"),
-            ("access = \"private\"", "can't allow every origin"),
-            (
-                "access = \"private\"\ncors_origins = [\"*\"]",
-                "can't allow every origin",
-            ),
-            (
-                "access = \"private\"\ncors_origins = []",
-                "available from v0.2",
-            ),
-            (
-                "access = \"private\"\ncors_origins = [\"https://radio.example\"]",
-                "available from v0.2",
-            ),
             ("access = \"secret\"", "unknown variant"),
             ("latency_profile = \"ultra\"", "unknown variant"),
             ("max_lag_skips = -1", "invalid value"),

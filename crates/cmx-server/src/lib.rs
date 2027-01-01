@@ -5,6 +5,7 @@
 
 mod access;
 mod admin;
+mod admission;
 mod api;
 mod audit;
 mod conn;
@@ -294,6 +295,8 @@ impl Server {
                 access: access::Access::off(),
                 logins: logins::Logins::new(&cfg.limits),
                 lockout: lockout::Lockout::new(&cfg.limits).with_audit(Arc::clone(&audit)),
+                listener_logins: logins::Logins::for_listeners(&cfg.limits),
+                listener_lockout: lockout::Lockout::new(&cfg.limits).with_audit(Arc::clone(&audit)),
                 audit,
                 started: std::time::SystemTime::now(),
                 readiness: health::Readiness::default(),
@@ -648,6 +651,37 @@ fn shard_count(cfg: &Config) -> usize {
     })
 }
 
+/// The mounts and names of the listeners whose password is the secret `name`.
+fn users_of<'a>(name: &str, cfg: &'a Config) -> Vec<(&'a str, &'a str)> {
+    let private = cfg.mounts.iter().filter(|m| m.is_private());
+    private
+        .flat_map(|m| m.users().map(move |(user, var)| (&*m.path, user, var)))
+        .filter(|(_, _, var)| *var == name)
+        .map(|(path, user, _)| (path, user))
+        .collect()
+}
+
+/// How many clients have to go because of the change `what`, if it is one of who may listen.
+fn logged_out(what: &str, old: &Config, ctx: &Ctx) -> Option<usize> {
+    let clients =
+        |(path, user): (&str, &str)| ctx.mounts.get(path).map_or(0, |m| m.clients_of(user));
+    if let Some(name) = what.strip_prefix("secret ") {
+        return Some(users_of(name, old).into_iter().map(clients).sum());
+    }
+    old.mounts.iter().find_map(|m| {
+        let setting = what.strip_prefix("mount ")?.strip_prefix(&*m.path)?;
+        let setting = setting.strip_prefix(": ")?;
+        if setting == "access" {
+            let m = ctx.mounts.get(&m.path)?;
+            return Some(m.listeners() + m.push_clients());
+        }
+        let user = m
+            .users()
+            .find(|(u, _)| setting == format!("listener {u:?}"))?;
+        Some(clients((&m.path, user.0)))
+    })
+}
+
 /// Applies a reload: plans it, binds new listeners, then switches every setting. Returns the
 /// changes as applied (a failed bind is reported, not fatal; the listeners being removed then
 /// stay), or why nothing was applied. `mode` can ask to change nothing, or only if nobody is
@@ -674,11 +708,18 @@ async fn apply_reload(
         .secrets_file(&**env)
         .map_err(|e| e.to_string())?;
     for name in secrets.changed(&new_secrets) {
+        // Of a listener who could log in so far.
+        let listener = secrets.get(name).is_some() && !users_of(name, &old).is_empty();
         changes.push(cmx_core::config::reload::Change {
             what: format!("secret {}", cmx_core::config::shown_var(name)),
-            detail: "changed in server.secrets_file (new logins)".to_owned(),
+            detail: if listener {
+                "changed in server.secrets_file: listeners who logged in with it are disconnected"
+                    .to_owned()
+            } else {
+                "changed in server.secrets_file (new logins)".to_owned()
+            },
             applied: true,
-            drops: false,
+            drops: listener,
         });
     }
     // Even with nothing changed, a reload re-reads the deny list and the Cloudflare ranges file (its refresh
@@ -717,6 +758,9 @@ async fn apply_reload(
                 c.detail,
                 if source { ", a source" } else { "" }
             );
+        } else if let Some(clients) = logged_out(&c.what, &old, ctx) {
+            somebody |= clients > 0;
+            c.detail = format!("{} ({clients} connected)", c.detail);
         }
     }
     if mode.dry_run {
@@ -929,6 +973,8 @@ fn apply_settings(
     ctx.audit.set_config(cfg.audit);
     ctx.lockout.set_limits(&cfg.limits);
     ctx.logins.set_limits(&cfg.limits);
+    ctx.listener_lockout.set_limits(&cfg.limits);
+    ctx.listener_logins.set_limits(&cfg.limits);
     ctx.push_per_ip.set_max(cfg.limits.max_push_per_ip);
     ctx.sessions.set_max(cfg.limits.max_listeners);
     *ctx.admin_password

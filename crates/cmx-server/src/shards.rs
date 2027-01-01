@@ -345,7 +345,7 @@ pub(crate) mod tests {
             stream,
             peer: Peer::Unix,
             head,
-            mount: ctx.mounts.get(path).unwrap(),
+            mount: crate::admission::Admitted::for_test(ctx.mounts.get(path).unwrap()),
             hsts: None,
             https: false,
             ctx: Arc::clone(ctx),

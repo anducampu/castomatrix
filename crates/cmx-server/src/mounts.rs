@@ -26,6 +26,7 @@ use cmx_meta::json::{PatchV1, PostError};
 use cmx_meta::{Metadata, Origin};
 use tokio::sync::{Notify, watch};
 
+use crate::admission::{User, Users};
 use crate::conn::Peer;
 use crate::logins::Secret;
 use crate::turn::Holder;
@@ -40,13 +41,16 @@ const MAX_RING_BYTES_PER_SEC: u64 = 1_250_000;
 struct Passwords {
     source: Option<Arc<Secret>>,
     metadata: Option<Arc<Secret>>,
+    /// Who may listen, if the mount is private.
+    users: Users,
 }
 
 impl Passwords {
-    fn load(m: &MountConfig, env: &dyn Fn(&str) -> Option<String>) -> Self {
+    fn load(m: &MountConfig, env: &dyn Fn(&str) -> Option<String>, old: Option<&Self>) -> Self {
         Self {
             source: Secret::load(m.source_password_env.as_deref(), env).map(Arc::new),
             metadata: Secret::load(m.metadata_password_env.as_deref(), env).map(Arc::new),
+            users: Users::load(m, env, old.map(|o| &o.users)),
         }
     }
 }
@@ -636,7 +640,7 @@ impl MountRuntime {
             released: Notify::new(),
             settled: Notify::new(),
             vacant: Notify::new(),
-            passwords: RwLock::new(Passwords::load(m, env)),
+            passwords: RwLock::new(Passwords::load(m, env, None)),
             live: watch::Sender::new(None),
             chain_changed: Arc::new(watch::Sender::new(0)),
             left_chain: AtomicU64::new(0),
@@ -746,13 +750,40 @@ impl MountRuntime {
             .clone()
     }
 
+    /// The user of this name who may listen, if the mount is private.
+    pub(crate) fn user(&self, name: &str) -> Option<Arc<User>> {
+        let passwords = self.passwords.read();
+        let passwords = passwords.unwrap_or_else(PoisonError::into_inner);
+        passwords.users.get(name)
+    }
+
+    /// Listeners and metadata clients logged in as `name`.
+    pub(crate) fn clients_of(&self, name: &str) -> usize {
+        let passwords = self.passwords.read();
+        let passwords = passwords.unwrap_or_else(PoisonError::into_inner);
+        passwords.users.clients(name)
+    }
+
+    /// Whether a client that logged in as `user` may have what this mount sends, here or after a
+    /// reload: the user it is here. `Some(None)`: nobody has to log in.
+    pub(crate) fn admits(&self, user: Option<&Arc<User>>) -> Option<Option<Arc<User>>> {
+        if !self.config().is_private() {
+            return Some(user.cloned());
+        }
+        let passwords = self.passwords.read();
+        let passwords = passwords.unwrap_or_else(PoisonError::into_inner);
+        passwords.users.same(user?).map(Some)
+    }
+
     /// Applies reloaded settings (the whole `MountConfig`) and re-reads the passwords. The
     /// ring's buffer and the fallback chains follow in [`Mounts::apply`], which calls this.
     pub(crate) fn reconfigure(&self, cfg: &MountConfig, env: &dyn Fn(&str) -> Option<String>) {
-        *self
+        let mut passwords = self
             .passwords
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Passwords::load(cfg, env);
+            .unwrap_or_else(PoisonError::into_inner);
+        *passwords = Passwords::load(cfg, env, Some(&passwords));
+        drop(passwords);
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(cfg.clone());
     }
 

@@ -20,6 +20,7 @@ pub(crate) mod group;
 
 use group::{Member, SendNow};
 
+use crate::admission::User;
 use crate::conn::{Ctx, Listener, Peer};
 use crate::metrics::Lane;
 use crate::mounts::{Announced, ListenerSlot, LiveInfo, MountRuntime};
@@ -57,6 +58,7 @@ pub(crate) enum End {
     MountRemoved,
     /// Through the API.
     Disconnected,
+    LoggedOut,
 }
 
 impl End {
@@ -73,6 +75,7 @@ impl End {
             Self::WriteError => "write error",
             Self::MountRemoved => "mount removed",
             Self::Disconnected => "disconnected by an operator",
+            Self::LoggedOut => "its login is not valid any more",
         }
     }
 }
@@ -108,6 +111,8 @@ pub(crate) struct Playing<S> {
     slot: ListenerSlot,
     /// Its place in the list of listeners, through which it can be told to leave.
     session: SessionGuard,
+    /// Who it is, on a private mount.
+    user: Option<Arc<User>>,
 }
 
 impl<S> Playing<S> {
@@ -135,6 +140,7 @@ impl<S> Playing<S> {
             unwritten: self.unwritten,
             slot: self.slot,
             session: self.session,
+            user: self.user,
         })
     }
 }
@@ -155,6 +161,7 @@ where
         https,
         ctx,
     } = request;
+    let (mount, user) = mount.into_parts();
     let version = head.version;
     let head_only = head.method == Method::Head;
     let path = &mount.path;
@@ -185,6 +192,12 @@ where
             let mut live = mount.live();
             let _ = timeout(DEMAND_WAIT, live.wait_for(Option::is_some)).await;
         }
+    }
+    // A reload since it logged in, which may be as long ago as the wait.
+    if mount.admits(user.as_ref()).is_none() {
+        let r = crate::admission::Denied::Login.answer(&head, settings, false);
+        reply(&mut stream, &r).await;
+        return None;
     }
     let Some((at, info)) = pick(&chain, None, true) else {
         let r = response::simple(
@@ -348,6 +361,7 @@ where
         slot,
         session: guard,
         mount,
+        user,
     })
 }
 
@@ -405,7 +419,7 @@ async fn close<S: Wire>(l: &mut Playing<S>, end: End) {
     log_end(l, end);
     let wait = match end {
         // It may be one that takes nothing.
-        End::Disconnected => Duration::from_millis(300),
+        End::Disconnected | End::LoggedOut => Duration::from_millis(300),
         _ => Duration::from_secs(1),
     };
     let _ = timeout(wait, l.stream.shutdown()).await;
@@ -483,6 +497,10 @@ where
                     return End::MountRemoved.into();
                 }
                 l.chain_changed.borrow_and_update();
+                match l.mount.admits(l.user.as_ref()) {
+                    Some(user) => l.user = user,
+                    None => return End::LoggedOut.into(),
+                }
                 // The change can be seen before the relay has copied what the source pushed
                 // just before it.
                 relay.ring.refresh();
@@ -705,6 +723,7 @@ fn relocate<S>(l: &mut Playing<S>) -> bool {
         let config = to.config();
         crate::transport::admits(&config.settings, l.peer.address())
             && crate::transport::carries(&config.settings, https)
+            && to.admits(l.user.as_ref()).is_some()
             && pick(&l.ctx.mounts.chain(&to.path), None, true)
                 .is_some_and(|(_, next)| can_continue(&l.playing, &next))
             && l.slot.go_to(to)
@@ -721,8 +740,12 @@ fn relocate<S>(l: &mut Playing<S>) -> bool {
     l.fallback_override = config.settings.fallback_override;
     l.max_lag_skips = config.settings.max_lag_skips;
     l.chain_changed = to.chain_changed();
-    l.chain_changed.borrow_and_update();
+    // Once more: a reload may have come between looking and subscribing.
+    l.chain_changed.mark_changed();
     tracing::debug!(from = %old.path, to = %to.path, peer = %l.peer, "listener moved by an operator");
+    if let Some(user) = to.admits(l.user.as_ref()) {
+        l.user = user;
+    }
     l.mount = to;
     true
 }

@@ -156,6 +156,18 @@ latency_profile = "low"
 cors_origins = []
 # allow_cidrs = ["192.0.2.0/24"]   # only these may listen; deny_cidrs: these may not
 
+# A private mount: listeners log in with a user name and password, over HTTPS (this server's, or that
+# of a proxy in trusted_proxies). It is not on the status page, and its titles need the login too.
+# [[mount]]
+# path = "/studio"
+# source_password_env = "CMX_SOURCE_STUDIO"
+# access = "private"
+# auth = ["basic"]
+# cors_origins = ["https://www.example.com"]  # pages that may log in; never ["*"] here
+# [mount.basic.users]              # user name = the name of the secret with the password
+# ana = "CMX_LISTEN_ANA"
+# "front desk" = "CMX_LISTEN_DESK"
+
 # A mount that takes its stream from another server (Icecast, Castomatrix or another ICY server).
 # An encoder that publishes here replaces the relay, and gives the mount back when it leaves.
 # [[mount]]

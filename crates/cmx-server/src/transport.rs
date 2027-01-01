@@ -1,7 +1,7 @@
 //! Which of a mount's clients may use plain HTTP, which HTTPS, and who is sent from one to the
 //! other (spec "Network listeners" → per mount). For listening and the mount's metadata channels.
 
-use cmx_core::config::{Config, ListenConfig, MountSettings, RedirectToHttps, Transport};
+use cmx_core::config::{Access, Config, ListenConfig, MountSettings, RedirectToHttps, Transport};
 use cmx_icy::request::{Method, RequestHead};
 
 use crate::response;
@@ -15,6 +15,8 @@ pub(crate) struct Way<'a> {
     pub(crate) certificates: &'a Certificates,
     /// The client speaks HTTPS, with us or with a trusted proxy.
     pub(crate) https: bool,
+    /// It is on this machine: nobody is in between, also without HTTPS.
+    pub(crate) local: bool,
     /// The client's address, if it has one.
     pub(crate) client: Option<std::net::IpAddr>,
 }
@@ -36,9 +38,22 @@ pub(crate) fn admits(mount: &MountSettings, client: Option<std::net::IpAddr>) ->
     !on(&mount.deny_cidrs) && (mount.allow_cidrs.is_empty() || on(&mount.allow_cidrs))
 }
 
+/// Whether the mount is on the lists that everybody can see (status page and JSON), for this client.
+pub(crate) fn listed(mount: &MountSettings, client: Option<std::net::IpAddr>) -> bool {
+    mount.access == Access::Public && admits(mount, client)
+}
+
+/// How the mount is served: a private one over HTTPS, so that nobody can read the logins.
+fn transport(mount: &MountSettings) -> Transport {
+    match mount.access {
+        Access::Public => mount.transport,
+        Access::Private => Transport::HttpsOnly,
+    }
+}
+
 /// Whether the mount may be heard over this kind of connection.
 pub(crate) fn carries(mount: &MountSettings, https: bool) -> bool {
-    match mount.transport {
+    match transport(mount) {
         Transport::Any => true,
         Transport::HttpsOnly => https,
         Transport::HttpOnly => !https,
@@ -80,10 +95,12 @@ impl Way<'_> {
             if let Some(l) = location {
                 extra.push(("Location", l));
             }
-            let origin = crate::cors::Cors::of(head, &mount.cors_origins);
+            let origin = crate::cors::Cors::of(head, mount);
             if cors {
                 extra.extend(origin.allow.map(|a| ("Access-Control-Allow-Origin", a)));
                 extra.extend(origin.vary.then_some(("Vary", "Origin")));
+                let login = ("Access-Control-Allow-Credentials", "true");
+                extra.extend(origin.credentials.then_some(login));
             }
             let head_only = head.method == Method::Head;
             response::simple(head.version, status, reason, &extra, text, head_only)
@@ -92,7 +109,10 @@ impl Way<'_> {
         if !admits(mount, self.client) {
             return refused("this mount is not for your address\n");
         }
-        match (self.https, mount.transport) {
+        if self.local && mount.access == Access::Private {
+            return None;
+        }
+        match (self.https, transport(mount)) {
             (true, Transport::HttpOnly) => {
                 return refused("this mount is served over plain HTTP only: use http://\n");
             }
@@ -121,7 +141,7 @@ impl Way<'_> {
             }
             tracing::debug!(path = %head.path, "not redirected to HTTPS: no certificate or hostnames entry for the requested host");
         }
-        if mount.transport == Transport::HttpsOnly {
+        if transport(mount) == Transport::HttpsOnly {
             return refused("this mount is served over HTTPS only: use https://\n");
         }
         None
@@ -178,6 +198,7 @@ mod tests {
             listen: &cfg.listen[0],
             certificates: &Certificates::default(),
             https,
+            local: false,
             client: None,
         };
         way.instead(&head(raw), &cfg.mounts[0].settings, false)

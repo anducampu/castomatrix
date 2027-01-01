@@ -86,6 +86,30 @@ fn table(cfg: &Config) -> Result<toml::Table, ConfigError> {
     super::from_toml(&text)
 }
 
+/// Users of a mount that stays private: added, removed, or with another secret.
+fn listener_changes(old: &super::MountConfig, new: &super::MountConfig) -> Vec<Change> {
+    if !old.is_private() || !new.is_private() {
+        return Vec::new();
+    }
+    let (a, b): (BTreeMap<_, _>, BTreeMap<_, _>) = (old.users().collect(), new.users().collect());
+    let names: std::collections::BTreeSet<&str> = a.keys().chain(b.keys()).copied().collect();
+    let change = |name: &str| {
+        let (detail, drops) = match (a.get(name), b.get(name)) {
+            (x, y) if x == y => return None,
+            (None, _) => ("added", false),
+            (_, None) => ("removed: disconnected", true),
+            _ => ("has another secret: disconnected", true),
+        };
+        Some(Change {
+            what: format!("mount {}: listener {name:?}", new.path),
+            detail: detail.to_owned(),
+            applied: true,
+            drops,
+        })
+    };
+    names.into_iter().filter_map(change).collect()
+}
+
 /// Plans switching from `old` to `new` (both valid).
 pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
     let (a, b) = (table(old)?, table(new)?);
@@ -177,10 +201,13 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
             });
             continue;
         };
-        // Apart from the rest: its URL is not shown as it is.
+        // Apart from the rest: its URL is not shown as it is, nor are the names of secrets, which
+        // may be passwords by mistake.
         let without_relay = |m: &super::MountConfig| {
             let mut m = m.clone();
             m.relay = None;
+            m.auth.clear();
+            m.basic = None;
             Value::try_from(m).ok()
         };
         if m.relay != n.relay {
@@ -201,6 +228,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
                 drops: false,
             });
         }
+        changes.extend(listener_changes(m, n));
         let (mv, nv) = (without_relay(m), without_relay(n));
         let mut d = Vec::new();
         diff_values("", mv.as_ref(), nv.as_ref(), &mut d);
@@ -211,13 +239,17 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
                 k if k.ends_with("_password_env") => format!(
                     "{o} → {nn} (read now; an environment variable's new value needs a restart, server.secrets_file is read on every reload)"
                 ),
+                "access" if n.is_private() => {
+                    format!("{o} → {nn} (its listeners are disconnected and have to log in)")
+                }
                 _ => format!("{o} → {nn} (new connections and source sessions)"),
             };
+            let drops = key == "access" && n.is_private();
             changes.push(Change {
                 what: format!("mount {}: {key}", m.path),
                 detail,
                 applied: true,
-                drops: false,
+                drops,
             });
         }
     }
@@ -324,6 +356,35 @@ path = "/auto"
         assert_eq!(p.config, cfg(&new), "everything applies");
         let name = p.changes.iter().find(|c| c.what == "server.name").unwrap();
         assert_eq!(name.detail, "\"A\" → \"B\"");
+    }
+
+    #[test]
+    fn who_loses_a_private_mount_is_told() {
+        let private = |users: &str| {
+            let on = format!(
+                "icy_name = \"Live\"\naccess = \"private\"\nauth = [\"basic\"]\n[mount.basic.users]\n{users}"
+            );
+            cfg(&BASE.replace("icy_name = \"Live\"", &on))
+        };
+        let seen = |old: &Config, new: &Config| -> Vec<(String, bool)> {
+            let p = plan(old, new).unwrap();
+            assert!(!format!("{:?}", p.changes).contains("SuperSecretPw1"));
+            p.changes.into_iter().map(|c| (c.what, c.drops)).collect()
+        };
+        let old = private("ana = \"A\"\nbo = \"B\"\ncy = \"C\"");
+        let new = private("ana = \"A\"\nbo = \"SuperSecretPw1\"\ndi = \"D\"");
+        let listener = |n: &str, drops| (format!("mount /live: listener {n:?}"), drops);
+        assert_eq!(
+            seen(&old, &new),
+            [
+                listener("bo", true),
+                listener("cy", true),
+                listener("di", false)
+            ]
+        );
+        let access = |drops| ("mount /live: access".to_owned(), drops);
+        assert!(seen(&cfg(BASE), &new).contains(&access(true)));
+        assert!(seen(&new, &cfg(BASE)).contains(&access(false)));
     }
 
     #[test]

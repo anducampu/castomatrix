@@ -3,9 +3,10 @@
 //!
 //! A mount's `cors_origins` decides: `["*"]` sends `Access-Control-Allow-Origin: *`; a list
 //! echoes the request's `Origin` only when it is listed, always with `Vary: Origin` so caches
-//! keep answers per origin apart; `[]` sends nothing. Credentials are never allowed.
+//! keep answers per origin apart; `[]` sends nothing. Only a private mount lets a page send a login, and
+//! only a listed one: it never has `["*"]`.
 
-use cmx_core::config::{Config, MountConfig};
+use cmx_core::config::{Access, Config, MountConfig, MountSettings};
 use cmx_icy::request::{RequestHead, Version};
 
 use crate::response::SERVER;
@@ -20,6 +21,8 @@ pub(crate) struct Cors<'a> {
     pub(crate) allow: Option<&'a str>,
     /// The answer depends on `Origin`.
     pub(crate) vary: bool,
+    /// The page may send the listener's login.
+    pub(crate) credentials: bool,
 }
 
 impl<'a> Cors<'a> {
@@ -28,11 +31,14 @@ impl<'a> Cors<'a> {
         Self::for_lists(std::iter::once(origins), origin)
     }
 
-    /// For a document covering every mount (status JSON): `*` if any mount allows every
+    /// For a document covering every public mount (status JSON): `*` if any mount allows every
     /// site, else the request's origin if some mount lists it.
     pub(crate) fn for_all(mounts: &[MountConfig], origin: Option<&'a str>) -> Self {
         Self::for_lists(
-            mounts.iter().map(|m| m.settings.cors_origins.as_slice()),
+            mounts
+                .iter()
+                .filter(|m| !m.is_private())
+                .map(|m| m.settings.cors_origins.as_slice()),
             origin,
         )
     }
@@ -45,16 +51,38 @@ impl<'a> Cors<'a> {
             return Self {
                 allow: Some("*"),
                 vary: false,
+                credentials: false,
             };
         }
         let vary = lists.clone().any(|l| !l.is_empty());
         let allow = origin.filter(|o| lists.clone().any(|l| l.iter().any(|x| x == o)));
-        Self { allow, vary }
+        Self {
+            allow,
+            vary,
+            credentials: false,
+        }
     }
 
-    /// For `head`'s `Origin` header.
-    pub(crate) fn of(head: &'a RequestHead, origins: &[String]) -> Self {
-        Self::for_mount(origins, head.header_str("origin"))
+    /// For `head`'s `Origin` header, on a channel of a mount with these settings.
+    pub(crate) fn of(head: &'a RequestHead, settings: &MountSettings) -> Self {
+        let cors = Self::for_mount(&settings.cors_origins, head.header_str("origin"));
+        let private = settings.access == Access::Private;
+        Self {
+            // The config doesn't allow `*` there.
+            allow: cors.allow.filter(|a| !private || *a != "*"),
+            credentials: private && cors.allow.is_some(),
+            ..cors
+        }
+    }
+
+    /// Adds the header lines to a complete response.
+    pub(crate) fn add_to(&self, mut response: Vec<u8>) -> Vec<u8> {
+        let mut lines = String::new();
+        self.write(&mut lines, None);
+        if let Some(end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+            response.splice(end + 2..end + 2, lines.into_bytes());
+        }
+        response
     }
 
     /// Appends the response header lines (each ending in CRLF). `expose`: response headers
@@ -64,6 +92,9 @@ impl<'a> Cors<'a> {
             out.push_str("Access-Control-Allow-Origin: ");
             out.push_str(a);
             out.push_str("\r\n");
+            if self.credentials {
+                out.push_str("Access-Control-Allow-Credentials: true\r\n");
+            }
             if let Some(e) = expose {
                 out.push_str("Access-Control-Expose-Headers: ");
                 out.push_str(e);
@@ -83,10 +114,14 @@ pub(crate) fn channel_mount<'c>(path: &str, cfg: &'c Config) -> Option<&'c Mount
         .find_map(|suffix| path.strip_suffix(suffix).and_then(|m| cfg.mount(m)))
 }
 
-/// `204` answer to a preflight `OPTIONS` on a JSON channel of a mount with `origins`. Without
+/// `204` answer to a preflight `OPTIONS` on a JSON channel of a mount (`None`: there is none). Without
 /// an allowed origin there are no CORS headers, so the browser blocks the real request.
-pub(crate) fn preflight(version: Version, head: &RequestHead, origins: &[String]) -> Vec<u8> {
-    let cors = Cors::of(head, origins);
+pub(crate) fn preflight(
+    version: Version,
+    head: &RequestHead,
+    mount: Option<&MountSettings>,
+) -> Vec<u8> {
+    let cors = mount.map_or_else(|| Cors::for_mount(&[], None), |m| Cors::of(head, m));
     let mut out = format!(
         "{} 204 No Content\r\nServer: {SERVER}\r\nConnection: close\r\n",
         version.as_str()
@@ -95,8 +130,13 @@ pub(crate) fn preflight(version: Version, head: &RequestHead, origins: &[String]
     if cors.allow.is_some() {
         out.push_str(
             "Access-Control-Allow-Methods: GET, HEAD\r\n\
-             Access-Control-Allow-Headers: Last-Event-ID, If-None-Match\r\n",
+             Access-Control-Allow-Headers: Last-Event-ID, If-None-Match",
         );
+        out.push_str(if cors.credentials {
+            ", Authorization\r\n"
+        } else {
+            "\r\n"
+        });
         out.push_str("Access-Control-Max-Age: ");
         out.push_str(PREFLIGHT_MAX_AGE);
         out.push_str("\r\n");
@@ -128,7 +168,8 @@ mod tests {
                 c,
                 Cors {
                     allow: Some("*"),
-                    vary: false
+                    vary: false,
+                    credentials: false,
                 }
             );
         }
@@ -165,7 +206,8 @@ mod tests {
             c,
             Cors {
                 allow: None,
-                vary: false
+                vary: false,
+                credentials: false,
             }
         );
         assert_eq!(lines(c, Some("ETag")), "");

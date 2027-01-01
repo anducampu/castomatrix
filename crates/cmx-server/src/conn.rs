@@ -32,6 +32,9 @@ pub(crate) struct Ctx {
     pub(crate) logins: crate::logins::Logins,
     /// Wrong-login counts per client address (source and admin).
     pub(crate) lockout: crate::lockout::Lockout,
+    /// The same two for the listeners of private mounts ([`crate::admission`]).
+    pub(crate) listener_logins: crate::logins::Logins,
+    pub(crate) listener_lockout: crate::lockout::Lockout,
     /// When the server started (`server_start` in status JSON).
     pub(crate) started: std::time::SystemTime,
     /// Server-wide counters for `/metrics`.
@@ -150,7 +153,7 @@ pub(crate) struct Listener<S> {
     pub(crate) stream: S,
     pub(crate) peer: Peer,
     pub(crate) head: RequestHead,
-    pub(crate) mount: Arc<crate::mounts::MountRuntime>,
+    pub(crate) mount: crate::admission::Admitted,
     /// `Strict-Transport-Security` for the answer.
     pub(crate) hsts: Option<String>,
     /// How it came, also if a trusted proxy says so.
@@ -495,12 +498,17 @@ where
         }
         _ => None,
     };
+    // On this machine or through HTTPS, so that nobody in between can read a login.
+    let direct = (named.is_none() && !trust.trusts_peer(proxy_peer)).then_some(proxy_peer);
+    let private = crate::api::is_private(https, direct, &head);
+    let mut admitted = None;
     if let Some((mount, cors)) = channel {
         let way = crate::transport::Way {
             cfg: &ctx.cfg(),
             listen: &listen,
             certificates: &ctx.tls.certificates(),
             https,
+            local: private,
             client: peer.address(),
         };
         if !crate::transport::admits(&mount.config().settings, way.client) {
@@ -510,6 +518,17 @@ where
         if let Some(r) = way.instead(&head, &mount.config().settings, cors) {
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
+        }
+        let config = mount.config();
+        let tokens = matches!(routed, Ok(Route::Api { .. }));
+        // Boxed: in place it would make every connection's future bigger.
+        match Box::pin(crate::admission::admit(&ctx, mount, &head, peer, tokens)).await {
+            Ok(a) => admitted = Some(a),
+            Err(denied) => {
+                let r = denied.answer(&head, &config.settings, cors);
+                reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
+                return None;
+            }
         }
     }
     let r = match routed {
@@ -534,14 +553,13 @@ where
             return None;
         }
         Ok(Route::Admin { endpoint }) => {
-            let direct = (named.is_none() && !trust.trusts_peer(proxy_peer)).then_some(proxy_peer);
             let request = crate::admin::Request {
                 head: &head,
                 endpoint: &endpoint,
                 peer,
                 listen: &listen,
                 https,
-                private: crate::api::is_private(https, direct, &head),
+                private,
             };
             let r = Box::pin(crate::admin::answer(request, &ctx)).await;
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
@@ -558,10 +576,9 @@ where
             return None;
         }
         Ok(Route::MountMetadata {
-            mount,
-            snapshot: false,
+            snapshot: false, ..
         }) => {
-            let Some(mount) = ctx.mounts.get(&mount) else {
+            let Some(mount) = admitted else {
                 reply_with(
                     &mut stream,
                     gone(version, head_only),
@@ -575,11 +592,8 @@ where
             Box::pin(crate::sse::serve(stream, peer, head, mount, hsts, ctx)).await;
             return None;
         }
-        Ok(Route::MountMetadata {
-            mount,
-            snapshot: true,
-        }) => {
-            let Some(mount) = ctx.mounts.get(&mount) else {
+        Ok(Route::MountMetadata { snapshot: true, .. }) => {
+            let Some(mount) = admitted else {
                 reply_with(
                     &mut stream,
                     gone(version, head_only),
@@ -601,21 +615,19 @@ where
         }
         Ok(Route::Preflight { path }) => {
             let cfg = ctx.cfg();
-            let origins = crate::cors::channel_mount(&path, &cfg)
-                .map_or(&[][..], |m| m.settings.cors_origins.as_slice());
-            let r = crate::cors::preflight(version, &head, origins);
+            let mount = crate::cors::channel_mount(&path, &cfg).map(|m| &m.settings);
+            let r = crate::cors::preflight(version, &head, mount);
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }
         Ok(Route::Api { .. }) => {
-            let direct = (named.is_none() && !trust.trusts_peer(proxy_peer)).then_some(proxy_peer);
-            let private = crate::api::is_private(https, direct, &head);
             let r = Box::pin(crate::api::serve(
                 &mut stream,
                 peer,
                 &head,
                 buf,
                 private,
+                admitted,
                 &ctx,
             ))
             .await;
@@ -643,8 +655,8 @@ where
             reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
             return None;
         }
-        Ok(Route::Listen { mount }) => {
-            let Some(mount) = ctx.mounts.get(&mount) else {
+        Ok(Route::Listen { .. }) => {
+            let Some(mount) = admitted else {
                 reply_with(
                     &mut stream,
                     gone(version, head_only),

@@ -15,6 +15,7 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{JSON, credential, error, error_body, json, read_body, unauthorized};
+use crate::admission::Admitted;
 use crate::conn::{Ctx, Peer};
 use crate::logins::{Login, Logins};
 use crate::metrics::AuthKind;
@@ -28,19 +29,24 @@ struct History<'a> {
     events: Vec<cmx_meta::json::EventV1<'a>>,
 }
 
-/// Answers `GET`, `HEAD` and `OPTIONS` on the history. Web sites may read it if the mount says so.
-pub(crate) fn history_answer(head: &RequestHead, mount: &MountRuntime) -> Vec<u8> {
-    let origins = &mount.config().settings.cors_origins;
-    if head.method == Method::Options {
-        return crate::cors::preflight(head.version, head, origins);
-    }
-    let cors = crate::cors::Cors::of(head, origins);
+/// Answers `OPTIONS` on the history. Web sites may read it if the mount says so.
+pub(crate) fn history_preflight(head: &RequestHead, mount: &MountRuntime) -> Vec<u8> {
+    crate::cors::preflight(head.version, head, Some(&mount.config().settings))
+}
+
+/// Answers `GET` and `HEAD` on the history.
+pub(crate) fn history_answer(head: &RequestHead, mount: &Admitted) -> Vec<u8> {
+    let config = mount.config();
+    let cors = crate::cors::Cors::of(head, &config.settings);
     let mut extra = Vec::new();
     if let Some(a) = cors.allow {
         extra.push(("Access-Control-Allow-Origin", a));
     }
     if cors.vary {
         extra.push(("Vary", "Origin"));
+    }
+    if cors.credentials {
+        extra.push(("Access-Control-Allow-Credentials", "true"));
     }
     response::with_type(head.version, 200, "OK", JSON, &extra, &history(mount))
 }

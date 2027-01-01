@@ -35,6 +35,8 @@ use crate::response;
 
 /// Logins that may wait for a hash, the one being checked included.
 const QUEUE: usize = 16;
+/// The same for listeners, who all come back at once after a restart.
+const LISTENER_QUEUE: usize = 64;
 
 /// A configured password. Never printed.
 pub(crate) enum Secret {
@@ -45,6 +47,8 @@ pub(crate) enum Secret {
 
 pub(crate) struct HashedSecret {
     hash: Hashed,
+    /// The hash as it was written.
+    text: Box<str>,
     /// Random, for this secret in this process.
     key: hmac::Key,
     /// Of the last password that matched.
@@ -71,9 +75,19 @@ impl Secret {
         aws_lc_rs::rand::fill(&mut key).ok()?;
         Some(Self::Hashed(Box::new(HashedSecret {
             hash,
+            text: value.into(),
             key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             known: RwLock::new(None),
         })))
+    }
+
+    /// Whether the config gives both the same value.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Plain(a), Self::Plain(b)) => constant_time_eq(a, b),
+            (Self::Hashed(a), Self::Hashed(b)) => a.text == b.text,
+            _ => false,
+        }
     }
 
     /// Whether `candidate` is right, if that can be said without hashing. Constant-time.
@@ -122,6 +136,8 @@ pub(crate) struct Logins {
     turn: Arc<Semaphore>,
     /// Quick checks that missed, per address.
     misses: Lockout,
+    /// Nobody's password, hashed when the first listener needs it.
+    nobody: tokio::sync::OnceCell<Arc<Secret>>,
     /// Hashes computed and logins turned away, for `/metrics`.
     pub(crate) hashed: AtomicU64,
     pub(crate) busy: AtomicU64,
@@ -129,10 +145,19 @@ pub(crate) struct Logins {
 
 impl Logins {
     pub(crate) fn new(limits: &Limits) -> Self {
+        Self::with_queue(limits, QUEUE)
+    }
+
+    pub(crate) fn for_listeners(limits: &Limits) -> Self {
+        Self::with_queue(limits, LISTENER_QUEUE)
+    }
+
+    fn with_queue(limits: &Limits, queue: usize) -> Self {
         Self {
-            waiting: Arc::new(Semaphore::new(QUEUE)),
+            waiting: Arc::new(Semaphore::new(queue)),
             turn: Arc::new(Semaphore::new(1)),
             misses: Lockout::quiet(limits),
+            nobody: tokio::sync::OnceCell::new(),
             hashed: AtomicU64::new(0),
             busy: AtomicU64::new(0),
         }
@@ -180,6 +205,25 @@ impl Logins {
             ctx.metrics.auth_failed(kind);
         }
         (login, None)
+    }
+
+    /// Checks a listener's password against the user's secret; `None`: there is no such user. A wrong
+    /// one costs one hash either way, also if the secret is not hashed.
+    pub(crate) async fn check_listener(
+        &self,
+        lockout: &Lockout,
+        peer: Peer,
+        secret: Option<&Arc<Secret>>,
+        candidate: &[u8],
+    ) -> Login {
+        let mut secrets: Vec<Arc<Secret>> = secret.into_iter().cloned().collect();
+        if !matches!(secrets.first().map(|s| &**s), Some(Secret::Hashed(_))) {
+            let Ok(nobody) = self.nobody.get_or_try_init(nobody).await else {
+                return Login::Busy;
+            };
+            secrets.push(Arc::clone(nobody));
+        }
+        self.run(lockout, peer, &secrets, candidate).await
     }
 
     async fn run(
@@ -252,6 +296,19 @@ impl Logins {
     }
 }
 
+/// A hash that no password has.
+async fn nobody() -> Result<Arc<Secret>, ()> {
+    let make = || {
+        let mut random = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut random).ok()?;
+        let password: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let hash = cmx_core::password::hash(&password).ok()?;
+        Secret::load(Some("nobody"), &|_| Some(hash.clone())).map(Arc::new)
+    };
+    let made = tokio::task::spawn_blocking(make).await;
+    made.ok().flatten().ok_or(())
+}
+
 /// `503` for [`Login::Busy`].
 pub(crate) fn busy(version: Version) -> Vec<u8> {
     response::simple(
@@ -281,6 +338,29 @@ mod tests {
         // The hash itself is not a password.
         assert!(!s.matches_fast(hash.as_bytes()) && !s.matches_slow(hash.as_bytes()));
         assert_eq!(format!("{s:?}"), "Secret(<redacted>)");
+    }
+
+    /// The time a wrong login takes must not tell which users there are.
+    #[tokio::test]
+    async fn every_wrong_listener_login_costs_one_hash() {
+        let (lockout, logins) = limited(100);
+        let plain =
+            Arc::new(Secret::load(Some("X"), &|_| Some("a-plain-password".into())).unwrap());
+        let [hashed] = hashed("a-hashed-password");
+        for (secret, right) in [
+            (None, None),
+            (Some(&plain), Some("a-plain-password")),
+            (Some(&hashed), Some("a-hashed-password")),
+        ] {
+            let before = logins.hashed.load(Ordering::Relaxed);
+            let wrong = logins.check_listener(&lockout, peer(1), secret, b"a-wrong-password");
+            assert_eq!(wrong.await, Login::Wrong);
+            assert_eq!(logins.hashed.load(Ordering::Relaxed) - before, 1);
+            if let Some(pw) = right {
+                let login = logins.check_listener(&lockout, peer(1), secret, pw.as_bytes());
+                assert_eq!(login.await, Login::Ok);
+            }
+        }
     }
 
     fn peer(last: u8) -> Peer {

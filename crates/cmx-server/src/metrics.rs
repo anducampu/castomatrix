@@ -176,12 +176,14 @@ pub(crate) enum AuthKind {
     Source,
     Admin,
     Api,
+    /// Of a private mount.
+    Listener,
 }
 
 /// Server-wide counters.
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
-    auth_failures: [AtomicU64; 3],
+    auth_failures: [AtomicU64; 4],
     /// Connections so far; of those, encoders that got on a mount. And streams of relays.
     pub(crate) connections: AtomicU64,
     pub(crate) sources: AtomicU64,
@@ -403,9 +405,9 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         &mut out,
         "castomatrix_auth_failures_total",
         "counter",
-        "Failed logins, by endpoint: source (ingest), admin (/admin/*, updinfo), api (/api/*).",
+        "Failed logins, by endpoint: source (ingest), admin (/admin/*, updinfo), api (/api/*), listener (private mounts).",
     );
-    for (i, kind) in ["source", "admin", "api"].iter().enumerate() {
+    for (i, kind) in ["source", "admin", "api", "listener"].iter().enumerate() {
         let n = ctx.metrics.auth_failures[i].load(Ordering::Relaxed);
         let _ = writeln!(
             out,
@@ -418,14 +420,16 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         "counter",
         "Addresses locked out after repeated failed logins.",
     );
-    let _ = writeln!(out, "castomatrix_lockouts_total {}", ctx.lockout.lockouts());
+    let n = ctx.lockout.lockouts() + ctx.listener_lockout.lockouts();
+    let _ = writeln!(out, "castomatrix_lockouts_total {n}");
     header(
         &mut out,
         "castomatrix_password_hashes_total",
         "counter",
         "Argon2id hashes computed to check logins.",
     );
-    let n = ctx.logins.hashed.load(Ordering::Relaxed);
+    let of = |l: &crate::logins::Logins| l.hashed.load(Ordering::Relaxed);
+    let n = of(&ctx.logins) + of(&ctx.listener_logins);
     let _ = writeln!(out, "castomatrix_password_hashes_total {n}");
     header(
         &mut out,
@@ -433,7 +437,8 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         "counter",
         "Logins answered 503 because too many were waiting for a password check.",
     );
-    let n = ctx.logins.busy.load(Ordering::Relaxed);
+    let of = |l: &crate::logins::Logins| l.busy.load(Ordering::Relaxed);
+    let n = of(&ctx.logins) + of(&ctx.listener_logins);
     let _ = writeln!(out, "castomatrix_logins_refused_busy_total {n}");
     header(
         &mut out,

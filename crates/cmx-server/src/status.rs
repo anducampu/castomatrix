@@ -78,7 +78,7 @@ pub(crate) struct Source<'a> {
 /// Answers `GET`/`HEAD /status-json.xsl`.
 /// `https`: the request came through a trusted proxy that says the client used HTTPS
 /// (`X-Forwarded-Proto`), so `listenurl` uses it too.
-/// `client`: mounts whose lists keep this address out are left out.
+/// `client`: mounts whose lists keep this address out are left out, and private ones always.
 pub(crate) fn json(
     head: &RequestHead,
     listen: &ListenConfig,
@@ -117,7 +117,7 @@ fn document(ctx: &Ctx, authority: &str, scheme: &str, client: Option<IpAddr>) ->
     let mounts = ctx.mounts.sorted();
     let mut sources: Vec<Source<'_>> = mounts
         .iter()
-        .filter(|m| crate::transport::admits(&m.config().settings, client))
+        .filter(|m| crate::transport::listed(&m.config().settings, client))
         .filter_map(|m| source(m, authority, scheme, &server.name))
         .collect();
     let doc = Document {

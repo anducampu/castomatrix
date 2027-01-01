@@ -21,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 use crate::access::Identity;
+use crate::admission::Admitted;
 use crate::conn::{Ctx, Peer};
 use crate::metrics::AuthKind;
 use crate::mounts::MountRuntime;
@@ -130,12 +131,13 @@ pub(crate) async fn serve<S>(
     head: &RequestHead,
     body: BytesMut,
     private: bool,
+    admitted: Option<Admitted>,
     ctx: &Arc<Ctx>,
 ) -> Vec<u8>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let answer = network(stream, peer, head, body, private, ctx).await;
+    let answer = network(stream, peer, head, body, private, admitted, ctx).await;
     if head.method == Method::Head {
         return response::head_of(answer);
     }
@@ -148,6 +150,7 @@ async fn network<S>(
     head: &RequestHead,
     body: BytesMut,
     private: bool,
+    admitted: Option<Admitted>,
     ctx: &Arc<Ctx>,
 ) -> Vec<u8>
 where
@@ -164,7 +167,7 @@ where
         None => return wrong_method(head, &endpoint),
     };
     let who = match need {
-        Need::Nothing => return public(head, &endpoint, ctx),
+        Need::Nothing => return public(head, &endpoint, admitted, ctx),
         Need::Titles => {
             return match endpoint.mount().and_then(|m| ctx.mounts.get(m)) {
                 Some(m) => metadata::change_metadata(stream, peer, head, body, &m, ctx).await,
@@ -225,7 +228,10 @@ where
         return error(head, 404, "Not Found", "not_found", "no such endpoint");
     };
     let answer = match endpoint.need(head.method) {
-        Some(Need::Nothing) => public(head, &endpoint, ctx),
+        Some(Need::Nothing) => {
+            let mount = endpoint.mount().and_then(|m| ctx.mounts.get(m));
+            public(head, &endpoint, mount.map(Admitted::local), ctx)
+        }
         Some(_) => answer(stream, head, body, &endpoint, &Who::Local, ctx).await,
         None => wrong_method(head, &endpoint),
     };
@@ -289,11 +295,20 @@ fn known_mount<'a>(endpoint: &Endpoint<'a>, ctx: &Ctx) -> Option<&'a str> {
     endpoint.mount().filter(|m| ctx.mounts.get(m).is_some())
 }
 
-/// What nobody needs a login for.
-fn public(head: &RequestHead, endpoint: &Endpoint<'_>, ctx: &Ctx) -> Vec<u8> {
+/// What nobody needs a token for. The history of a private mount is for those `admitted` to it.
+fn public(
+    head: &RequestHead,
+    endpoint: &Endpoint<'_>,
+    admitted: Option<Admitted>,
+    ctx: &Ctx,
+) -> Vec<u8> {
     match endpoint {
         Endpoint::Description => json(head, 200, "OK", cmx_api::OPENAPI),
-        Endpoint::History(m) => match ctx.mounts.get(m) {
+        Endpoint::History(m) if head.method == Method::Options => match ctx.mounts.get(m) {
+            Some(m) => metadata::history_preflight(head, &m),
+            None => unknown_mount(head),
+        },
+        Endpoint::History(_) => match admitted {
             Some(m) => metadata::history_answer(head, &m),
             None => unknown_mount(head),
         },
@@ -524,7 +539,7 @@ where
 }
 
 /// `Authorization: Bearer <token>`. Never logged.
-fn bearer(head: &RequestHead) -> Option<&[u8]> {
+pub(crate) fn bearer(head: &RequestHead) -> Option<&[u8]> {
     let value = head.header("authorization")?.trim_ascii();
     let space = value.iter().position(|&b| b == b' ')?;
     let (scheme, token) = value.split_at(space);

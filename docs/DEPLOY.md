@@ -682,7 +682,7 @@ curl -s http://localhost:8000/status-json.xsl |
   you can, and never through a CDN.
 - `/metrics` bound to `127.0.0.1`.
 - Behind a proxy: `trusted_proxies`, so that the limits per address are about listeners (section 4).
-- Every mount is open to all listeners until v0.3, unless it has `allow_cidrs`. Don't put a private stream on a public address.
+- Every mount is open to all listeners, unless it has `access = "private"` (listeners log in, over HTTPS) or `allow_cidrs`.
 - Relays with a login: `https://` only (section 10).
 - Wrong logins lock the client IP out: 5 within 10 minutes, by default (`[limits]`).
 - `systemd-analyze security castomatrix.service` shows what the hardened unit restricts.
