@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cmx_core::config::MAX_STREAMS;
 use cmx_core::config::listener_tokens::MountPattern;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,8 +19,6 @@ pub const PREFIX: &str = "cmxk_";
 pub const MAX_KEYS: usize = 100_000;
 /// Mounts one key may name.
 pub const MAX_MOUNTS: usize = 100;
-/// Most streams at once that a limit can allow.
-pub const MAX_STREAMS: u32 = 1000;
 /// Longest `sub`, in bytes: as in signed tokens.
 pub const MAX_SUB: usize = crate::listener::MAX_ID;
 

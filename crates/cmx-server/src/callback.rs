@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use aws_lc_rs::hmac;
+use cmx_auth::tier::{InTier, Tiers};
 use cmx_core::config::listener_tokens::MountPattern;
 use cmx_core::config::{CallbackConfig, CallbackFail, CallbackFormat, Config, MountConfig};
 use serde::Deserialize;
@@ -132,8 +133,28 @@ pub(crate) struct Allowed {
     mounts: Vec<MountPattern>,
     /// The longest that one connection may last.
     session_ttl: Option<Duration>,
+    /// Streams that the user may play at once. Then there is a `sub`.
+    max_streams: Option<u32>,
+    /// Their plan: what of it is a `[[tier]]` is looked up each time.
+    tier: Option<Box<str>>,
     /// A backend for Icecast is told when they have gone.
     removal: Option<icecast::Removal>,
+}
+
+impl Allowed {
+    /// What makes it useless on a mount with this `config`, if anything.
+    pub(crate) fn problem(&self, config: &MountConfig, tiers: &Tiers) -> Option<String> {
+        if let Some(tier) = self.tier.as_deref().filter(|t| !tiers.knows(t)) {
+            return Some(format!("there is no [[tier]] {tier:?}"));
+        }
+        // It would get around the limit.
+        (config.max_streams.is_some() && self.sub.is_none() && self.removal.is_none())
+            .then(|| "no \"sub\", and the mount has max_streams".to_owned())
+    }
+
+    pub(crate) fn join_tier(&self, tiers: &Tiers) -> Option<InTier> {
+        self.tier.as_deref().map(|t| tiers.join(t))
+    }
 }
 
 /// What an answer says.
@@ -171,17 +192,17 @@ pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Verdict, String> {
         Some(Value::Bool(false)) => return Ok(Verdict::No),
         _ => return Err("\"allow\" is not true or false".to_owned()),
     }
-    for (field, name) in [(&f.max_streams, "max_streams"), (&f.tier, "tier")] {
-        // A limit that nobody keeps would be a hole.
-        if field.is_some() {
-            return Err(format!("this version can't enforce \"{name}\""));
-        }
-    }
     let wrong = |name: &str| format!("\"{name}\" can't be used");
-    let sub = match f.sub {
+    let name = |field: Option<Value>, called: &str| match field {
+        None => Ok(None),
+        Some(Value::String(s)) if usable_sub(&s) => Ok(Some(s.into())),
+        Some(_) => Err(wrong(called)),
+    };
+    let (sub, tier) = (name(f.sub, "sub")?, name(f.tier, "tier")?);
+    let max_streams = match f.max_streams {
         None => None,
-        Some(Value::String(s)) if usable_sub(&s) => Some(s.into()),
-        Some(_) => return Err(wrong("sub")),
+        Some(_) if sub.is_none() => return Err("\"max_streams\" needs a \"sub\"".to_owned()),
+        Some(v) => Some(cmx_auth::listener::stream_limit(&v).ok_or_else(|| wrong("max_streams"))?),
     };
     let mounts = match f.mounts {
         None => Vec::new(),
@@ -203,6 +224,8 @@ pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Verdict, String> {
             sub,
             mounts,
             session_ttl,
+            max_streams,
+            tier,
             removal: None,
         },
         keep.min(MAX_ALLOW_FOR),
@@ -271,10 +294,20 @@ pub(crate) struct Consent {
     session: Option<Box<str>>,
     /// It came over plain HTTP.
     plain: bool,
+    tier: Option<InTier>,
     counted: Counted,
 }
 
 impl Consent {
+    pub(crate) fn max_streams(&self) -> Option<u32> {
+        self.allowed.max_streams
+    }
+
+    /// A backend for Icecast is told about everybody who comes and goes.
+    pub(crate) fn counts_itself(&self) -> bool {
+        self.settings.format == CallbackFormat::Icecast
+    }
+
     /// What the platform calls them.
     pub(crate) fn sub(&self) -> Option<&str> {
         self.allowed.sub.as_deref()
@@ -294,12 +327,25 @@ impl Consent {
     }
 
     /// Whether it may have what `mount` sends: now, or after something changed.
-    pub(crate) fn may_hear(&self, mount: &str, config: &MountConfig) -> bool {
+    pub(crate) fn may_hear(&self, mount: &str, config: &MountConfig, tiers: &Tiers) -> bool {
         config
             .asks()
             .is_some_and(|c| c.is_same_backend(&self.settings))
             && !(self.plain && config.require_tls)
-            && (*self.mount == *mount || self.allowed.mounts.iter().any(|m| m.contains(mount)))
+            && match &self.tier {
+                None => *self.mount == *mount || self.names(mount),
+                Some(tier) => self.names(mount) || tiers.opens(tier.name(), mount),
+            }
+    }
+
+    fn names(&self, mount: &str) -> bool {
+        self.allowed.mounts.iter().any(|m| m.contains(mount))
+    }
+
+    /// Whether only the tier stands in the way.
+    pub(crate) fn in_other_tier(&self, mount: &str, tiers: &Tiers) -> bool {
+        let tier = self.tier.as_ref();
+        tier.is_some_and(|t| !tiers.opens(t.name(), mount)) && !self.names(mount)
     }
 
     /// The same client on a mount with these `clients`; `None`: it is there already.
@@ -310,6 +356,7 @@ impl Consent {
             mount: Arc::clone(&self.mount),
             session: self.session.clone(),
             plain: self.plain,
+            tier: self.tier.clone(),
             counted: Counted::new(clients, self.plain),
         })
     }
@@ -617,6 +664,7 @@ impl Backend {
         mount: &Arc<str>,
         clients: &Arc<Clients>,
         plain: bool,
+        tier: Option<InTier>,
     ) -> Consent {
         Consent {
             allowed,
@@ -624,6 +672,7 @@ impl Backend {
             mount: Arc::clone(mount),
             session: q.session,
             plain,
+            tier,
             counted: Counted::new(clients, plain),
         }
     }
@@ -812,6 +861,11 @@ impl Backend {
         }
     }
 
+    /// Takes note of an answer that could be read but not used here.
+    pub(crate) fn unusable(&self, why: &str, peer: Peer) {
+        self.in_trouble(&Trouble::Answer(why.to_owned()), peer, Instant::now());
+    }
+
     fn in_trouble(&self, why: &Trouble, peer: Peer, now: Instant) -> Outcome {
         let mut state = self.state();
         // What one listener can bring about must not open the mount, least of all for everybody.
@@ -950,11 +1004,13 @@ mod tests {
 
     #[test]
     fn answers() {
-        let all = r#"{"allow":true,"sub":"u1","mounts":["/a","/b/*"],"cache_seconds":5,"session_ttl":9,"new":[1]}"#;
+        let all = r#"{"allow":true,"sub":"u1","mounts":["/a","/b/*"],"cache_seconds":5,"session_ttl":9,"max_streams":3,"tier":"gold","new":[1]}"#;
         let allowed = Allowed {
             sub: Some("u1".into()),
             mounts: vec!["/a".parse().unwrap(), "/b/*".parse().unwrap()],
             session_ttl: Some(Duration::from_secs(9)),
+            max_streams: Some(3),
+            tier: Some("gold".into()),
             removal: None,
         };
         assert_eq!(read(all), Ok(Verdict::Yes(allowed, Duration::from_secs(5))));
@@ -988,7 +1044,11 @@ mod tests {
             r#"{"allow":true,"mounts":["a"]}"#,
             r#"{"allow":true,"cache_seconds":-1}"#,
             r#"{"allow":true,"cache_seconds":1.5}"#,
-            r#"{"allow":true,"tier":"gold"}"#,
+            r#"{"allow":true,"tier":7}"#,
+            r#"{"allow":true,"tier":""}"#,
+            r#"{"allow":true,"sub":"u1","max_streams":0}"#,
+            r#"{"allow":true,"sub":"u1","max_streams":"2"}"#,
+            r#"{"allow":true,"sub":"u1","max_streams":1001}"#,
             r#"{"allow":true,"max_streams":2}"#,
             r#"{"allow":true,"session_ttl":0}"#,
         ] {

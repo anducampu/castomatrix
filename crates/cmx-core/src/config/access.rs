@@ -129,6 +129,9 @@ impl Config {
         {
             return Err(ConfigError::Invalid(problem));
         }
+        if let Some(problem) = self.tier_problem() {
+            return Err(ConfigError::Invalid(problem));
+        }
         for m in &self.mounts {
             self.access_problem(m).map_or(Ok(()), |problem| {
                 Err(ConfigError::Invalid(format!("{}: {problem}", m.path)))
@@ -138,6 +141,9 @@ impl Config {
     }
 
     fn access_problem(&self, m: &MountConfig) -> Option<String> {
+        if let Some(problem) = m.limits_problem() {
+            return Some(problem);
+        }
         if !m.is_private() {
             // Somebody took it for protected.
             if !m.auth.is_empty() || m.basic.is_some() || m.callback.is_some() || !m.require_tls {

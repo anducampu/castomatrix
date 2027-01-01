@@ -3110,7 +3110,7 @@
               "unknown_key",
               "wrong_signature",
               "bad_claim",
-              "unsupported_claim",
+              "unknown_tier",
               "wrong_audience",
               "not_valid_yet",
               "valid_too_long",

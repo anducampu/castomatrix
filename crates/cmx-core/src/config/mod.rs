@@ -13,6 +13,7 @@ pub mod net;
 pub mod relay;
 pub mod reload;
 pub mod secrets;
+pub mod tier;
 pub mod tls;
 pub mod units;
 
@@ -34,6 +35,7 @@ pub use net::{
 };
 pub use relay::{RelayConfig, RelayUrl};
 pub use secrets::SecretsFile;
+pub use tier::{MAX_STREAMS, OnLimit, TierConfig};
 pub use tls::{
     AcmeChallenge, AcmeConfig, CertificateFiles, DnsConfig, DnsProvider, KeyAlgorithm, MinTls,
     TlsConfig,
@@ -136,6 +138,9 @@ pub struct Config {
     /// `[listener_tokens]`: whose signed tokens open private mounts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listener_tokens: Option<ListenerTokensConfig>,
+    /// `[[tier]]`: what the plans of a platform open.
+    #[serde(rename = "tier", skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<TierConfig>,
     /// Network listeners (`[[listen]]`).
     pub listen: Vec<ListenConfig>,
     /// Mounts with every setting resolved.
@@ -408,6 +413,10 @@ macro_rules! mount_settings {
             #[serde(default)]
             auth: Vec<AuthMethod>,
             require_tls: Option<bool>,
+            max_streams: Option<u32>,
+            #[serde(default)]
+            on_limit: OnLimit,
+            user_group: Option<String>,
             basic: Option<BasicConfig>,
             callback: Option<CallbackConfig>,
             relay: Option<RelayConfig>,
@@ -428,6 +437,9 @@ macro_rules! mount_settings {
                     fallback: self.fallback,
                     auth: self.auth,
                     require_tls: self.require_tls.unwrap_or(true),
+                    max_streams: self.max_streams,
+                    on_limit: self.on_limit,
+                    user_group: self.user_group,
                     basic: self.basic,
                     callback: self.callback,
                     relay: self.relay,
@@ -692,6 +704,15 @@ pub struct MountConfig {
     /// way can read them. For old radios.
     #[serde(skip_serializing_if = "std::clone::Clone::clone")]
     pub require_tls: bool,
+    /// Streams that one user may play at once, unless their token or the backend says otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u32>,
+    /// Who goes when it is more.
+    #[serde(skip_serializing_if = "OnLimit::is_default")]
+    pub on_limit: OnLimit,
+    /// Users are counted together with those of the other mounts in the same group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_group: Option<String>,
     /// The users of a private mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basic: Option<BasicConfig>,
@@ -732,6 +753,8 @@ struct RawConfig {
     #[serde(default)]
     tls: TlsConfig,
     listener_tokens: Option<ListenerTokensConfig>,
+    #[serde(default, rename = "tier")]
+    tiers: Vec<TierConfig>,
     #[serde(default)]
     listen: Vec<ListenConfig>,
     #[serde(default)]
@@ -779,6 +802,8 @@ pub enum Warning {
     CallbackFailsOpen { mount: String },
     /// A private mount with Icecast's callback format takes every login over plain HTTP.
     LoginsOverHttp { mount: String },
+    /// Two signing keys for different mounts, whose users are counted together.
+    SharedUsers { keys: (String, String) },
     /// The mount's name ends like an endpoint of the REST API.
     MountLikeEndpoint { mount: String },
     /// Every client may name any address as its own in forwarding headers.
@@ -847,6 +872,10 @@ impl fmt::Display for Warning {
             Self::LoginsOverHttp { mount } => write!(
                 f,
                 "mount {mount}: require_tls = false takes names and passwords over plain HTTP, where anybody on the way can read them; that is for old radios, everybody else should get https:// links"
+            ),
+            Self::SharedUsers { keys: (a, b) } => write!(
+                f,
+                "listener_tokens: keys {a} and {b} sign for different mounts; if those belong to two stations, give each its own user_group, or a user of one counts as the user of the other with the same ID"
             ),
             Self::MountLikeEndpoint { mount } => write!(
                 f,
@@ -979,6 +1008,7 @@ impl Config {
             audit: raw.audit,
             tls,
             listener_tokens: raw.listener_tokens,
+            tiers: raw.tiers,
             listen,
             mounts,
         };
@@ -1392,6 +1422,11 @@ impl Config {
                     mount: m.path.clone(),
                 });
             }
+        }
+        if let Some((a, b)) = self.shared_users() {
+            out.push(Warning::SharedUsers {
+                keys: (a.to_owned(), b.to_owned()),
+            });
         }
         if !self.has_https_for_listeners() {
             for m in self.mounts.iter().filter(|m| m.is_private()) {

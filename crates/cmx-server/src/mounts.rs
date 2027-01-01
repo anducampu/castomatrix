@@ -47,6 +47,8 @@ struct Passwords {
     users: Users,
     /// Whose tokens are good here, if the mount takes tokens.
     tokens: Option<Arc<Keys>>,
+    /// With the tiers, which the answers of a backend can name too.
+    keys: Arc<Keys>,
 }
 
 impl Passwords {
@@ -61,6 +63,7 @@ impl Passwords {
             metadata: Secret::load(m.metadata_password_env.as_deref(), env).map(Arc::new),
             users: Users::load(m, env, old.map(|o| &o.users)),
             tokens: m.takes(AuthMethod::Token).then(|| Arc::clone(keys)),
+            keys: Arc::clone(keys),
         }
     }
 }
@@ -847,7 +850,7 @@ impl MountRuntime {
                 .may_hear(&self.path, &self.config())
                 .then(|| Some(moved(user).unwrap_or_else(|| Arc::clone(user)))),
             User::Asked(consent) => consent
-                .may_hear(&self.path, &self.config())
+                .may_hear(&self.path, &self.config(), passwords.keys.tiers())
                 .then(|| Some(moved(user).unwrap_or_else(|| Arc::clone(user)))),
         }
     }
@@ -1636,6 +1639,14 @@ impl Mounts {
 
     fn table(&self) -> std::sync::RwLockReadGuard<'_, Table> {
         self.table.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes the listeners of a mount look whether they were told something, whichever mount of its chain
+    /// they hear.
+    pub(crate) fn nudge_chain(&self, path: &str) {
+        for m in self.chain(path) {
+            m.ring().nudge();
+        }
     }
 
     /// Brings the table in line with `cfg` (startup and reload): running mounts keep their

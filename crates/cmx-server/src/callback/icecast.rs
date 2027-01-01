@@ -377,6 +377,8 @@ impl Icecast {
                     sub,
                     mounts: Vec::new(),
                     session_ttl,
+                    max_streams: None,
+                    tier: None,
                     removal: Some(Removal {
                         client: number,
                         since: Instant::now(),

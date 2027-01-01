@@ -103,6 +103,9 @@ pub(crate) struct MountMetrics {
     meta_updates: [AtomicU64; 4],
     pub(crate) distance: Histogram,
     pub(crate) relay: RelayMetrics,
+    /// Streams that ended because their user started another one, and those refused (`max_streams`).
+    pub(crate) streams_replaced: AtomicU64,
+    pub(crate) streams_refused: AtomicU64,
 }
 
 /// Sets of listener counters per mount. Shards beyond this share them, which costs a little
@@ -440,6 +443,19 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     let of = |l: &crate::logins::Logins| l.busy.load(Ordering::Relaxed);
     let n = of(&ctx.logins) + of(&ctx.listener_logins);
     let _ = writeln!(out, "castomatrix_logins_refused_busy_total {n}");
+    let name = "castomatrix_stream_limit_total";
+    let help = "Streams of users who had as many as they may (max_streams). replaced: an older one ended for a new one. refused: the new one didn't start.";
+    header(&mut out, name, "counter", help);
+    for m in mounts.iter().filter(|m| m.config().is_private()) {
+        let (mount, m) = (label(&m.path), m.metrics());
+        for (result, n) in [
+            ("replaced", &m.streams_replaced),
+            ("refused", &m.streams_refused),
+        ] {
+            let n = n.load(Ordering::Relaxed);
+            let _ = writeln!(out, "{name}{{mount=\"{mount}\",result=\"{result}\"}} {n}");
+        }
+    }
     callbacks(&mut out, ctx);
     header(
         &mut out,

@@ -6,13 +6,14 @@
 //! [`group`], which does the same for many at once.
 
 use std::io;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use cmx_core::ring::{Batch, RingReader};
 use cmx_icy::interleave::IcyCursor;
-use cmx_icy::request::Method;
+use cmx_icy::request::{Method, RequestHead};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, timeout};
 
@@ -26,7 +27,7 @@ use crate::metrics::Lane;
 use crate::mounts::{Announced, ListenerSlot, LiveInfo, MountRuntime};
 use crate::relays::{Relay, Relays};
 use crate::response::{self, IcyHeaders};
-use crate::sessions::{Joined, SessionGuard};
+use crate::sessions::{Joined, Over, SessionGuard};
 use crate::sockopt::{ListenerTuning, Tune};
 use crate::wire::{Wire, write_all, write_all_vectored};
 
@@ -61,6 +62,8 @@ pub(crate) enum End {
     LoggedOut,
     /// `session_ttl`.
     TimeUp,
+    /// `max_streams`.
+    Replaced,
 }
 
 impl End {
@@ -79,6 +82,7 @@ impl End {
             Self::Disconnected => "disconnected by an operator",
             Self::LoggedOut => "its login is not valid any more",
             Self::TimeUp => "its time is up (session_ttl)",
+            Self::Replaced => "its user started another stream (max_streams)",
         }
     }
 }
@@ -190,6 +194,17 @@ where
     let on_demand = config.relay.as_ref().is_some_and(|r| r.on_demand);
     let mut slot = None;
     if on_demand && mount.live_info().is_none() {
+        // Before a relay is started for nothing. What counts is the look below.
+        let joined = Joined {
+            address: peer.address(),
+            player: head.header_str("user-agent"),
+            counted: user.as_ref().and_then(|u| u.counted(&config)),
+            ..Joined::default()
+        };
+        if !head_only && ctx.sessions.has_room(&joined).is_err() {
+            refuse_stream(&mut stream, &head, &mount, peer, user.as_deref()).await;
+            return None;
+        }
         slot = mount.admit_listener(global.0, global.1);
         if slot.is_some() {
             let mut live = mount.live();
@@ -310,9 +325,20 @@ where
         listen_key: user.as_ref().and_then(|u| u.listen_key()),
         limit: user.as_ref().and_then(|u| u.session_ttl()),
         client: user.as_ref().and_then(|u| u.client()),
+        counted: user.as_ref().and_then(|u| u.counted(&config)),
         https,
     };
-    let guard = ctx.sessions.register(&session, path, &joined);
+    let Ok((guard, nudge)) = ctx.sessions.enter(&session, path, &joined) else {
+        refuse_stream(&mut stream, &head, &mount, peer, user.as_deref()).await;
+        return None;
+    };
+    if !nudge.is_empty() {
+        let replaced = &mount.metrics().streams_replaced;
+        replaced.fetch_add(nudge.len() as u64, Ordering::Relaxed);
+    }
+    for path in nudge {
+        ctx.mounts.nudge_chain(&path);
+    }
     drop((head, start, cfg, config, hsts, session));
     if write_all(&mut stream, head_bytes.as_bytes(), &guard)
         .await
@@ -432,7 +458,9 @@ async fn close<S: Wire>(l: &mut Playing<S>, end: End) {
     log_end(l, end);
     let wait = match end {
         // It may be one that takes nothing.
-        End::Disconnected | End::LoggedOut | End::TimeUp => Duration::from_millis(300),
+        End::Disconnected | End::LoggedOut | End::TimeUp | End::Replaced => {
+            Duration::from_millis(300)
+        }
         _ => Duration::from_secs(1),
     };
     let _ = timeout(wait, l.stream.shutdown()).await;
@@ -440,10 +468,10 @@ async fn close<S: Wire>(l: &mut Playing<S>, end: End) {
 
 /// Why a listener that was told to leave has to.
 fn told<S>(l: &Playing<S>) -> End {
-    if l.session.is_over() {
-        End::TimeUp
-    } else {
-        End::Disconnected
+    match l.session.over() {
+        Some(Over::Time) => End::TimeUp,
+        Some(Over::Replaced) => End::Replaced,
+        None => End::Disconnected,
     }
 }
 
@@ -881,6 +909,30 @@ fn seconds() -> u32 {
 fn skip_count(skips: u32, last: u32, now: u32) -> u32 {
     let calm = u64::from(now.saturating_sub(last)) > LAG_WINDOW.as_secs();
     if calm { 1 } else { skips.saturating_add(1) }
+}
+
+/// `429` for a user who has as many streams as they may. Not `401`: the login was right, and a browser would
+/// ask for the password again.
+async fn refuse_stream<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    head: &RequestHead,
+    mount: &MountRuntime,
+    peer: Peer,
+    user: Option<&User>,
+) {
+    tracing::debug!(mount = %mount.path, user = user.and_then(User::name), key = user.and_then(User::listen_key),
+        %peer, "listener refused: too many streams of this user");
+    let refused = &mount.metrics().streams_refused;
+    refused.fetch_add(1, Ordering::Relaxed);
+    let r = response::simple(
+        head.version,
+        429,
+        "Too Many Requests",
+        &[("Retry-After", &crate::streams::QUIET.to_string())],
+        "this login plays on as many devices as it may\n",
+        false,
+    );
+    reply(stream, &r).await;
 }
 
 async fn reply<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) {

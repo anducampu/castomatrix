@@ -680,7 +680,11 @@ impl Platform {
             self.sign(|c| c["aud"] = "other.test".into()),
             self.sign(|c| c["mounts"] = "/both".into()),
             self.sign(|c| c["ip"] = "203.0.113.99".into()),
-            self.sign(|c| c["max_streams"] = 1.into()),
+            self.sign(|c| c["max_streams"] = 0.into()),
+            self.sign(|c| {
+                c["tier"] = "unknown".into();
+                c["mounts"] = serde_json::Value::Null;
+            }),
         ]
     }
 
@@ -1410,4 +1414,320 @@ async fn a_relay_pulls_with_a_listen_key() {
         sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(edge.get(1, "/r", "").await.status(), 200);
+}
+
+/// `/t` and `/both` with `more` in each.
+fn limited(platform: &Platform, more: &str) -> String {
+    let auth = ["auth = [\"token\"]\n", "auth = [\"token\", \"basic\"]\n"];
+    let mut config = platform.config();
+    for line in auth {
+        config = config.replace(line, &format!("{line}{more}\n"));
+    }
+    config
+}
+
+const REPLACED: &str = "castomatrix_stream_limit_total{mount=\"/t\",result=\"replaced\"}";
+const REFUSED: &str = "castomatrix_stream_limit_total{mount=\"/t\",result=\"refused\"}";
+
+#[tokio::test]
+async fn a_user_plays_on_as_many_devices_as_they_may() {
+    let platform = Platform::new();
+    let srv = start("streams", "", &limited(&platform, "max_streams = 2")).await;
+    for mount in ["/t", "/both"] {
+        srv.source(mount).await;
+    }
+    let good = bearer(&platform.good());
+    let other = bearer(&platform.sign(|c| c["sub"] = "u9".into()));
+    let mut first = srv.get(1, "/t", &good).await;
+    let mut titles = srv.get(1, "/t/metadata", &good).await;
+    let mut somebody = srv.get(1, "/t", &other).await;
+    // The name "u123" with a password would be somebody else.
+    let mut ana = srv.get(1, "/both", ANA).await;
+    let mut second = srv.get(2, "/both", &good).await;
+    // Neither titles nor questions are streams.
+    for path in ["/t/metadata", "/t/metadata.json"] {
+        assert_eq!(srv.get(3, path, &good).await.status(), 200);
+    }
+    assert_eq!(srv.ask(3, "HEAD", "/t", &good).await.status(), 200);
+    assert!(!first.ends().await);
+
+    let mut third = srv.get(3, "/t", &good).await;
+    assert_eq!(third.status(), 200);
+    assert!(first.ends().await, "the oldest goes");
+    for a in [
+        &mut second,
+        &mut third,
+        &mut titles,
+        &mut somebody,
+        &mut ana,
+    ] {
+        assert!(!a.ends().await, "{}", a.head);
+    }
+    // The first one comes again at once, as players do.
+    let back = srv.get(1, "/t", &good).await;
+    assert_eq!(back.status(), 429);
+    assert!(
+        back.head.contains("\r\nRetry-After: 30\r\n") && !back.head.contains("WWW-Auth"),
+        "{}",
+        back.head
+    );
+    // From the same device the older one goes, whichever is the oldest.
+    let mut again = srv.get(3, "/t", &good).await;
+    assert!(third.ends().await && !second.ends().await && !again.ends().await);
+    assert_eq!(srv.metric(REPLACED).await, 2);
+    assert_eq!(srv.metric(REFUSED).await, 1);
+    // A place that is free is free.
+    drop(second);
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(srv.get(1, "/t", &good).await.status(), 200);
+}
+
+#[tokio::test]
+async fn whose_number_counts() {
+    let platform = Platform::new();
+    let config = limited(&platform, "max_streams = 1").replace(
+        "ana = \"ANA\"\n",
+        "ana = \"ANA\"\n[[mount]]\npath = \"/more\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"token\"]\nuser_group = \"b\"\nmax_streams = 1\n",
+    );
+    let srv = start("streams-number", "auth_max_failures = 2", &config).await;
+    for mount in ["/t", "/both", "/more"] {
+        srv.source(mount).await;
+    }
+    // The token's, before the mount's.
+    let two = bearer(&platform.sign(|c| {
+        c["max_streams"] = 2.into();
+        c["mounts"] = "/*".into();
+    }));
+    let mut a = srv.get(1, "/t", &two).await;
+    let mut b = srv.get(2, "/both", &two).await;
+    // Another group has places of its own.
+    let mut c = srv.get(3, "/more", &two).await;
+    assert!(!a.ends().await && !b.ends().await && !c.ends().await);
+    // The mount's, for a token that has none: both have to go.
+    let mut one = srv.get(4, "/t", &bearer(&platform.good())).await;
+    assert!(a.ends().await && b.ends().await && !one.ends().await && !c.ends().await);
+    // A password, by its name.
+    let mut ana = srv.get(1, "/both", ANA).await;
+    let _ana = srv.get(2, "/both", ANA).await;
+    assert!(ana.ends().await);
+    // Without a name nobody could say whose streams to count.
+    let nameless = bearer(&platform.sign(|c| c["sub"] = serde_json::Value::Null));
+    for path in channels("/t") {
+        assert_eq!(srv.get(5, &path, &nameless).await.status(), 401, "{path}");
+    }
+    // The platform signed it, so that is no guess.
+    assert_eq!(srv.get(5, "/more", &two).await.status(), 200);
+}
+
+#[tokio::test]
+async fn many_at_once_get_no_more_places() {
+    let platform = Platform::new();
+    for (on_limit, test) in [("kick_oldest", "race-kick"), ("reject_new", "race-reject")] {
+        let more = format!("max_streams = 3\non_limit = \"{on_limit}\"");
+        let srv = Arc::new(start(test, "", &limited(&platform, &more)).await);
+        srv.source("/t").await;
+        let good = bearer(&platform.good());
+        let mut all = tokio::task::JoinSet::new();
+        for client in 1..=50 {
+            let (srv, good) = (Arc::clone(&srv), good.clone());
+            all.spawn(async move { srv.get(client, "/t", &good).await });
+        }
+        let all = all.join_all().await;
+        let playing = all.iter().filter(|a| a.status() == 200).count();
+        assert!(all.iter().all(|a| matches!(a.status(), 200 | 429)));
+        assert_eq!(playing, if on_limit == "reject_new" { 3 } else { 50 });
+        let listeners = || srv.mounts.stats("/t").unwrap().listeners;
+        for _ in 0..50 {
+            if listeners() == 3 {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(listeners(), 3, "{on_limit}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_device_can_be_refused_instead() {
+    let platform = Platform::new();
+    let more = "max_streams = 1\non_limit = \"reject_new\"";
+    let srv = start("reject", "auth_max_failures = 2", &limited(&platform, more)).await;
+    srv.source("/t").await;
+    let good = bearer(&platform.good());
+    let mut first = srv.get(1, "/t", &good).await;
+    for _ in 0..5 {
+        let a = srv.get(2, "/t", &good).await;
+        assert_eq!(a.status(), 429);
+        assert!(a.body().await.contains("as many devices"));
+    }
+    assert!(!first.ends().await);
+    // No lockout: the titles go on, and as soon as there is room the sound too.
+    assert_eq!(srv.get(2, "/t/metadata", &good).await.status(), 200);
+    // The same player takes its own place.
+    let same = srv.get(1, "/t", &good).await;
+    assert_eq!(same.status(), 200);
+    assert!(first.ends().await);
+    drop(same);
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(srv.get(2, "/t", &good).await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_listener_is_found_wherever_it_hears() {
+    let platform = Platform::new();
+    let config = limited(&platform, "max_streams = 1").replacen(
+        "auth = [\"token\"]",
+        "auth = [\"token\"]\nfallback = \"/open\"",
+        1,
+    );
+    let srv = start("streams-move", "", &config).await;
+    for mount in ["/both", "/open"] {
+        srv.source(mount).await;
+    }
+    let good = bearer(&platform.good());
+    // /t is off air, so this one hears /open.
+    let mut first = srv.get(1, "/t", &good).await;
+    let mut audio = [0; 417];
+    first.stream.read_exact(&mut audio).await.unwrap();
+    let mut second = srv.get(2, "/both", &good).await;
+    assert!(first.ends().await && !second.ends().await);
+
+    // An operator moves it, and it still has the user's only place.
+    let request = format!(
+        "GET /admin/moveclients?mount=/both&destination=/open HTTP/1.1\r\nHost: localhost\r\n{ADMIN}\r\n"
+    );
+    assert_eq!(srv.send("127.0.0.1", &request).await.status(), 200);
+    let listeners = |m: &str| srv.mounts.stats(m).unwrap().listeners;
+    for _ in 0..30 {
+        if listeners("/open") == 1 {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!((listeners("/both"), listeners("/open")), (0, 1));
+    let mut third = srv.get(3, "/both", &good).await;
+    assert!(second.ends().await && !third.ends().await);
+}
+
+#[tokio::test]
+async fn a_relay_on_demand_is_not_started_for_one_too_many() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/x", upstream.local_addr().unwrap());
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = upstream.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let login = "access = \"private\"\nauth = [\"basic\"]\nmax_streams = 1\non_limit = \"reject_new\"\nbasic = { users = { ana = \"ANA\" } }\n";
+    let mounts = format!(
+        "[[mount]]\npath = \"/a\"\nsource_password_env = \"PW\"\n{login}[[mount]]\npath = \"/r\"\n{login}[mount.relay]\nurl = {url:?}\non_demand = true\n"
+    );
+    let srv = start("relay-limit", "", &mounts).await;
+    srv.source("/a").await;
+    let _first = srv.get(1, "/a", ANA).await;
+    assert_eq!(srv.get(2, "/r", ANA).await.status(), 429);
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_new_limit_sends_nobody_away() {
+    let platform = Platform::new();
+    let srv = start("streams-reload", "", &limited(&platform, "")).await;
+    srv.source("/t").await;
+    let good = bearer(&platform.good());
+    let mut old = Vec::new();
+    for client in 1..=3 {
+        old.push(srv.get(client, "/t", &good).await);
+    }
+    let changes = srv
+        .reload(&srv.config.replace(
+            "auth = [\"token\"]\n",
+            "auth = [\"token\"]\nmax_streams = 2\n",
+        ))
+        .await;
+    assert!(
+        changes.iter().any(|c| c.what == "mount /t: max_streams"),
+        "{changes:?}"
+    );
+    assert!(changes.iter().all(|c| c.applied && !c.drops), "{changes:?}");
+    for a in &mut old {
+        assert!(!a.ends().await);
+    }
+    // It holds for the next one, and those before count.
+    let mut next = srv.get(4, "/t", &good).await;
+    assert!(old[0].ends().await && old[1].ends().await);
+    assert!(!old[2].ends().await && !next.ends().await);
+}
+
+#[tokio::test]
+async fn a_tier_opens_what_the_config_says() {
+    let platform = Platform::new();
+    let tier = |mounts: &str| format!("[[tier]]\nname = \"gold\"\nmounts = [{mounts}]\n");
+    let base = platform.config();
+    let srv = start("tier", "", &format!("{base}{}", tier("\"/t\", \"/both\""))).await;
+    for mount in ["/t", "/both"] {
+        srv.source(mount).await;
+    }
+    let gold = bearer(&platform.sign(|c| {
+        c["tier"] = "gold".into();
+        c["mounts"] = serde_json::Value::Null;
+    }));
+    let named = bearer(&platform.sign(|c| c["tier"] = "gold".into()));
+    let mut on_t = srv.get(1, "/t", &gold).await;
+    let mut on_both = srv.get(1, "/both", &gold).await;
+    let mut by_name = srv.get(2, "/t", &named).await;
+    for a in [&on_t, &on_both, &by_name] {
+        assert_eq!(a.status(), 200, "{}", a.head);
+    }
+    let with = |mounts: &str| {
+        srv.config
+            .replace(&tier("\"/t\", \"/both\""), &tier(mounts))
+    };
+    let changes = srv.reload(&with("\"/*\"")).await;
+    assert!(changes.iter().all(|c| !c.drops), "{changes:?}");
+    let changes = srv.reload(&with("\"/both\"")).await;
+    let change = changes.iter().find(|c| c.what == "tier gold").unwrap();
+    assert!(
+        change.drops && change.detail.ends_with("(3 connected)"),
+        "{change:?}"
+    );
+    assert!(on_t.ends().await);
+    assert!(!on_both.ends().await && !by_name.ends().await);
+    assert_eq!(srv.get(1, "/t", &gold).await.status(), 401);
+    let changes = srv
+        .reload(&srv.config.replace(&tier("\"/t\", \"/both\""), ""))
+        .await;
+    assert!(changes.iter().any(|c| c.what == "tier gold" && c.drops));
+    assert!(on_both.ends().await && !by_name.ends().await);
+}
+
+#[tokio::test]
+async fn a_listen_key_can_have_a_limit_of_its_own() {
+    let mut keys = Keys::new("streams");
+    let store = cmx_auth::Tokens::load(cmx_auth::Store::open(&keys.dir).unwrap()).unwrap();
+    for name in ["radio", "car"] {
+        let new = cmx_auth::NewListenKey {
+            max_streams: Some(1),
+            name: name.into(),
+            sub: None,
+            mounts: vec!["/k".into()],
+            expires: None,
+        };
+        let (_, secret) = store.create_key(None, new, cmx_auth::unix_now()).unwrap();
+        keys.text.insert(name, secret.reveal().to_owned());
+    }
+    drop(store);
+    let srv = keys.start("k-streams", "", KEYED).await;
+    srv.source("/k").await;
+    let mut radio = srv.get(1, "/k", &bearer(&keys.text["radio"])).await;
+    let mut car = srv.get(2, "/k", &bearer(&keys.text["car"])).await;
+    let mut free = srv.get(3, "/k", &bearer(&keys.text["good"])).await;
+    let mut found = srv.get(4, "/k", &bearer(&keys.text["radio"])).await;
+    assert_eq!(found.status(), 200);
+    assert!(radio.ends().await);
+    assert!(!car.ends().await && !free.ends().await && !found.ends().await);
 }

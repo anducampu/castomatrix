@@ -11,9 +11,15 @@ pub fn run(data: &[u8]) {
         // Raw: a number in a field that nobody reads can be too big for any type.
         let answer: HashMap<String, &RawValue> = serde_json::from_slice(data).expect("JSON");
         assert_eq!(answer["allow"].get(), "true");
-        for limit in ["max_streams", "tier"] {
-            let limit = answer.get(limit).map_or("null", |v| v.get());
-            assert_eq!(limit, "null", "a limit was passed over");
+        // A limit that nobody can keep makes the answer useless.
+        let given = |name: &str| answer.get(name).map(|v| v.get()).filter(|v| *v != "null");
+        let text =
+            |name: &str| given(name).map(|v| serde_json::from_str::<String>(v).expect("text"));
+        let (sub, tier) = (text("sub"), text("tier"));
+        assert!(tier.is_none_or(|t| !t.is_empty()));
+        if let Some(most) = given("max_streams") {
+            let most: u32 = most.parse().expect("a whole number");
+            assert!((1..=1000).contains(&most) && sub.is_some());
         }
     }
     for status in [204, 302, 401, 500] {

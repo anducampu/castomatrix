@@ -165,6 +165,37 @@ fn token_changes(old: &Config, new: &Config) -> Vec<Change> {
     changes
 }
 
+/// What the tiers open.
+fn tier_changes(old: &Config, new: &Config) -> Vec<Change> {
+    let by_name = |c: &Config| -> BTreeMap<String, super::TierConfig> {
+        c.tiers
+            .iter()
+            .map(|t| (t.name.clone(), t.clone()))
+            .collect()
+    };
+    let (a, b) = (by_name(old), by_name(new));
+    let names: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    let change = |name: &String| {
+        let (detail, drops) = match (a.get(name), b.get(name)) {
+            (None, _) => ("added", false),
+            (Some(_), None) => ("removed: those who came with it are disconnected", true),
+            (Some(o), Some(n)) if o == n => return None,
+            (Some(o), Some(n)) if n.covers(o) => ("opens more mounts", false),
+            _ => (
+                "opens other mounts: those who came with it are disconnected elsewhere",
+                true,
+            ),
+        };
+        Some(Change {
+            what: format!("tier {name}"),
+            detail: detail.to_owned(),
+            applied: true,
+            drops,
+        })
+    };
+    names.into_iter().filter_map(change).collect()
+}
+
 /// Ways to log in to a mount that stays private.
 fn auth_change(old: &super::MountConfig, new: &super::MountConfig) -> Option<Change> {
     if old.auth == new.auth || !old.is_private() || !new.is_private() {
@@ -277,6 +308,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
     }
 
     changes.extend(token_changes(old, new));
+    changes.extend(tier_changes(old, new));
 
     // Listeners by address: added, removed, or changed in place.
     let by_address = |c: &Config| -> BTreeMap<String, Value> {
@@ -374,6 +406,9 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
                 k if k.ends_with("_password_env") => format!(
                     "{o} → {nn} (read now; an environment variable's new value needs a restart, server.secrets_file is read on every reload)"
                 ),
+                "max_streams" | "on_limit" | "user_group" => {
+                    format!("{o} → {nn} (new connections)")
+                }
                 "access" if n.is_private() => {
                     format!("{o} → {nn} (its listeners are disconnected and have to log in)")
                 }

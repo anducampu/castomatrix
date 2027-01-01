@@ -32,6 +32,7 @@ use crate::logins::{Login, Secret};
 use crate::metrics::AuthKind;
 use crate::mounts::MountRuntime;
 use crate::response;
+use crate::streams::{Counted, Who};
 
 /// Who a listener of a private mount is.
 #[derive(Debug)]
@@ -71,6 +72,26 @@ impl User {
             Self::Asked(c) => c.session_ttl(),
             Self::Named(_) | Self::Key(_) => None,
         }
+    }
+
+    /// What their streams are counted by on a mount with this `config`. `None`: nobody knows who they are,
+    /// or a backend for Icecast counts them.
+    pub(crate) fn counted<'a>(&'a self, config: &'a MountConfig) -> Option<Counted<'a>> {
+        let sub = self.name().map(Who::Sub);
+        let (who, own, key) = match self {
+            Self::Named(u) => (Some(Who::Login(&u.name)), None, None),
+            Self::Token(t) => (sub, t.max_streams(), None),
+            Self::Key(k) => (sub, None, Some((k.key().id.as_str(), k.key().max_streams))),
+            Self::Asked(c) if c.counts_itself() => return None,
+            Self::Asked(c) => (sub, c.max_streams(), None),
+        };
+        (who.is_some() || key.is_some()).then(|| Counted {
+            group: config.user_group(),
+            who,
+            most: own.or(config.max_streams),
+            key,
+            on_limit: config.on_limit,
+        })
     }
 
     /// The number that a backend for Icecast knows them by.
@@ -433,6 +454,11 @@ fn by_token(
     cookie: bool,
 ) -> Result<Admitted, Denied> {
     match mount.grant(token, peer.address(), cmx_auth::unix_now()) {
+        // It would get around the limit.
+        Ok(grant) if grant.subject().is_none() && mount.config().max_streams.is_some() => {
+            let why = Refused::Claim("sub");
+            Err(refused_token(ctx, Some(&mount.path), peer, why))
+        }
         Ok(grant) => {
             tracing::debug!(
                 mount = %mount.path, key = grant.key().id(), user = grant.subject(), jti = grant.id(),
@@ -459,9 +485,9 @@ async fn by_asking(
 ) -> Result<Admitted, Denied> {
     // A reload is going on.
     let backend = ctx.callbacks.of(&mount.path).ok_or(Denied::Busy)?;
-    let allowed = match backend.decide(ctx, &question, peer).await {
-        Outcome::Allowed(allowed) => allowed,
-        Outcome::Down if backend.fails_open() => Arc::default(),
+    let (allowed, answered) = match backend.decide(ctx, &question, peer).await {
+        Outcome::Allowed(allowed) => (allowed, true),
+        Outcome::Down if backend.fails_open() => (Arc::default(), false),
         Outcome::Down | Outcome::Unclear | Outcome::Busy => return Err(Denied::Busy),
         Outcome::LockedOut(left) => return Err(Denied::LockedOut(left)),
         Outcome::Refused => {
@@ -472,9 +498,24 @@ async fn by_asking(
             return Err(Denied::Login);
         }
     };
-    let consent = backend.consent(allowed, question, &mount.path, mount.asked(), plain);
-    // The settings may have changed meanwhile.
-    if !consent.may_hear(&mount.path, &mount.config()) {
+    let (config, keys) = (mount.config(), ctx.mounts.keys());
+    // Who is let in without an answer has no name either, and is let in all the same.
+    if answered && let Some(why) = allowed.problem(&config, keys.tiers()) {
+        backend.unusable(&why, peer);
+        return Err(Denied::Busy);
+    }
+    let tier = allowed.join_tier(keys.tiers());
+    let consent = backend.consent(allowed, question, &mount.path, mount.asked(), plain, tier);
+    if !consent.may_hear(&mount.path, &config, keys.tiers()) {
+        if consent.in_other_tier(&mount.path, keys.tiers()) {
+            // They are who they say, so it is no guess.
+            tracing::debug!(mount = %mount.path, user = consent.sub(), %peer, "listener refused: their tier doesn't have this mount");
+            ctx.audit
+                .refused(peer, Some(&mount.path), "refused_by_callback", None);
+            ctx.metrics.auth_failed(AuthKind::Listener);
+            return Err(Denied::Login);
+        }
+        // The settings have changed meanwhile.
         return Err(Denied::Busy);
     }
     tracing::debug!(mount = %mount.path, user = consent.sub(), %peer, "listener let in by the callback");

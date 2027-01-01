@@ -850,7 +850,9 @@ async fn passwords_go_only_to_a_backend_that_proves_its_name() {
         let b = Backend::with_tls(Some(Arc::new(tls)), yes).await;
         let url = format!("http://127.0.0.1:{}", b.port);
         let https = format!("https://localhost:{}", b.port);
-        mounts += &b.mount(path, "").replace(&url, &https);
+        // The first question reads the system's certificates, which a busy disk can make slow.
+        let long = "timeout = \"10s\"";
+        mounts += &b.mount(path, long).replace(&url, &https);
         backends.push(b);
     }
     let srv = trusting("", &mounts, Some(root.der().clone())).await;
@@ -1137,4 +1139,85 @@ async fn over_plain_http_only_a_backend_for_icecast_gets_logins() {
     assert_eq!(backend.questions(), 0);
     assert_eq!(plain(&srv, 1, "/both?token=abc", "").await.status(), 200);
     assert_eq!(backend.last().1["mount"], "/both?token=abc");
+}
+
+/// What a platform says about its users, by the query of the question.
+fn plans(q: &Value) -> Reply {
+    let query = q["query"].as_str().unwrap_or_default();
+    Reply::Json(match query {
+        "two" => json!({"allow": true, "sub": "u1", "max_streams": 2}),
+        "one" => json!({"allow": true, "sub": "u1"}),
+        "nameless" => json!({"allow": true}),
+        "gold" => json!({"allow": true, "sub": "u2", "tier": "gold"}),
+        "both" => json!({"allow": true, "sub": "u3", "tier": "gold", "mounts": ["/p"]}),
+        "typo" => json!({"allow": true, "sub": "u4", "tier": "glod"}),
+        _ => json!({"allow": false}),
+    })
+}
+
+#[tokio::test]
+async fn a_backend_says_how_many_and_which_plan() {
+    let backend = Backend::start(plans).await;
+    let with = |path: &str, more: &str| {
+        let auth = "auth = [\"callback\"]\n";
+        backend
+            .mount(path, "")
+            .replace(auth, &format!("{auth}{more}\n"))
+    };
+    let tier = "[[tier]]\nname = \"gold\"\nmounts = [\"/hq\"]\n";
+    let mounts = with("/p", "max_streams = 1") + &with("/hq", "") + tier;
+    let srv = start("auth_max_failures = 2", &mounts).await;
+    srv.source("/p").await;
+    srv.source("/hq").await;
+
+    let mut a = srv.get(1, "/p?two", "").await;
+    let mut b = srv.get(2, "/p?two", "").await;
+    assert_eq!((a.status(), b.status()), (200, 200));
+    assert!(!a.ends().await && !b.ends().await);
+    let mut c = srv.get(3, "/hq?two", "").await;
+    assert!(a.ends().await && !b.ends().await && !c.ends().await);
+    let mut d = srv.get(4, "/p?one", "").await;
+    assert!(b.ends().await && c.ends().await && !d.ends().await);
+
+    // An answer without a name would get around the limit: that is no answer.
+    assert_eq!(srv.get(5, "/p?nameless", "").await.status(), 503);
+    assert_eq!(srv.get(5, "/hq?nameless", "").await.status(), 200);
+
+    // A plan without the mount is a no, and no guess.
+    for _ in 0..4 {
+        assert_eq!(srv.get(6, "/p?gold", "").await.status(), 401);
+    }
+    let mut gold = srv.get(6, "/hq?gold", "").await;
+    assert_eq!(gold.status(), 200);
+    for path in ["/p?both", "/hq?both"] {
+        assert_eq!(srv.get(7, path, "").await.status(), 200, "{path}");
+    }
+    assert_eq!(srv.get(8, "/hq?typo", "").await.status(), 503);
+
+    // The tier opens something else now.
+    let other = tier.replace("/hq", "/p");
+    let changes = srv.reload(&srv.config.replace(tier, &other)).await;
+    assert!(
+        changes.iter().any(|c| c.what == "tier gold" && c.drops),
+        "{changes:?}"
+    );
+    assert!(gold.ends().await && !d.ends().await);
+    assert_eq!(srv.get(6, "/p?gold", "").await.status(), 200);
+}
+
+#[tokio::test]
+async fn who_is_let_in_without_an_answer_is_not_counted() {
+    let gone = "[[mount]]\npath = \"/p\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"callback\"]\nmax_streams = 1\n\
+                [mount.callback]\nurl = \"http://127.0.0.1:1/\"\nsecret_env = \"SECRET\"\ncallback_fail = \"allow\"\n";
+    let srv = start("", gone).await;
+    srv.source("/p").await;
+    let mut all = [
+        srv.get(1, "/p", "").await,
+        srv.get(2, "/p", "").await,
+        srv.get(3, "/p", "").await,
+    ];
+    for a in &mut all {
+        assert_eq!(a.status(), 200);
+        assert!(!a.ends().await);
+    }
 }

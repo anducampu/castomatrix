@@ -4,7 +4,7 @@
 //!
 //! - The key decides about the algorithm, never the token.
 //! - Nothing that a token says is looked at before its signature is right, but for the key's ID.
-//! - What a token asks for and this version can't enforce refuses it.
+//! - A limit that can't be kept refuses the token.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -21,11 +21,13 @@ use aws_lc_rs::signature::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use cmx_core::config::listener_tokens::{Algorithm, MountPattern, PublicKey};
-use cmx_core::config::{Cidr, ListenerTokensConfig};
+use cmx_core::config::{Cidr, ListenerTokensConfig, MAX_STREAMS, TierConfig};
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::tier::{Client, InTier, Tiers};
 
 /// Longest token, in bytes.
 pub const MAX_TOKEN: usize = 4096;
@@ -107,16 +109,22 @@ pub struct Keys {
     audience: Box<str>,
     max_ttl: u64,
     by_id: HashMap<Box<str>, Arc<Key>>,
+    tiers: Tiers,
 }
 
 impl Keys {
     /// From the config. A key of `old` that is still the same keeps its clients.
     pub fn load(
         config: Option<&ListenerTokensConfig>,
+        tiers: &[TierConfig],
         old: Option<&Self>,
     ) -> Result<Self, DamagedKey> {
+        let tiers = Tiers::load(tiers, old.map(|o| &o.tiers));
         let Some(config) = config else {
-            return Ok(Self::default());
+            return Ok(Self {
+                tiers,
+                ..Self::default()
+            });
         };
         let mut by_id = HashMap::new();
         for k in &config.keys {
@@ -130,7 +138,13 @@ impl Keys {
             audience: config.audience.as_str().into(),
             max_ttl: config.max_ttl.as_std().as_secs(),
             by_id,
+            tiers,
         })
+    }
+
+    /// The tiers of the same config.
+    pub fn tiers(&self) -> &Tiers {
+        &self.tiers
     }
 
     fn same(&self, key: &Key) -> Option<&Arc<Key>> {
@@ -146,11 +160,15 @@ impl Keys {
         now: u64,
     ) -> Result<Grant, Refused> {
         let grant = self.check(token, client, now)?;
-        if grant.opens(mount) {
-            Ok(grant)
-        } else {
-            Err(Refused::Mount)
+        if grant.key.may_open(mount) && self.names(&grant, mount) {
+            return Ok(grant);
         }
+        let unknown = grant.tier.as_ref().is_some_and(|t| !t.is_known());
+        Err(if unknown {
+            Refused::Tier
+        } else {
+            Refused::Mount
+        })
     }
 
     /// Checks a token, whatever mounts it is for.
@@ -160,7 +178,13 @@ impl Keys {
             max_ttl: self.max_ttl,
             now,
         };
-        let grant = check(token, |id| self.by_id.get(id).cloned(), rules)?;
+        let mut grant = check(token, |id| self.by_id.get(id).cloned(), rules)?;
+        if let Some(tier) = &mut grant.tier {
+            *tier = self.tiers.join(tier.name());
+            if !tier.is_known() && grant.mounts.is_empty() {
+                return Err(Refused::Tier);
+            }
+        }
         if grant.is_for(client) {
             Ok(grant)
         } else {
@@ -171,7 +195,13 @@ impl Keys {
     /// Whether who came with this may have what `mount` sends, here or after a reload. Not whether it
     /// has expired: that counts when somebody connects.
     pub fn still_opens(&self, grant: &Grant, mount: &str) -> bool {
-        self.same(&grant.key).is_some_and(|k| k.may_open(mount)) && grant.names(mount)
+        self.same(&grant.key).is_some_and(|k| k.may_open(mount)) && self.names(grant, mount)
+    }
+
+    /// Whether the token says that it is for this mount, itself or through its tier.
+    fn names(&self, grant: &Grant, mount: &str) -> bool {
+        let tier = grant.tier.as_ref();
+        grant.names(mount) || tier.is_some_and(|t| self.tiers.opens(t.name(), mount))
     }
 
     /// How many clients are here with tokens of this key.
@@ -208,9 +238,9 @@ pub enum Refused {
     /// A claim is missing or can't be understood.
     #[error("claim {0}: missing or not valid")]
     Claim(&'static str),
-    /// It has a limit that this version doesn't know how to keep.
-    #[error("claim {0}: not supported yet")]
-    Unsupported(&'static str),
+    /// Its `tier` is not in the config.
+    #[error("claim tier: there is no such [[tier]]")]
+    Tier,
     /// For another service.
     #[error("for another audience")]
     Audience,
@@ -245,7 +275,7 @@ impl Refused {
             Self::UnknownKey => "unknown_key",
             Self::Signature => "wrong_signature",
             Self::Claim(_) => "bad_claim",
-            Self::Unsupported(_) => "unsupported_claim",
+            Self::Tier => "unknown_tier",
             Self::Audience => "wrong_audience",
             Self::Expired => "expired_token",
             Self::NotYet => "not_valid_yet",
@@ -253,23 +283,6 @@ impl Refused {
             Self::Mount => "wrong_mount",
             Self::Address => "wrong_address",
         }
-    }
-}
-
-/// Counted for as long as it is there.
-#[derive(Debug)]
-struct Client(Arc<AtomicUsize>);
-
-impl Client {
-    fn new(clients: &Arc<AtomicUsize>) -> Self {
-        clients.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(clients))
-    }
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -285,6 +298,8 @@ pub struct Grant {
     networks: Vec<Cidr>,
     expires: u64,
     session_ttl: Option<Duration>,
+    tier: Option<InTier>,
+    max_streams: Option<u32>,
 }
 
 impl Grant {
@@ -313,7 +328,17 @@ impl Grant {
         self.session_ttl
     }
 
-    /// Whether it is for this mount.
+    /// The platform's plan for the user, a `[[tier]]` of the config.
+    pub fn tier(&self) -> Option<&str> {
+        self.tier.as_ref().map(InTier::name)
+    }
+
+    /// How many streams the user may play at once. Then there is a [`Self::subject`].
+    pub fn max_streams(&self) -> Option<u32> {
+        self.max_streams
+    }
+
+    /// Whether its list of mounts has this one. What its tier opens, only [`Keys`] know.
     pub fn opens(&self, mount: &str) -> bool {
         self.key.may_open(mount) && self.names(mount)
     }
@@ -381,6 +406,12 @@ pub fn session_time(seconds: &serde_json::Value) -> Option<Duration> {
     Some(Duration::from_secs(seconds.min(YEAR)))
 }
 
+/// The most streams at once for one user, from a whole number.
+pub fn stream_limit(claim: &serde_json::Value) -> Option<u32> {
+    let most = u32::try_from(claim.as_u64()?).ok()?;
+    (1..=MAX_STREAMS).contains(&most).then_some(most)
+}
+
 fn texts(claim: serde_json::Value, most: usize) -> Option<Vec<String>> {
     let texts = serde_json::from_value::<OneOrMany<String>>(claim)
         .ok()?
@@ -388,7 +419,7 @@ fn texts(claim: serde_json::Value, most: usize) -> Option<Vec<String>> {
     (1..=most).contains(&texts.len()).then_some(texts)
 }
 
-/// `sub` and `jti` go into lists and logs.
+/// `sub`, `jti` and `tier` go into lists and logs.
 fn id(claim: Option<serde_json::Value>, name: &'static str) -> Result<Option<Box<str>>, Refused> {
     match claim {
         None => Ok(None),
@@ -418,11 +449,13 @@ pub fn check(
         .ok_or(Refused::UnknownKey)?;
     let claims = claims(token, &key)?;
 
-    for (claim, name) in [(&claims.tier, "tier"), (&claims.max_streams, "max_streams")] {
-        if claim.is_some() {
-            return Err(Refused::Unsupported(name));
-        }
-    }
+    let tier = id(claims.tier, "tier")?;
+    let max_streams = match &claims.max_streams {
+        None => None,
+        // Else nobody could say whose streams to count.
+        Some(_) if claims.sub.is_none() => return Err(Refused::Claim("sub")),
+        Some(v) => Some(stream_limit(v).ok_or(Refused::Claim("max_streams"))?),
+    };
     let session_ttl = match &claims.session_ttl {
         None => None,
         Some(v) => Some(session_time(v).ok_or(Refused::Claim("session_ttl"))?),
@@ -451,11 +484,13 @@ pub fn check(
             return Err(Refused::NotYet);
         }
     }
-    let mounts = claims
-        .mounts
-        .and_then(|m| texts(m, MAX_MOUNTS))
-        .and_then(|m| m.iter().map(|p| p.parse().ok()).collect())
-        .ok_or(Refused::Claim("mounts"))?;
+    let mounts = match claims.mounts {
+        None if tier.is_some() => Vec::new(),
+        mounts => mounts
+            .and_then(|m| texts(m, MAX_MOUNTS))
+            .and_then(|m| m.iter().map(|p| p.parse().ok()).collect())
+            .ok_or(Refused::Claim("mounts"))?,
+    };
     let mut networks = Vec::new();
     for (claim, name) in [(claims.ip, "ip"), (claims.cidr, "cidr")] {
         let Some(claim) = claim else { continue };
@@ -477,6 +512,8 @@ pub fn check(
         networks,
         expires,
         session_ttl,
+        tier: tier.map(|name| Tiers::default().join(&name)),
+        max_streams,
     })
 }
 
@@ -707,7 +744,7 @@ mod tests {
 
     #[test]
     fn each_claim_is_checked() {
-        use Refused::{Audience, Claim, Expired, NotYet, TooLong, Unsupported};
+        use Refused::{Audience, Claim, Expired, NotYet, TooLong};
         let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
         let key = known(&pair);
         let long = "x".repeat(MAX_ID + 1);
@@ -741,8 +778,15 @@ mod tests {
             ("ip", json!([]), Claim("ip")),
             ("cidr", json!("10.0.0.1/8"), Claim("cidr")),
             ("cidr", json!("home"), Claim("cidr")),
-            ("tier", json!("gold"), Unsupported("tier")),
-            ("max_streams", json!(1), Unsupported("max_streams")),
+            ("tier", json!(""), Claim("tier")),
+            ("tier", json!(["gold"]), Claim("tier")),
+            ("tier", json!("a\nb"), Claim("tier")),
+            ("max_streams", json!(0), Claim("max_streams")),
+            ("max_streams", json!(-1), Claim("max_streams")),
+            ("max_streams", json!(1.5), Claim("max_streams")),
+            ("max_streams", json!("2"), Claim("max_streams")),
+            ("max_streams", json!(MAX_STREAMS + 1), Claim("max_streams")),
+            ("max_streams", json!(u64::MAX), Claim("max_streams")),
             ("session_ttl", json!("60"), Claim("session_ttl")),
             ("session_ttl", json!(0), Claim("session_ttl")),
             ("session_ttl", json!(1.5), Claim("session_ttl")),
@@ -925,7 +969,7 @@ mod tests {
                     mounts: mounts.map(|m| m.iter().map(|p| p.parse().unwrap()).collect()),
                 }],
             };
-            Keys::load(Some(&config), old).unwrap()
+            Keys::load(Some(&config), &[], old).unwrap()
         };
         let first = keys(&pair, None, None);
         let token = pair
@@ -956,7 +1000,7 @@ mod tests {
         assert!(!next.still_opens(&grant, "/a"));
         assert_eq!((next.clients("k1"), more.clients("k1")), (0, 1));
         assert!(
-            !Keys::load(None, Some(&more))
+            !Keys::load(None, &[], Some(&more))
                 .unwrap()
                 .still_opens(&grant, "/a")
         );
@@ -968,6 +1012,84 @@ mod tests {
         };
         assert!(from("192.0.2.7").is_ok());
         assert_eq!(from("192.0.2.8").unwrap_err(), Refused::Address);
+    }
+
+    #[test]
+    fn a_tier_opens_what_the_config_says() {
+        let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        let keys = |mounts: Option<&str>, tier: &[&str], old: Option<&Keys>| {
+            let config = ListenerTokensConfig {
+                audience: "radio.example".into(),
+                max_ttl: cmx_core::config::Duration::from_secs(900),
+                keys: vec![cmx_core::config::ListenerKey {
+                    id: "k1".into(),
+                    algorithm: Algorithm::EdDsa,
+                    public_key: pair.public().clone(),
+                    mounts: mounts.map(|m| vec![m.parse().unwrap()]),
+                }],
+            };
+            let gold = TierConfig {
+                name: "gold".into(),
+                mounts: tier.iter().map(|m| m.parse().unwrap()).collect(),
+            };
+            Keys::load(Some(&config), &[gold], old).unwrap()
+        };
+        let signed = |change: &[(&str, Value)]| {
+            let mut claims = good();
+            for (name, value) in change {
+                claims[*name] = value.clone();
+            }
+            pair.sign("k1", &claims).unwrap()
+        };
+        let gold = signed(&[("tier", json!("gold")), ("mounts", Value::Null)]);
+        let both = signed(&[("tier", json!("gold"))]);
+        let all = keys(None, &["/hq/*", "/flac"], None);
+        let admit = |k: &Keys, t: &str, m| k.admit(t.as_bytes(), m, None, NOW).map(|_| ());
+        for (token, mount, got) in [
+            (&gold, "/hq/a", Ok(())),
+            (&gold, "/premium/live", Err(Refused::Mount)),
+            (&both, "/flac", Ok(())),
+            (&both, "/premium/live", Ok(())),
+            (&both, "/other", Err(Refused::Mount)),
+        ] {
+            assert_eq!(admit(&all, token, mount), got, "{mount}");
+        }
+        // The key's own limit holds for tiers too.
+        let less = keys(Some("/flac"), &["/hq/*", "/flac"], None);
+        assert_eq!(admit(&less, &gold, "/hq/a"), Err(Refused::Mount));
+        assert!(admit(&less, &gold, "/flac").is_ok());
+
+        let silver = signed(&[("tier", json!("silver")), ("mounts", Value::Null)]);
+        assert_eq!(admit(&all, &silver, "/hq/a"), Err(Refused::Tier));
+        let check = |t: &str| all.check(t.as_bytes(), None, NOW).map(|_| ());
+        assert_eq!(check(&silver), Err(Refused::Tier));
+        // What it names itself is still there.
+        let silver = signed(&[("tier", json!("silver"))]);
+        assert!(check(&silver).is_ok() && admit(&all, &silver, "/premium/live").is_ok());
+        assert_eq!(admit(&all, &silver, "/hq/a"), Err(Refused::Tier));
+
+        let here = all.admit(gold.as_bytes(), "/flac", None, NOW).unwrap();
+        assert_eq!(here.tier(), Some("gold"));
+        let next = keys(None, &["/hq/*"], Some(&all));
+        assert_eq!(next.tiers().clients("gold"), 1);
+        assert!(next.still_opens(&here, "/hq/a") && !next.still_opens(&here, "/flac"));
+        drop(here);
+        assert_eq!(next.tiers().clients("gold"), 0);
+    }
+
+    #[test]
+    fn a_limit_of_streams_needs_a_user() {
+        let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        let key = known(&pair);
+        let mut claims = with("max_streams", json!(2));
+        let sign = |c: &Value| pair.sign("k1", c).unwrap();
+        assert_eq!(
+            checked(&sign(&claims), &key).unwrap().max_streams(),
+            Some(2)
+        );
+        claims["sub"] = Value::Null;
+        let got = checked(&sign(&claims), &key).unwrap_err();
+        assert_eq!(got, Refused::Claim("sub"));
     }
 
     /// Programs read them.
@@ -983,7 +1105,7 @@ mod tests {
             Refused::UnknownKey,
             Refused::Signature,
             Refused::Claim("aud"),
-            Refused::Unsupported("tier"),
+            Refused::Tier,
             Refused::Audience,
             Refused::Expired,
             Refused::NotYet,

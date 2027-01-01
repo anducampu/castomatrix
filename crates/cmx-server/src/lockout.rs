@@ -68,7 +68,7 @@ impl Key {
         }
     }
 
-    fn ip(ip: IpAddr) -> Self {
+    pub(crate) fn ip(ip: IpAddr) -> Self {
         Self::Ip(match ip {
             IpAddr::V4(v4) => IpAddr::V4(v4),
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

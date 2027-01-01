@@ -76,7 +76,7 @@ fn main() -> Result<()> {
                 tracing::info!(ranges = ranges.len(), "Cloudflare IP ranges loaded");
             }
             cfg.denied()?;
-            cmx_auth::listener::Keys::load(cfg.listener_tokens.as_ref(), None)?;
+            cmx_auth::listener::Keys::load(cfg.listener_tokens.as_ref(), &cfg.tiers, None)?;
             let mut warnings = report_warnings(&cfg)?.len();
             for c in cmx_server::tls::cert::Certificates::for_config(&cfg)?.iter() {
                 tracing::info!(cert = %c.files().cert.display(), names = %c.names().join(", "), "certificate loaded");

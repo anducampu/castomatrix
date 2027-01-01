@@ -22,6 +22,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{Notify, Semaphore};
 
+use crate::streams::{Counted, Full, Streams};
+
 /// How long a session stays known after its listener disconnects.
 pub(crate) const KEEP: Duration = Duration::from_secs(600);
 
@@ -212,7 +214,26 @@ pub(crate) struct Joined<'a> {
     pub(crate) limit: Option<Duration>,
     /// The number that the station's backend knows it by.
     pub(crate) client: Option<u32>,
+    /// Whose stream it is, if somebody may not have too many.
+    pub(crate) counted: Option<Counted<'a>>,
     pub(crate) https: bool,
+}
+
+impl Joined<'_> {
+    /// The same for each connection of one player at one address. With IPv6 a household has a /64.
+    fn device(&self, sessions: &Sessions) -> Option<u64> {
+        let address = crate::lockout::Key::ip(self.address?);
+        Some(sessions.numbers.hash_one((address, self.player)))
+    }
+}
+
+/// Why a listener has to go, other than by [`Sessions::disconnect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Over {
+    /// Its time is up.
+    Time,
+    /// Another device of the same user took its place.
+    Replaced,
 }
 
 /// A listener as the API shows it.
@@ -327,8 +348,9 @@ struct Inner {
     limited: HashMap<u64, (u32, u32)>,
     /// The same by time.
     due: BTreeSet<(u32, u64)>,
-    /// Those whose time is up and who are still there.
-    over: HashSet<u64>,
+    /// Those who have to go and are still there.
+    over: HashMap<u64, Over>,
+    streams: Streams,
 }
 
 impl Inner {
@@ -496,18 +518,53 @@ impl Sessions {
         u32::try_from(self.began.elapsed().as_secs()).unwrap_or(CONNECTED - 1)
     }
 
-    /// Records a listener with `id` that asked for `mount`.
+    /// [`Self::enter`] for one that nobody has to go for.
+    #[cfg(test)]
     pub(crate) fn register(
         self: &Arc<Self>,
         id: &str,
         mount: &Arc<str>,
         joined: &Joined<'_>,
     ) -> SessionGuard {
+        self.enter(id, mount, joined).unwrap().0
+    }
+
+    /// Whether a listener would be refused because its user has too many streams.
+    pub(crate) fn has_room(&self, joined: &Joined<'_>) -> Result<(), Full> {
+        let Some(counted) = &joined.counted else {
+            return Ok(());
+        };
+        let (device, now) = (joined.device(self), self.now());
+        self.lock().streams.look(counted, device, now)
+    }
+
+    /// Records a listener with `id` that asked for `mount`. With it come the mounts whose rings have to be
+    /// nudged: there, older streams of the same user have to go ([`SessionGuard::is_cut`]).
+    pub(crate) fn enter(
+        self: &Arc<Self>,
+        id: &str,
+        mount: &Arc<str>,
+        joined: &Joined<'_>,
+    ) -> Result<(SessionGuard, Vec<Arc<str>>), Full> {
+        let device = joined.device(self);
         let id = Key::of(id);
         let now = self.now();
         let mut guard = self.lock();
         let inner = &mut *guard;
+        let mut nudge = Vec::new();
         let at = inner.mount_or_new(mount);
+        if let Some(counted) = &joined.counted {
+            let new = (inner.joined + 1, at);
+            for (number, mount) in inner.streams.enter(counted, new, device, now)? {
+                inner.unlimit(number);
+                if inner.over.insert(number, Over::Replaced).is_none() {
+                    self.calls.0.fetch_add(1, Ordering::Release);
+                }
+                if let Some(path) = inner.mounts.get(mount as usize) {
+                    nudge.push(Arc::clone(path));
+                }
+            }
+        }
         let place = Place {
             id: id.clone(),
             mount: at,
@@ -548,11 +605,12 @@ impl Sessions {
         inner.trim(self.max.load(Ordering::Relaxed), now);
         drop(guard);
         self.registered.notify_waiters();
-        SessionGuard {
+        let guard = SessionGuard {
             sessions: Arc::clone(self),
             id,
             packed: number << MOUNT_BITS | u64::from(at),
-        }
+        };
+        Ok((guard, nudge))
     }
 
     /// Applies a new size (reload); extra entries go at the next registration.
@@ -757,7 +815,7 @@ impl Sessions {
             inner.due.remove(&(until, number));
             if let Some((_, mount)) = inner.limited.remove(&number) {
                 mounts.insert(mount);
-                inner.over.insert(number);
+                inner.over.insert(number, Over::Time);
                 self.calls.0.fetch_add(1, Ordering::Release);
             }
         }
@@ -794,7 +852,7 @@ impl SessionGuard {
             let inner = self.sessions.lock();
             let (place, number) = (self.place(), self.number());
             inner.cuts.get(&place).is_some_and(|c| number <= c.up_to)
-                || inner.over.contains(&number)
+                || inner.over.contains_key(&number)
                 || inner
                     .moves
                     .get(&place.mount)
@@ -832,7 +890,8 @@ impl SessionGuard {
         let (now, place, number) = (self.sessions.now(), self.place(), self.number());
         let mut guard = self.sessions.lock();
         let inner = &mut *guard;
-        if inner.cuts.get(&place).is_some_and(|c| number <= c.up_to) || inner.over.contains(&number)
+        if inner.cuts.get(&place).is_some_and(|c| number <= c.up_to)
+            || inner.over.contains_key(&number)
         {
             return false;
         }
@@ -877,22 +936,24 @@ impl SessionGuard {
         if let Some(until) = inner.unlimit(number) {
             inner.limit(inner.joined, at, until);
         }
+        inner.streams.renumber(number, inner.joined, at);
         inner.leave(&place, now);
         drop(guard);
         self.packed = packed;
         true
     }
 
-    /// True if its time is up.
-    pub(crate) fn is_over(&self) -> bool {
-        self.any_call() && self.sessions.lock().over.contains(&self.number())
+    /// Why it has to go, if not by [`Sessions::disconnect`].
+    pub(crate) fn over(&self) -> Option<Over> {
+        let inner = self.any_call().then(|| self.sessions.lock())?;
+        inner.over.get(&self.number()).copied()
     }
 
-    /// True if this one was told to leave, or its time is up.
+    /// True if this one was told to leave, or has to for another reason.
     pub(crate) fn is_cut(&self) -> bool {
         self.any_call() && {
             let inner = self.sessions.lock();
-            inner.over.contains(&self.number())
+            inner.over.contains_key(&self.number())
                 || inner
                     .cuts
                     .get(&self.place())
@@ -909,7 +970,8 @@ impl Drop for SessionGuard {
         inner.leave(&place, now);
         inner.unlimit(self.number());
         inner.forget_client(&place, self.number());
-        if inner.over.remove(&self.number()) {
+        inner.streams.leave(self.number());
+        if inner.over.remove(&self.number()).is_some() {
             self.sessions.calls.0.fetch_sub(1, Ordering::Release);
         }
         if let Some(m) = inner.moves.get_mut(&place.mount)
@@ -1165,7 +1227,7 @@ mod tests {
         Arc::clone(&s2).lock().due.clear();
         s2.lock().due.insert((1, over.number()));
         assert_eq!(s2.time_up(), ["/live".into()]);
-        assert!(over.is_cut() && over.is_over() && over.is_called());
+        assert!(over.is_cut() && over.over() == Some(Over::Time) && over.is_called());
         drop(over);
         for (s, left) in [(&s2, 0), (&s, 2)] {
             let inner = s.lock();

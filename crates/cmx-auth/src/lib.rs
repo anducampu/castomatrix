@@ -11,6 +11,7 @@ mod copy;
 pub mod listen_key;
 pub mod listener;
 pub mod store;
+pub mod tier;
 pub mod token;
 mod tokens;
 

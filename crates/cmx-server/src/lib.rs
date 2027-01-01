@@ -40,6 +40,7 @@ mod sockopt;
 mod source;
 mod sse;
 mod status;
+mod streams;
 mod systemd;
 pub mod tls;
 mod transport;
@@ -261,7 +262,7 @@ impl Server {
         let denied = cfg.denied().map_err(ServerError::DenyList)?;
         let env: Env = Arc::new(env);
         let secrets = cfg.secrets_file(&*env).map_err(ServerError::Secrets)?;
-        let keys = Keys::load(cfg.listener_tokens.as_ref(), None)?;
+        let keys = Keys::load(cfg.listener_tokens.as_ref(), &cfg.tiers, None)?;
         let tls = tls::Tls::new()?;
         if cfg.uses_tls() {
             let read = tls::cert::Certificates::default().reread(&cfg.tls)?;
@@ -555,10 +556,7 @@ impl Server {
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     for mount in ctx.sessions.time_up() {
-                        // Whichever mount of the chain they hear.
-                        for m in ctx.mounts.chain(&mount) {
-                            m.ring().nudge();
-                        }
+                        ctx.mounts.nudge_chain(&mount);
                     }
                 }
             }
@@ -706,6 +704,9 @@ fn logged_out(what: &str, old: &Config, new: &Config, ctx: &Ctx) -> Option<usize
     if let Some(id) = what.strip_prefix("listener_tokens.key ") {
         return Some(ctx.mounts.keys().clients(id));
     }
+    if let Some(name) = what.strip_prefix("tier ") {
+        return Some(ctx.mounts.keys().tiers().clients(name));
+    }
     old.mounts.iter().find_map(|m| {
         let setting = what.strip_prefix("mount ")?.strip_prefix(&*m.path)?;
         let setting = setting.strip_prefix(": ")?;
@@ -795,7 +796,8 @@ async fn apply_reload(
     } else {
         None
     };
-    let keys = Keys::load(cfg.listener_tokens.as_ref(), Some(&ctx.mounts.keys()))
+    let old_keys = ctx.mounts.keys();
+    let keys = Keys::load(cfg.listener_tokens.as_ref(), &cfg.tiers, Some(&old_keys))
         .map_err(|e| e.to_string())?;
     // The plan, before anything changes (spec: a change that would drop something is
     // reported before it applies).
