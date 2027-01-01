@@ -284,12 +284,9 @@ metadata_password_env = "META"
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let mut log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    // The audit log is searched with it.
-    let mut audited = String::new();
-    for file in std::fs::read_dir(state.join("audit")).unwrap() {
-        audited += &std::fs::read_to_string(file.unwrap().path()).unwrap();
-    }
-    for expected in [
+    // The audit log is searched with it. It is written behind the requests, on a busy disk later than
+    // the log.
+    let expected = [
         "source_connected",
         "source_disconnected",
         "wrong_password",
@@ -297,7 +294,22 @@ metadata_password_env = "META"
         "not_allowed",
         "locked_out",
         "token_used",
-    ] {
+    ];
+    let read = || {
+        let files = std::fs::read_dir(state.join("audit")).unwrap();
+        files
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect::<String>()
+    };
+    let mut audited = read();
+    for _ in 0..150 {
+        if expected.iter().all(|e| audited.contains(e)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        audited = read();
+    }
+    for expected in expected {
         assert!(
             audited.contains(expected),
             "{expected:?} not in:\n{audited}"
