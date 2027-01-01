@@ -8,8 +8,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use cmx_auth::{NewToken, Role, Store, Tokens};
 
@@ -172,15 +172,27 @@ fn a_backup_during_changes_has_every_answered_one() {
     let copies = dir.join("copy");
     std::fs::create_dir(&copies).unwrap();
     let (made, done) = (std::sync::Mutex::new(Vec::new()), AtomicBool::new(false));
+    let copied = AtomicUsize::new(0);
     let taken = std::thread::scope(|s| {
         s.spawn(|| {
-            for i in 0..750 {
+            // Until there are enough copies: how many fit in is up to the disk and the scheduler.
+            let start = Instant::now();
+            let enough = |i| {
+                let few = copied.load(Ordering::Acquire) < 5;
+                i >= 300 && !(few && start.elapsed() < Duration::from_secs(60))
+            };
+            for i in 0.. {
+                if enough(i) {
+                    break;
+                }
                 let (t, _) = tokens.create(new(), 1).unwrap();
                 made.lock().unwrap().push(t.id.clone());
                 if i % 3 == 0 {
                     let id = made.lock().unwrap().remove(0);
                     tokens.revoke(&id).unwrap();
                 }
+                // Without a pause it may have the lock again before the one who waits wakes up.
+                std::thread::sleep(Duration::from_millis(1));
             }
             done.store(true, Ordering::Release);
         });
@@ -192,12 +204,13 @@ fn a_backup_during_changes_has_every_answered_one() {
             let file = copies.join("state.redb");
             std::fs::write(&file, copy).unwrap();
             std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
-            let copied = Tokens::load(Store::open(&copies).unwrap()).unwrap();
+            let copy = Tokens::load(Store::open(&copies).unwrap()).unwrap();
             // Those that were there all the time.
             for id in before.iter().filter(|id| after.contains(id)) {
-                assert!(copied.get(id).is_some(), "{id} is missing in copy {taken}");
+                assert!(copy.get(id).is_some(), "{id} is missing in copy {taken}");
             }
             taken += 1;
+            copied.store(taken, Ordering::Release);
         }
         taken
     });
