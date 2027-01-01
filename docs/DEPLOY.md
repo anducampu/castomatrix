@@ -481,6 +481,7 @@ It gets the same form with the same fields, and the listener's login in `Authori
 
 - **A backend that is down** is `503`, not `401`: players try again, and nobody thinks their password is wrong.
 - **`server` and `port`** are those the listener connected to, not those of the config.
+- **The fields are those of Icecast 2.4.4.** 2.5.0 adds `server-instance`, which isn't sent here, and leaves `user` and `pass` out when there is no login; here they are empty then, as in 2.4.4.
 - **The header has to have exactly the value** of `allow_header`; Icecast 2.4.4 also takes one that begins with it.
 - **Each listener is asked about,** nothing is remembered. Whoever was let in is reported to `remove_url` once, also if the mount was full or off air (`duration=0`), and for titles too. That is tried
   three times, and up to 5 s when the server stops. After a crash the reports are missing, so your count can be too high. `castomatrix_callback_removes_total` counts them.

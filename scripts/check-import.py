@@ -58,7 +58,7 @@ def icecast(name, xml):
     d.mkdir()
     for kind in ("web", "admin"):
         (d / kind).mkdir()
-        for f in (ROOT / "usr/share/icecast2" / kind).iterdir():
+        for f in (ROOT / "usr/share/icecast2" / kind).glob("*"):
             t = str(f.readlink()) if f.is_symlink() else ""
             (d / kind / f.name).symlink_to(ROOT / t[1:] if t.startswith("/etc/icecast2/") else f)
     # A missing user file or certificate would make it another test.
@@ -272,7 +272,7 @@ class Backend(http.server.BaseHTTPRequestHandler):
             self.asked.append((self.path, self.headers.get("Authorization"), form))
         query = form["mount"].partition("?")[2]
         self.send_response(200)
-        if form["pass"] == "p&w=1" or query.startswith("ticket=good"):
+        if form.get("pass") == "p&w=1" or query.startswith("ticket=good"):
             self.send_header("icecast-auth-user" if self.path == "/plain" else "X-Member", "1" if self.path == "/plain" else "yes")
         if query == "ticket=good%26short":
             self.send_header("X-Seconds", "3")

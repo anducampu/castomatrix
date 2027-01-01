@@ -249,6 +249,7 @@ The station's own backend (`[mount.callback]`, `docs/DEPLOY.md`, section 2), in 
 | Chromium 159, Firefox 161: `<audio>` and `EventSource` in a page | – | ✓ | – | – |
 
 The backend in Icecast's format was told about everybody who left. `scripts/check-import.py` runs one such backend behind Icecast 2.4.4 and behind the imported config: it got the same questions in the same order.
+Behind Icecast 2.5.0 the order and the answers were the same too; its form has one field more (`server-instance`), and no `user` and `pass` without a login.
 
 ## Network
 
