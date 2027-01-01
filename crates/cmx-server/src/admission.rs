@@ -65,10 +65,15 @@ impl User {
         }
     }
 
-    /// The longest that one connection of theirs may last.
-    pub(crate) fn session_ttl(&self) -> Option<Duration> {
+    /// The longest that a connection of theirs to a mount with this `config` may last from now on. For a
+    /// listen key it isn't known yet ([`crate::keyed::end_expired`]).
+    pub(crate) fn time_left(&self, config: &MountConfig) -> Option<Duration> {
         match self {
-            Self::Token(t) => t.session_ttl(),
+            Self::Token(t) => {
+                let left = || t.time_left(cmx_auth::unix_now());
+                let left = config.enforce_expiry.then(left);
+                t.session_ttl().into_iter().chain(left).min()
+            }
             Self::Asked(c) => c.session_ttl(),
             Self::Named(_) | Self::Key(_) => None,
         }

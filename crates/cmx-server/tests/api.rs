@@ -1177,6 +1177,12 @@ async fn a_station_manages_its_own_listen_keys_only() {
         ),
         ("PATCH", &first, r#"{"mounts":["/a/one","/b"]}"#),
         ("PATCH", &first, r#"{"expires_in":0}"#),
+        ("PATCH", &first, r#"{"max_streams":0}"#),
+        (
+            "POST",
+            KEYS,
+            r#"{"name":"x","mounts":["/a/one"],"max_streams":1001}"#,
+        ),
     ] {
         let answer = srv.ask(method, path, &a, body).await;
         assert_eq!(
@@ -1206,6 +1212,17 @@ async fn a_station_manages_its_own_listen_keys_only() {
         (&after["expires"], &after["name"]),
         (&Value::Null, &json!("Car"))
     );
+    for (body, expected) in [
+        (r#"{"max_streams":2}"#, json!(2)),
+        (r#"{"name":"Car"}"#, json!(2)),
+        (r#"{"max_streams":null}"#, Value::Null),
+    ] {
+        srv.ask("PATCH", &first, &a, body).await;
+        assert_eq!(one(&first).await["max_streams"], expected, "{body}");
+    }
+    let body = r#"{"name":"x","mounts":["/a/one"],"max_streams":3}"#;
+    let made = srv.ask("POST", KEYS, &a, body).await;
+    assert_eq!((made.status, &made.json()["max_streams"]), (201, &json!(3)));
 }
 
 #[tokio::test]
@@ -1361,4 +1378,53 @@ async fn nobody_slips_in_while_their_listen_key_is_revoked() {
     }
     println!("{let_in} of 320 were let in");
     assert!((1..320).contains(&let_in), "{let_in}: not at the same time");
+}
+
+#[tokio::test]
+async fn a_listener_goes_when_the_key_expires_and_not_when_it_was_renewed() {
+    let config = STATIONS.replacen(
+        "auth = [\"key\"]",
+        "auth = [\"key\"]\nenforce_expiry = true",
+        1,
+    );
+    let srv = start("listen-keys-expiry", &config).await;
+    let (_, admin) = srv.make(json!({ "name": "A", "role": "admin" })).await;
+    for mount in ["/a/one", "/a/two"] {
+        srv.source(mount, BASIC).await;
+    }
+    let (short, short_key) = srv.key(&admin, "radio", "u1", json!(["/a/*"])).await;
+    let (renewed, renewed_key) = srv.key(&admin, "car", "u1", json!(["/a/*"])).await;
+    let change = async |id: &str, body: &str| {
+        let a = srv
+            .ask("PATCH", &format!("{KEYS}/{id}"), &admin, body)
+            .await;
+        assert_eq!(a.status, 200, "{}", a.body);
+    };
+    change(&renewed, r#"{"expires_in":2}"#).await;
+    let play = async |path: &str, key: &str| {
+        let (status, s) = srv.open(&format!("{path}?key={key}")).await;
+        assert_eq!(status, 200);
+        s
+    };
+    let mut ending = [
+        play("/a/one", &short_key).await,
+        play("/a/one/metadata", &short_key).await,
+    ];
+    let mut going_on = [
+        play("/a/one", &renewed_key).await,
+        play("/a/one/metadata", &renewed_key).await,
+        play("/a/two", &short_key).await,
+        play("/a/two/metadata", &short_key).await,
+    ];
+    // The date that counts is the one it has now, not the one it had when they came.
+    change(&renewed, r#"{"expires_in":3600}"#).await;
+    change(&short, r#"{"expires_in":2}"#).await;
+    for s in &mut ending {
+        let took = ends_within(s, Duration::from_secs(5)).await;
+        assert!(took.is_some(), "still there");
+    }
+    for s in &mut going_on {
+        let took = ends_within(s, Duration::from_millis(1500)).await;
+        assert!(took.is_none(), "{took:?}");
+    }
 }

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::listener_tokens::MountPattern;
-use super::{CallbackFormat, Config, MountConfig};
+use super::{AuthMethod, CallbackFormat, Config, MountConfig};
 
 /// Most `[[tier]]` blocks.
 pub const MAX_TIERS: usize = 100;
@@ -75,10 +75,21 @@ impl MountConfig {
         if !self.is_private()
             && (self.max_streams.is_some()
                 || self.user_group.is_some()
-                || !self.on_limit.is_default())
+                || !self.on_limit.is_default()
+                || self.enforce_expiry)
         {
             return Some(
-                "max_streams, on_limit and user_group are for users who log in: they need access = \"private\""
+                "max_streams, on_limit, user_group and enforce_expiry are for users who log in: they need access = \"private\""
+                    .into(),
+            );
+        }
+        if self.enforce_expiry
+            && ![AuthMethod::Token, AuthMethod::Key]
+                .iter()
+                .any(|a| self.takes(*a))
+        {
+            return Some(
+                "enforce_expiry is for tokens and listen keys, and auth has neither: nothing else expires (a backend can answer with session_ttl)"
                     .into(),
             );
         }
@@ -132,7 +143,7 @@ impl Config {
         let mounts: Vec<_> = self
             .mounts
             .iter()
-            .filter(|m| m.takes(super::AuthMethod::Token))
+            .filter(|m| m.takes(AuthMethod::Token))
             .collect();
         let pairs = keys
             .iter()
@@ -204,6 +215,7 @@ mod tests {
             (by_key("user_group = \"a\\u0000b\""), "control character"),
             (asks("format = \"icecast\""), "counts its listeners itself"),
             (public("max_streams = 2"), "access = \"private\""),
+            (public("enforce_expiry = true"), "access = \"private\""),
             (public("on_limit = \"reject_new\""), "access = \"private\""),
             (public("user_group = \"x\""), "access = \"private\""),
         ] {

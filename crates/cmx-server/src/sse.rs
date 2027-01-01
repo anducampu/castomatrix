@@ -158,7 +158,7 @@ pub(crate) enum End {
     WriteError,
     MountRemoved,
     LoggedOut,
-    /// `session_ttl`.
+    /// `session_ttl`, or its token has expired (`enforce_expiry`).
     TimeUp,
 }
 
@@ -171,7 +171,7 @@ impl End {
             Self::WriteError => "write error",
             Self::MountRemoved => "mount removed",
             Self::LoggedOut => "its login is not valid any more",
-            Self::TimeUp => "its time is up (session_ttl)",
+            Self::TimeUp => "its time is up (session_ttl, or its token has expired)",
         }
     }
 }
@@ -308,7 +308,7 @@ where
     drop(first);
 
     let mut keepalive = Instant::now() + KEEPALIVE;
-    let limit = user.and_then(|u| u.session_ttl());
+    let limit = user.and_then(|u| u.time_left(&mount.config()));
     let time_up = limit.map(|t| Instant::now() + t);
     let mut scratch = [0u8; 512];
     loop {

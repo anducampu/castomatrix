@@ -1731,3 +1731,40 @@ async fn a_listen_key_can_have_a_limit_of_its_own() {
     assert!(radio.ends().await);
     assert!(!car.ends().await && !free.ends().await && !found.ends().await);
 }
+
+#[tokio::test]
+async fn a_stream_can_end_with_its_token() {
+    let platform = Platform::new();
+    let config = platform.config().replacen(
+        "auth = [\"token\"]",
+        "auth = [\"token\"]\nenforce_expiry = true",
+        1,
+    );
+    let srv = start("expiry", "", &config).await;
+    for mount in ["/t", "/both"] {
+        srv.source(mount).await;
+    }
+    // Good for 3 s more, as clocks may differ by a minute.
+    let soon = cmx_auth::unix_now() - 57;
+    let old = bearer(&platform.sign(|c| c["exp"] = soon.into()));
+    let mut ending = [
+        srv.get(1, "/t", &old).await,
+        srv.get(1, "/t/metadata", &old).await,
+    ];
+    let mut going_on = [
+        srv.get(2, "/t", &bearer(&platform.good())).await,
+        srv.get(2, "/both", &old).await,
+        srv.get(2, "/both/metadata", &old).await,
+    ];
+    for a in ending.iter().chain(&going_on) {
+        assert_eq!(a.status(), 200, "{}", a.head);
+    }
+    sleep(Duration::from_millis(3200)).await;
+    for a in &mut ending {
+        assert!(a.ends().await, "{}", a.head);
+    }
+    for a in &mut going_on {
+        assert!(!a.ends().await, "{}", a.head);
+    }
+    assert_eq!(srv.get(1, "/t", &old).await.status(), 401);
+}

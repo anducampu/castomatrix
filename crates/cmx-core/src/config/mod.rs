@@ -417,6 +417,8 @@ macro_rules! mount_settings {
             #[serde(default)]
             on_limit: OnLimit,
             user_group: Option<String>,
+            #[serde(default)]
+            enforce_expiry: bool,
             basic: Option<BasicConfig>,
             callback: Option<CallbackConfig>,
             relay: Option<RelayConfig>,
@@ -440,6 +442,7 @@ macro_rules! mount_settings {
                     max_streams: self.max_streams,
                     on_limit: self.on_limit,
                     user_group: self.user_group,
+                    enforce_expiry: self.enforce_expiry,
                     basic: self.basic,
                     callback: self.callback,
                     relay: self.relay,
@@ -713,6 +716,9 @@ pub struct MountConfig {
     /// Users are counted together with those of the other mounts in the same group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_group: Option<String>,
+    /// A stream ends when the token or listen key that it came with expires.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub enforce_expiry: bool,
     /// The users of a private mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basic: Option<BasicConfig>,

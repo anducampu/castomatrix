@@ -37,6 +37,9 @@ enum Command {
         /// Refuse it after this time: 12h, 90d or 52w. Default: never.
         #[arg(long, value_parser = parse_time)]
         expires: Option<Duration>,
+        /// How many streams may play with it at once, 1 to 1000. Default: what the mount allows its user.
+        #[arg(long)]
+        max_streams: Option<u32>,
     },
     /// List the keys, without their text, the oldest first.
     List {
@@ -63,10 +66,14 @@ pub fn run(args: Args) -> Result<()> {
             sub,
             mounts,
             expires,
+            max_streams,
         } => {
             let mut body = json!({ "name": name, "sub": sub, "mounts": mounts });
             if let Some(time) = expires {
                 body["expires_in"] = time.as_secs().into();
+            }
+            if let Some(most) = max_streams {
+                body["max_streams"] = most.into();
             }
             let made = ask("POST", PATH, Some(&body))?;
             let Some(key) = made["key"].as_str() else {
@@ -122,7 +129,15 @@ fn all(sub: Option<&str>, get: impl Fn(&str) -> Result<Value>) -> Result<Vec<Val
 }
 
 fn table(keys: &[Value]) -> String {
-    let head = ["ID", "NAME", "SUB", "MOUNTS", "EXPIRES", "LAST USED"];
+    let head = [
+        "ID",
+        "NAME",
+        "SUB",
+        "MOUNTS",
+        "STREAMS",
+        "EXPIRES",
+        "LAST USED",
+    ];
     let mut rows = vec![head.map(str::to_owned)];
     for k in keys {
         let text = |key: &str| k[key].as_str().unwrap_or("-").to_owned();
@@ -135,6 +150,9 @@ fn table(keys: &[Value]) -> String {
             text("name"),
             text("sub"),
             words(&k["mounts"]),
+            k["max_streams"]
+                .as_u64()
+                .map_or("-".to_owned(), |n| n.to_string()),
             expires,
             day(&k["last_used"]).unwrap_or_else(|| "never".to_owned()),
         ]);
@@ -156,7 +174,7 @@ mod tests {
                     "expires": null, "expired": false, "last_used": "2027-01-01T10:00:00Z" }], "next": null })
             } else {
                 json!({ "listen_keys": [{ "id": "7KQ2M9XA", "name": "Kitchen radio", "sub": "u123", "mounts": ["/premium/*"],
-                    "expires": "2026-12-31T10:00:00Z", "expired": true, "last_used": null }], "next": "5-7KQ2M9XA" })
+                    "max_streams": 1, "expires": "2026-12-31T10:00:00Z", "expired": true, "last_used": null }], "next": "5-7KQ2M9XA" })
             })
         });
         let first = "/api/v1/listen-keys?limit=1000&sub=%75%26%31";
@@ -166,9 +184,9 @@ mod tests {
         );
         assert_eq!(
             table(&keys.unwrap()),
-            "ID        NAME           SUB   MOUNTS      EXPIRES               LAST USED\n\
-             7KQ2M9XA  Kitchen radio  u123  /premium/*  2026-12-31 (expired)  never\n\
-             3VX8R1TC  Car            -     /a,/b       never                 2027-01-01\n"
+            "ID        NAME           SUB   MOUNTS      STREAMS  EXPIRES               LAST USED\n\
+             7KQ2M9XA  Kitchen radio  u123  /premium/*  1        2026-12-31 (expired)  never\n\
+             3VX8R1TC  Car            -     /a,/b       -        never                 2027-01-01\n"
         );
     }
 }

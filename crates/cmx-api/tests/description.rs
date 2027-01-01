@@ -139,6 +139,18 @@ fn requests_fit_their_schemas() {
             json!({ "name": "x", "sub": null, "mounts": ["/a"], "expires_in": null }),
             true,
         ),
+        (
+            json!({ "name": "x", "mounts": ["/a"], "max_streams": 2 }),
+            true,
+        ),
+        (
+            json!({ "name": "x", "mounts": ["/a"], "max_streams": null }),
+            true,
+        ),
+        (
+            json!({ "name": "x", "mounts": ["/a"], "max_streams": "2" }),
+            false,
+        ),
         (json!({ "name": "x" }), false),
         (json!({ "name": "x", "mounts": ["/a"], "key": "y" }), false),
     ] {
@@ -149,6 +161,9 @@ fn requests_fit_their_schemas() {
         (json!({}), true),
         (json!({ "name": "x", "mounts": ["/a"] }), true),
         (json!({ "expires_in": null }), true),
+        (json!({ "max_streams": null }), true),
+        (json!({ "max_streams": 1 }), true),
+        (json!({ "max_streams": -1 }), false),
         (json!({ "name": null }), false),
         (json!({ "mounts": null }), false),
         (json!({ "expires_in": -1 }), false),

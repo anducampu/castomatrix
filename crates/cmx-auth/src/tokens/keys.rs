@@ -148,11 +148,16 @@ impl Tokens {
     }
 
     /// Whether `key`, with which somebody came, is still one that opens `mount`. Not whether it
-    /// expired: who listens goes on.
+    /// expired ([`Self::key_expired`]): who listens goes on, unless the mount says otherwise.
     pub fn key_still_opens(&self, key: &ListenKey, mount: &str) -> bool {
         self.keys
             .get(&key.id)
             .is_some_and(|k| k.is_same(key) && k.opens(mount))
+    }
+
+    /// Whether the listen key with this ID is expired as it is now: it may have been renewed.
+    pub fn key_expired(&self, id: &str, now: u64) -> bool {
+        self.keys.get(id).is_some_and(|k| k.is_expired(now))
     }
 
     /// One listen key, expired or not.

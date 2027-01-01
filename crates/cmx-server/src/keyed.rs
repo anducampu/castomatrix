@@ -23,7 +23,14 @@ pub(crate) struct Clients {
     all: AtomicUsize,
     plain: AtomicUsize,
     /// How many with which key, by its ID.
-    by_key: Mutex<HashMap<Box<str>, usize>>,
+    by_key: Mutex<HashMap<Box<str>, Here>>,
+}
+
+#[derive(Debug, Default)]
+struct Here {
+    all: usize,
+    /// Those who go when the key expires.
+    ending: usize,
 }
 
 impl Clients {
@@ -36,13 +43,19 @@ impl Clients {
         self.plain.load(Ordering::Acquire)
     }
 
-    fn by_key(&self) -> MutexGuard<'_, HashMap<Box<str>, usize>> {
+    fn by_key(&self) -> MutexGuard<'_, HashMap<Box<str>, Here>> {
         self.by_key.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Those with this key.
     fn with(&self, id: &str) -> usize {
-        self.by_key().get(id).copied().unwrap_or(0)
+        self.by_key().get(id).map_or(0, |h| h.all)
+    }
+
+    /// Whether somebody has to go because their key is expired.
+    fn any_to_end(&self, expired: impl Fn(&str) -> bool) -> bool {
+        let by_key = self.by_key();
+        by_key.iter().any(|(id, h)| h.ending > 0 && expired(id))
     }
 }
 
@@ -53,12 +66,23 @@ pub(crate) struct Keyed {
     keys: Arc<Tokens>,
     /// Somebody on the way could read it.
     plain: bool,
+    /// `enforce_expiry` of the mount it asked for, when it came.
+    ends: bool,
     counted: Arc<Clients>,
 }
 
 impl Keyed {
-    fn new(key: Arc<ListenKey>, keys: Arc<Tokens>, plain: bool, clients: &Arc<Clients>) -> Self {
-        *clients.by_key().entry(key.id.as_str().into()).or_default() += 1;
+    fn new(
+        key: Arc<ListenKey>,
+        keys: Arc<Tokens>,
+        (plain, ends): (bool, bool),
+        clients: &Arc<Clients>,
+    ) -> Self {
+        let mut by_key = clients.by_key();
+        let here = by_key.entry(key.id.as_str().into()).or_default();
+        here.all += 1;
+        here.ending += usize::from(ends);
+        drop(by_key);
         clients.all.fetch_add(1, Ordering::AcqRel);
         if plain {
             clients.plain.fetch_add(1, Ordering::AcqRel);
@@ -67,6 +91,7 @@ impl Keyed {
             key,
             keys,
             plain,
+            ends,
             counted: Arc::clone(clients),
         }
     }
@@ -80,13 +105,14 @@ impl Keyed {
         config.takes(AuthMethod::Key)
             && !(self.plain && config.require_tls)
             && self.keys.key_still_opens(&self.key, mount)
+            && !(self.ends && self.keys.key_expired(&self.key.id, cmx_auth::unix_now()))
     }
 
     /// The same client on a mount with these `clients`; `None`: it is there already.
     pub(crate) fn on(&self, clients: &Arc<Clients>) -> Option<Self> {
         (!Arc::ptr_eq(&self.counted, clients)).then(|| {
             let (key, keys) = (Arc::clone(&self.key), Arc::clone(&self.keys));
-            Self::new(key, keys, self.plain, clients)
+            Self::new(key, keys, (self.plain, self.ends), clients)
         })
     }
 }
@@ -94,9 +120,10 @@ impl Keyed {
 impl Drop for Keyed {
     fn drop(&mut self) {
         let mut by_key = self.counted.by_key();
-        if let Some(n) = by_key.get_mut(self.key.id.as_str()) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(here) = by_key.get_mut(self.key.id.as_str()) {
+            here.all -= 1;
+            here.ending -= usize::from(self.ends);
+            if here.all == 0 {
                 by_key.remove(self.key.id.as_str());
             }
         }
@@ -121,6 +148,20 @@ pub(crate) fn cut_off(ctx: &Ctx, id: &str, opens: impl Fn(&str) -> bool) -> usiz
         }
     }
     all
+}
+
+/// Disconnects those whose key has expired where the mount says so, sound and titles. Called every second: a
+/// key can get another date while somebody listens with it.
+pub(crate) fn end_expired(ctx: &Ctx, now: u64) {
+    let Ok(keys) = ctx.access.tokens() else {
+        return;
+    };
+    for mount in ctx.mounts.sorted() {
+        let any = |m: &MountRuntime| m.keyed().any_to_end(|id| keys.key_expired(id, now));
+        if mount.config().is_private() && any(&mount) {
+            mount.look_again();
+        }
+    }
 }
 
 /// For the audit log.
@@ -151,7 +192,8 @@ pub(crate) fn admit(
                 mount = %mount.path, key = %key.id, user = key.sub.as_deref(), %peer, plain,
                 "listener came with a listen key"
             );
-            let keyed = Keyed::new(key, keys, plain, mount.keyed());
+            let ends = mount.config().enforce_expiry;
+            let keyed = Keyed::new(key, keys, (plain, ends), mount.keyed());
             Ok(Admitted::by_key(mount, User::Key(keyed)))
         }
         Err(why) => {

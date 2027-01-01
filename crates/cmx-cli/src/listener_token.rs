@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use cmx_auth::listener::{PrivateKey, new_id};
 use cmx_core::config::listener_tokens::{Algorithm, MountPattern, is_key_id};
-use cmx_core::config::{Cidr, units::Duration};
+use cmx_core::config::tier::tier_name_problem;
+use cmx_core::config::{Cidr, MAX_STREAMS, units::Duration};
 use serde_json::json;
 
 /// More than any key file.
@@ -53,16 +54,22 @@ pub struct Issue {
     #[arg(
         long = "mounts",
         alias = "mount",
-        required = true,
+        required_unless_present = "tier",
         value_delimiter = ','
     )]
     mounts: Vec<String>,
+    /// The user's plan: a [[tier]] of the server's config, which says what it opens.
+    #[arg(long)]
+    tier: Option<String>,
     /// How long it can be used to start listening.
     #[arg(long, default_value = "15m")]
     ttl: Duration,
     /// Whose it is: shown in the list of listeners.
     #[arg(long)]
     sub: Option<String>,
+    /// How many streams this user may play at once, whatever the mount's own limit is.
+    #[arg(long, requires = "sub", value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_STREAMS)))]
+    max_streams: Option<u32>,
     /// Good only from this address or network. Again for more.
     #[arg(long)]
     cidr: Vec<Cidr>,
@@ -128,8 +135,19 @@ fn signed(args: &Issue, pair: &PrivateKey, now: u64) -> Result<String> {
         "iat": now,
         "exp": now.saturating_add(ttl),
         "jti": new_id()?,
-        "mounts": args.mounts,
     });
+    if !args.mounts.is_empty() {
+        claims["mounts"] = args.mounts.as_slice().into();
+    }
+    if let Some(tier) = &args.tier {
+        if let Some(problem) = tier_name_problem(tier) {
+            bail!("--tier {problem}");
+        }
+        claims["tier"] = tier.as_str().into();
+    }
+    if let Some(most) = args.max_streams {
+        claims["max_streams"] = most.into();
+    }
     if let Some(sub) = &args.sub {
         claims["sub"] = sub.as_str().into();
     }
@@ -171,6 +189,10 @@ mod tests {
             "u1",
             "--cidr",
             "10.0.0.0/8",
+            "--max-streams",
+            "2",
+            "--tier",
+            "gold",
         ];
         let token = signed(&args(&more).unwrap(), &pair, 1_000).unwrap();
         let id = pair.default_id();
@@ -183,6 +205,7 @@ mod tests {
         let find = |kid: &str| (kid == id).then_some(key);
         let grant = check(token.as_bytes(), find, rules).unwrap();
         assert_eq!((grant.subject(), grant.expires()), (Some("u1"), 1_900));
+        assert_eq!((grant.max_streams(), grant.tier()), (Some(2), Some("gold")));
         assert!(grant.id().is_some());
         assert!(["/a", "/b/x", "/c"].iter().all(|m| grant.opens(m)));
         assert!(grant.is_for("10.1.1.1".parse().ok()) && !grant.is_for("11.1.1.1".parse().ok()));
@@ -193,6 +216,13 @@ mod tests {
         let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
         assert!(args(&[]).is_err(), "a token without mounts opens nothing");
         assert!(args(&["--mounts", "/a", "--ttl", "soon"]).is_err());
+        assert!(
+            args(&["--mounts", "/a", "--max-streams", "2"]).is_err(),
+            "of whom?"
+        );
+        assert!(args(&["--mounts", "/a", "--sub", "u", "--max-streams", "0"]).is_err());
+        assert!(signed(&args(&["--tier", "gold"]).unwrap(), &pair, 1_000).is_ok());
+        assert!(signed(&args(&["--tier", ""]).unwrap(), &pair, 1_000).is_err());
         assert!(args(&["--mounts", "/a", "--key-id", "a b"]).is_err());
         for wrong in [&["--mounts", "a"][..], &["--mounts", "/a", "--ttl", "0s"]] {
             assert!(signed(&args(wrong).unwrap(), &pair, 1_000).is_err());

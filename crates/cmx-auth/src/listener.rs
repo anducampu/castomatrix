@@ -323,6 +323,12 @@ impl Grant {
         self.expires
     }
 
+    /// How long until it can't be used to start any more, which is the minute by which clocks may differ
+    /// after [`Self::expires`].
+    pub fn time_left(&self, now: u64) -> Duration {
+        Duration::from_secs(self.expires.saturating_add(LEEWAY).saturating_sub(now))
+    }
+
     /// The longest that one connection may last.
     pub fn session_ttl(&self) -> Option<Duration> {
         self.session_ttl

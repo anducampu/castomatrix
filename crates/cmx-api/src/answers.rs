@@ -282,6 +282,8 @@ pub struct ListenKey<'a> {
     pub created: String,
     pub expires: Option<String>,
     pub expired: bool,
+    /// Streams at once with this key.
+    pub max_streams: Option<u32>,
     pub last_used: Option<String>,
     /// Only in the answer that makes it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -299,6 +301,9 @@ pub struct NewListenKey {
     /// Seconds from now. Without it the key doesn't expire.
     #[serde(default)]
     pub expires_in: Option<u64>,
+    /// Streams at once with this key, besides what its user may.
+    #[serde(default)]
+    pub max_streams: Option<u32>,
 }
 
 /// `PATCH /listen-keys/{id}` takes this. What isn't there stays.
@@ -312,6 +317,9 @@ pub struct ListenKeyChange {
     /// Seconds from now. `Some(None)`, `null`: it never expires.
     #[serde(default, deserialize_with = "given")]
     pub expires_in: Option<Option<u64>>,
+    /// `Some(None)`, `null`: no limit.
+    #[serde(default, deserialize_with = "given")]
+    pub max_streams: Option<Option<u32>>,
 }
 
 /// A field that is there, so that `null` is not the same as none.

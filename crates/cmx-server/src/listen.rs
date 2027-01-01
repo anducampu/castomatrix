@@ -60,7 +60,7 @@ pub(crate) enum End {
     /// Through the API.
     Disconnected,
     LoggedOut,
-    /// `session_ttl`.
+    /// `session_ttl`, or its token has expired (`enforce_expiry`).
     TimeUp,
     /// `max_streams`.
     Replaced,
@@ -81,7 +81,7 @@ impl End {
             Self::MountRemoved => "mount removed",
             Self::Disconnected => "disconnected by an operator",
             Self::LoggedOut => "its login is not valid any more",
-            Self::TimeUp => "its time is up (session_ttl)",
+            Self::TimeUp => "its time is up (session_ttl, or its token has expired)",
             Self::Replaced => "its user started another stream (max_streams)",
         }
     }
@@ -323,7 +323,7 @@ where
         player: head.header_str("user-agent"),
         user: user.as_ref().and_then(|u| u.name()),
         listen_key: user.as_ref().and_then(|u| u.listen_key()),
-        limit: user.as_ref().and_then(|u| u.session_ttl()),
+        limit: user.as_ref().and_then(|u| u.time_left(&config)),
         client: user.as_ref().and_then(|u| u.client()),
         counted: user.as_ref().and_then(|u| u.counted(&config)),
         https,

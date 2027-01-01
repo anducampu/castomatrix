@@ -558,6 +558,7 @@ impl Server {
                     for mount in ctx.sessions.time_up() {
                         ctx.mounts.nudge_chain(&mount);
                     }
+                    keyed::end_expired(&ctx, cmx_auth::unix_now());
                 }
             }
         });

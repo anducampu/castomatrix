@@ -26,6 +26,7 @@ fn shown<'a>(k: &'a ListenKey, now: u64, key: Option<&'a str>) -> answers::Liste
         created: date(k.created),
         expires: k.expires.map(date),
         expired: k.is_expired(now),
+        max_streams: k.max_streams,
         last_used: k.last_used().map(date),
         key,
     }
@@ -150,7 +151,7 @@ where
         sub: new.sub,
         mounts: new.mounts,
         expires: new.expires_in.map(|s| now.saturating_add(s)),
-        max_streams: None,
+        max_streams: new.max_streams,
     };
     let by = who.token();
     let audit = Arc::clone(&ctx.audit);
@@ -211,7 +212,7 @@ where
         expires: change
             .expires_in
             .map(|time| time.map(|s| now.saturating_add(s))),
-        max_streams: None,
+        max_streams: change.max_streams,
     };
     let id = id.to_owned();
     let by = who.token();

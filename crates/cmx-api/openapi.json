@@ -2343,6 +2343,7 @@
           "created",
           "expires",
           "expired",
+          "max_streams",
           "last_used"
         ],
         "properties": {
@@ -2386,6 +2387,15 @@
           },
           "expired": {
             "type": "boolean"
+          },
+          "max_streams": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Streams at once with this key, besides what its user may (max_streams of the mount). null: no limit of its own."
           },
           "last_used": {
             "type": [
@@ -2460,6 +2470,15 @@
             ],
             "minimum": 0,
             "description": "Seconds from now. Without it the key does not expire."
+          },
+          "max_streams": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Streams at once with this key, besides what its user may (max_streams of the mount). Without it the key has no limit of its own."
           }
         },
         "additionalProperties": false
@@ -2475,6 +2494,7 @@
           "created",
           "expires",
           "expired",
+          "max_streams",
           "last_used",
           "key"
         ],
@@ -2520,6 +2540,15 @@
           "expired": {
             "type": "boolean"
           },
+          "max_streams": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Streams at once with this key, besides what its user may (max_streams of the mount). null: no limit of its own."
+          },
           "last_used": {
             "type": [
               "string",
@@ -2560,6 +2589,15 @@
             ],
             "minimum": 0,
             "description": "Seconds from now. null: it never expires."
+          },
+          "max_streams": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Streams at once with this key. null: no limit of its own. A new limit ends nobody: it counts when the next stream starts."
           }
         },
         "additionalProperties": false
@@ -2575,6 +2613,7 @@
           "created",
           "expires",
           "expired",
+          "max_streams",
           "last_used",
           "disconnected"
         ],
@@ -2619,6 +2658,15 @@
           },
           "expired": {
             "type": "boolean"
+          },
+          "max_streams": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Streams at once with this key, besides what its user may (max_streams of the mount). null: no limit of its own."
           },
           "last_used": {
             "type": [
