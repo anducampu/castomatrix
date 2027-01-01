@@ -1275,6 +1275,55 @@ async fn a_revoked_listen_key_ends_its_listeners_and_nobody_elses() {
     );
 }
 
+/// It is still being sent the last audio of a source that left, and would go on with the fallback.
+#[tokio::test]
+async fn a_key_revoked_during_the_last_audio_does_not_go_on_with_the_fallback() {
+    const TAIL: &str = r#"
+[[mount]]
+path = "/tail"
+source_password_env = "PW"
+access = "private"
+auth = ["key"]
+fallback = "/auto"
+buffer = "60s"
+"#;
+    let srv = start("listen-keys-tail", TAIL).await;
+    let (_, admin) = srv.make(json!({ "name": "A", "role": "admin" })).await;
+    srv.source("/auto", BASIC).await;
+    let (id, key) = srv.key(&admin, "radio", "u1", json!(["/tail"])).await;
+    let mut src = TcpStream::connect(srv.ingest).await.unwrap();
+    let head = format!(
+        "SOURCE /tail HTTP/1.0\r\nAuthorization: {BASIC}\r\nContent-Type: audio/mpeg\r\n\r\n"
+    );
+    src.write_all(head.as_bytes()).await.unwrap();
+    assert!(src.read(&mut [0; 512]).await.unwrap() > 0);
+    let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
+    frame.resize(417, 0x55);
+    src.write_all(&frame.repeat(20)).await.unwrap();
+    let tail = "/api/v1/mounts/tail";
+    srv.until(tail, |m| m["on_air"] == true).await;
+
+    let small = tokio::net::TcpSocket::new_v4().unwrap();
+    small.set_recv_buffer_size(4096).unwrap();
+    let mut slow = small.connect(srv.addr).await.unwrap();
+    let request = format!("GET /tail?key={key} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    slow.write_all(request.as_bytes()).await.unwrap();
+    srv.until(tail, |m| m["listeners"] == 1).await;
+    // 800 KB, far more than fits on the way to the listener; then the source leaves.
+    src.write_all(&frame.repeat(2000)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(src);
+    srv.until(tail, |m| m["on_air"] == false).await;
+    // So much that it is past what was being sent then, and stuck in what is left.
+    slow.read_exact(&mut vec![0; 300_000]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let a = srv.ask("DELETE", &format!("{KEYS}/{id}"), &admin, "").await;
+    assert_eq!((a.status, &a.json()["disconnected"]), (200, &json!(1)));
+    let end = ends_within(&mut slow, Duration::from_secs(3)).await;
+    assert!(end.is_some(), "it goes on with the fallback");
+}
+
 /// Whatever a client has reached when its key is revoked, it doesn't get past it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nobody_slips_in_while_their_listen_key_is_revoked() {

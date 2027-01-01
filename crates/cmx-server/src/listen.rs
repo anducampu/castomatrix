@@ -429,6 +429,19 @@ async fn close<S: Wire>(l: &mut Playing<S>, end: End) {
     let _ = timeout(wait, l.stream.shutdown()).await;
 }
 
+/// Takes note of what changed, and looks whether the listener may still be here. Together, so that a
+/// change that shut it out can't be taken note of and forgotten.
+fn may_stay<S: Wire>(l: &mut Playing<S>) -> bool {
+    l.chain_changed.borrow_and_update();
+    match l.mount.admits(l.user.as_ref()) {
+        Some(user) => {
+            l.user = user;
+            true
+        }
+        None => false,
+    }
+}
+
 /// Until it ends, or is in step and can go on in a group.
 async fn play_alone<S>(l: &mut Playing<S>, relays: &Arc<Relays>) -> Done
 where
@@ -500,10 +513,8 @@ where
                 if l.chain_changed.has_changed().is_err() {
                     return End::MountRemoved.into();
                 }
-                l.chain_changed.borrow_and_update();
-                match l.mount.admits(l.user.as_ref()) {
-                    Some(user) => l.user = user,
-                    None => return End::LoggedOut.into(),
+                if !may_stay(l) {
+                    return End::LoggedOut.into();
                 }
                 // The change can be seen before the relay has copied what the source pushed
                 // just before it.
@@ -534,8 +545,10 @@ where
                     if let Err(end) = after_write(l, before, written, relays) {
                         return end.into();
                     }
-                    // That can have taken a while: what plays now?
-                    l.chain_changed.borrow_and_update();
+                    // That can have taken a while: may it still be here, and what plays now?
+                    if !may_stay(l) {
+                        return End::LoggedOut.into();
+                    }
                     relay.ring.refresh();
                     if l.mount.is_removed() {
                         return End::MountRemoved.into();
