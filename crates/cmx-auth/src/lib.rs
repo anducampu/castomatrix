@@ -1,11 +1,13 @@
 //! Access tokens and the state file they are kept in (docs/SPEC.md "Identity and access").
 //!
+//! - [`listener`]: signed tokens that open private mounts. No I/O.
 //! - [`token`]: what a token looks like and what it may do. No I/O.
 //! - [`store`]: the state file (`state.redb`), its schema version and upgrades.
 //! - [`Tokens`]: the tokens the server knows, checked in memory and changed on disk.
 #![forbid(unsafe_code)]
 
 mod copy;
+pub mod listener;
 pub mod store;
 pub mod token;
 mod tokens;

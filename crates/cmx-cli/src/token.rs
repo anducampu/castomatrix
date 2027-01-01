@@ -66,6 +66,8 @@ enum Command {
         /// Where to. There must be no such file yet.
         file: PathBuf,
     },
+    /// Sign a token for a listener of a private mount, to try one out. Not for the running server: needs the private key.
+    Issue(crate::listener_token::Issue),
     /// Revoke a token. A source that uses it is cut off at once.
     Revoke {
         /// Its ID (castomatrix token list).
@@ -147,6 +149,7 @@ pub fn run(args: Args) -> Result<()> {
                 "To use it: stop the server and put it in place of state.redb in the state directory, with the same owner."
             );
         }
+        Command::Issue(args) => crate::listener_token::issue(&args)?,
         Command::Revoke { id } => {
             check_id(&id)?;
             let done = ask("DELETE", &format!("/api/v1/tokens/{id}"), None)?;
@@ -162,7 +165,7 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 /// Writes a new file that only its owner can read, whole or not at all.
-fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -195,3 +195,10 @@ path = "fuzz_targets/login.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "listener_token"
+path = "fuzz_targets/listener_token.rs"
+test = false
+doc = false
+bench = false

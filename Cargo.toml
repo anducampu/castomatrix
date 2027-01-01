@@ -27,11 +27,15 @@ anyhow = "1"
 argon2 = "0.6"
 # The cryptography rustls uses anyway: fingerprints of passwords already checked.
 aws-lc-rs = { version = "1", default-features = false }
+# The one jsonwebtoken brings.
+base64 = "0.23"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 httparse = "1"
 # ACME client. `time` and `x509-parser`: when to renew (RFC 9773).
 instant-acme = { version = "0.8", features = ["time", "x509-parser"] }
+# Signed listener tokens. Keys are read by us, so without its PEM feature.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 # The system's certificate authorities, for relays.
 rustls-native-certs = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

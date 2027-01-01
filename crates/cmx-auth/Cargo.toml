@@ -9,8 +9,10 @@ repository.workspace = true
 
 [dependencies]
 aws-lc-rs = { workspace = true, features = ["aws-lc-sys"] }
+base64.workspace = true
 cmx-core.workspace = true
 cmx-meta.workspace = true
+jsonwebtoken.workspace = true
 redb.workspace = true
 serde.workspace = true
 serde_json.workspace = true

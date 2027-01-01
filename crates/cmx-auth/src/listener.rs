@@ -1,0 +1,792 @@
+//! Signed listener tokens (docs/SPEC.md "Signed listener tokens"): JSON Web Tokens that a
+//! platform's backend signs, and that open private mounts. No I/O and no clock: whoever asks says
+//! what time it is.
+//!
+//! - The key decides about the algorithm, never the token.
+//! - Nothing that a token says is looked at before its signature is right, but for the key's ID.
+//! - What a token asks for and this version can't enforce refuses it.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, ED25519, EcdsaKeyPair,
+    Ed25519KeyPair, KeyPair, ParsedPublicKey,
+};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use cmx_core::config::Cidr;
+use cmx_core::config::listener_tokens::{Algorithm, MountPattern, PublicKey};
+use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Longest token, in bytes.
+pub const MAX_TOKEN: usize = 4096;
+/// How far the clocks of the platform and of this server may differ, in seconds.
+pub const LEEWAY: u64 = 60;
+/// Mounts one token may name.
+pub const MAX_MOUNTS: usize = 100;
+/// Addresses and networks one token may name.
+pub const MAX_NETWORKS: usize = 20;
+/// Longest `sub` and `jti`, in bytes.
+pub const MAX_ID: usize = 128;
+
+/// A key whose tokens are good here.
+pub struct Key {
+    id: Box<str>,
+    public: PublicKey,
+    /// The most its tokens can open; `None`: every mount that takes tokens.
+    mounts: Option<Vec<MountPattern>>,
+    decoding: DecodingKey,
+}
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Key").field("id", &self.id).finish()
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.id, &self.public, &self.mounts) == (&other.id, &other.public, &other.mounts)
+    }
+}
+
+/// Bytes of the right length that are no point on the curve: no signature could ever match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("this public key can't be used: it is damaged")]
+pub struct DamagedKey;
+
+impl Key {
+    /// A key from the config.
+    pub fn new(
+        id: &str,
+        public: PublicKey,
+        mounts: Option<Vec<MountPattern>>,
+    ) -> Result<Self, DamagedKey> {
+        let bytes = public.as_bytes();
+        let (parsed, decoding) = match public.algorithm() {
+            Algorithm::EdDsa => (
+                ParsedPublicKey::new(&ED25519, bytes),
+                DecodingKey::from_ed_der(bytes),
+            ),
+            Algorithm::Es256 => (
+                ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, bytes),
+                DecodingKey::from_ec_der(bytes),
+            ),
+        };
+        parsed.map_err(|_| DamagedKey)?;
+        Ok(Self {
+            id: id.into(),
+            public,
+            mounts,
+            decoding,
+        })
+    }
+
+    /// Its ID, a token's `kid`.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Whether its tokens can open this mount, if they name it.
+    pub fn may_open(&self, mount: &str) -> bool {
+        self.mounts
+            .as_ref()
+            .is_none_or(|m| m.iter().any(|p| p.contains(mount)))
+    }
+}
+
+/// What every token is held against.
+#[derive(Debug, Clone, Copy)]
+pub struct Rules<'a> {
+    /// The `aud` it must have.
+    pub audience: &'a str,
+    /// How long it may still be good for, in seconds.
+    pub max_ttl: u64,
+    /// The time, in seconds since 1970.
+    pub now: u64,
+}
+
+/// Why a token is not taken. For the log: the client gets one answer for all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Refused {
+    /// Not a token at all.
+    #[error("not a readable token")]
+    Unreadable,
+    /// Its `kid` is missing or not in the config.
+    #[error("unknown key ID")]
+    UnknownKey,
+    /// Changed, signed with another key or another algorithm.
+    #[error("wrong signature")]
+    Signature,
+    /// A claim is missing or can't be understood.
+    #[error("claim {0}: missing or not valid")]
+    Claim(&'static str),
+    /// It has a limit that this version doesn't know how to keep.
+    #[error("claim {0}: not supported yet")]
+    Unsupported(&'static str),
+    /// For another service.
+    #[error("for another audience")]
+    Audience,
+    /// Too late.
+    #[error("expired")]
+    Expired,
+    /// Too early (`nbf`).
+    #[error("not valid yet")]
+    NotYet,
+    /// `exp` is further ahead than `max_ttl` allows.
+    #[error("valid for longer than max_ttl")]
+    TooLong,
+    /// For another mount, or the key isn't for this one.
+    #[error("not for this mount")]
+    Mount,
+    /// Bound to another address.
+    #[error("not for this address")]
+    Address,
+}
+
+impl Refused {
+    /// Whether this may be somebody trying. The others were signed by the platform: a player with
+    /// yesterday's link is no attacker.
+    pub fn is_guess(self) -> bool {
+        matches!(self, Self::Unreadable | Self::UnknownKey | Self::Signature)
+    }
+
+    /// A word for the audit log.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Unreadable => "unreadable_token",
+            Self::UnknownKey => "unknown_key",
+            Self::Signature => "wrong_signature",
+            Self::Claim(_) => "bad_claim",
+            Self::Unsupported(_) => "unsupported_claim",
+            Self::Audience => "wrong_audience",
+            Self::Expired => "expired",
+            Self::NotYet => "not_valid_yet",
+            Self::TooLong => "valid_too_long",
+            Self::Mount => "wrong_mount",
+            Self::Address => "wrong_address",
+        }
+    }
+}
+
+/// What a token with a right signature gives.
+#[derive(Debug)]
+pub struct Grant {
+    key: Arc<Key>,
+    subject: Option<Box<str>>,
+    id: Option<Box<str>>,
+    mounts: Vec<MountPattern>,
+    /// Empty: from anywhere.
+    networks: Vec<Cidr>,
+    expires: u64,
+}
+
+impl Grant {
+    /// The key it was signed with.
+    pub fn key(&self) -> &Arc<Key> {
+        &self.key
+    }
+
+    /// The platform's ID of the user (`sub`).
+    pub fn subject(&self) -> Option<&str> {
+        self.subject.as_deref()
+    }
+
+    /// The token's own ID (`jti`).
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// When it ends, in seconds since 1970.
+    pub fn expires(&self) -> u64 {
+        self.expires
+    }
+
+    /// Whether it is for this mount.
+    pub fn opens(&self, mount: &str) -> bool {
+        self.key.may_open(mount) && self.mounts.iter().any(|p| p.contains(mount))
+    }
+
+    /// Whether it is good from this address (`None`: a client without one).
+    pub fn is_for(&self, client: Option<IpAddr>) -> bool {
+        self.networks.is_empty()
+            || client.is_some_and(|ip| self.networks.iter().any(|n| n.contains(ip)))
+    }
+}
+
+/// A claim that is one thing or a list of them.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> OneOrMany<T> {
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::One(one) => vec![one],
+            Self::Many(many) => many,
+        }
+    }
+}
+
+/// The claims as they come. Any JSON is taken at first, so that the log can name the claim that
+/// is wrong. One that is there twice is an error, and `null` is the same as missing.
+#[derive(Debug, Deserialize)]
+struct Claims {
+    aud: Option<serde_json::Value>,
+    exp: Option<serde_json::Value>,
+    nbf: Option<serde_json::Value>,
+    sub: Option<serde_json::Value>,
+    jti: Option<serde_json::Value>,
+    mounts: Option<serde_json::Value>,
+    ip: Option<serde_json::Value>,
+    cidr: Option<serde_json::Value>,
+    tier: Option<serde_json::Value>,
+    max_streams: Option<serde_json::Value>,
+    session_ttl: Option<serde_json::Value>,
+}
+
+/// A time (RFC 7519 "NumericDate"): seconds since 1970, maybe with a fraction, which is dropped.
+fn time(claim: &serde_json::Value) -> Option<u64> {
+    claim.as_u64().or_else(|| {
+        let t = claim.as_f64()?;
+        // Up to here every whole number has a value of its own.
+        (0.0..9_007_199_254_740_992.0)
+            .contains(&t)
+            .then_some(t as u64)
+    })
+}
+
+fn texts(claim: serde_json::Value, most: usize) -> Option<Vec<String>> {
+    let texts = serde_json::from_value::<OneOrMany<String>>(claim)
+        .ok()?
+        .into_vec();
+    (1..=most).contains(&texts.len()).then_some(texts)
+}
+
+/// `sub` and `jti` go into lists and logs.
+fn id(claim: Option<serde_json::Value>, name: &'static str) -> Result<Option<Box<str>>, Refused> {
+    match claim {
+        None => Ok(None),
+        Some(serde_json::Value::String(s))
+            if (1..=MAX_ID).contains(&s.len()) && !s.chars().any(char::is_control) =>
+        {
+            Ok(Some(s.into()))
+        }
+        Some(_) => Err(Refused::Claim(name)),
+    }
+}
+
+/// Checks a token, but for the mount and the address: see [`Grant::opens`] and [`Grant::is_for`].
+pub fn check(
+    token: &[u8],
+    key: impl FnOnce(&str) -> Option<Arc<Key>>,
+    rules: Rules<'_>,
+) -> Result<Grant, Refused> {
+    if token.len() > MAX_TOKEN {
+        return Err(Refused::Unreadable);
+    }
+    let header = jsonwebtoken::decode_header(token).map_err(|_| Refused::Unreadable)?;
+    let key = header
+        .kid
+        .as_deref()
+        .and_then(key)
+        .ok_or(Refused::UnknownKey)?;
+    let claims = claims(token, &key)?;
+
+    for (claim, name) in [
+        (&claims.tier, "tier"),
+        (&claims.max_streams, "max_streams"),
+        (&claims.session_ttl, "session_ttl"),
+    ] {
+        if claim.is_some() {
+            return Err(Refused::Unsupported(name));
+        }
+    }
+    let audiences = claims
+        .aud
+        .and_then(|a| texts(a, MAX_MOUNTS))
+        .ok_or(Refused::Claim("aud"))?;
+    if !audiences.iter().any(|a| a == rules.audience) {
+        return Err(Refused::Audience);
+    }
+    let expires = claims
+        .exp
+        .as_ref()
+        .and_then(time)
+        .ok_or(Refused::Claim("exp"))?;
+    if expires.saturating_add(LEEWAY) <= rules.now {
+        return Err(Refused::Expired);
+    }
+    if expires.saturating_sub(rules.now) > rules.max_ttl.saturating_add(LEEWAY) {
+        return Err(Refused::TooLong);
+    }
+    if let Some(from) = &claims.nbf {
+        let from = time(from).ok_or(Refused::Claim("nbf"))?;
+        if from > rules.now.saturating_add(LEEWAY) {
+            return Err(Refused::NotYet);
+        }
+    }
+    let mounts = claims
+        .mounts
+        .and_then(|m| texts(m, MAX_MOUNTS))
+        .and_then(|m| m.iter().map(|p| p.parse().ok()).collect())
+        .ok_or(Refused::Claim("mounts"))?;
+    let mut networks = Vec::new();
+    for (claim, name) in [(claims.ip, "ip"), (claims.cidr, "cidr")] {
+        let Some(claim) = claim else { continue };
+        let all = texts(claim, MAX_NETWORKS).ok_or(Refused::Claim(name))?;
+        for text in &all {
+            // An `ip` with a mask is a mistake in one of the two.
+            let network: Option<Cidr> = (name == "cidr" || !text.contains('/'))
+                .then(|| text.parse().ok())
+                .flatten();
+            networks.push(network.ok_or(Refused::Claim(name))?);
+        }
+    }
+    Ok(Grant {
+        subject: id(claims.sub, "sub")?,
+        id: id(claims.jti, "jti")?,
+        key,
+        mounts,
+        networks,
+        expires,
+    })
+}
+
+/// The claims of a token that was signed with `key`.
+fn claims(token: &[u8], key: &Key) -> Result<Claims, Refused> {
+    // Only the signature: times and audience are checked above, with the caller's clock.
+    let mut only = Validation::new(match key.public.algorithm() {
+        Algorithm::EdDsa => jsonwebtoken::Algorithm::EdDSA,
+        Algorithm::Es256 => jsonwebtoken::Algorithm::ES256,
+    });
+    only.required_spec_claims.clear();
+    only.validate_exp = false;
+    only.validate_nbf = false;
+    only.validate_aud = false;
+    match jsonwebtoken::decode::<Claims>(token, &key.decoding, &only) {
+        Ok(data) => Ok(data.claims),
+        Err(e) => Err(match e.kind() {
+            ErrorKind::InvalidSignature | ErrorKind::InvalidAlgorithm => Refused::Signature,
+            // The header was readable, and the payload is read after the signature.
+            ErrorKind::Json(_) => Refused::Claim("set"),
+            _ => Refused::Unreadable,
+        }),
+    }
+}
+
+/// Why a private key can't be read. Never quotes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum PrivateKeyError {
+    /// Another form of private key.
+    #[error(
+        "not a private key as castomatrix keygen writes it (PEM, \"BEGIN PRIVATE KEY\"); openssl pkcs8 -topk8 -nocrypt converts others"
+    )]
+    Form,
+    /// RSA, another curve, or damaged.
+    #[error("not an Ed25519 or P-256 private key")]
+    Kind,
+    /// The system gave no random numbers, or a signature failed.
+    #[error("the cryptography library failed")]
+    Library,
+}
+
+/// The private half. Only for `castomatrix keygen` and `token issue`: the server never has one.
+pub struct PrivateKey {
+    /// PKCS#8.
+    der: Vec<u8>,
+    public: PublicKey,
+}
+
+impl std::fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateKey(<redacted>)")
+    }
+}
+
+const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+const END: &str = "-----END PRIVATE KEY-----";
+
+impl PrivateKey {
+    /// A new pair.
+    pub fn generate(algorithm: Algorithm) -> Result<Self, PrivateKeyError> {
+        let random = SystemRandom::new();
+        let der = match algorithm {
+            // Version 1, without the public key: OpenSSL, and with it PHP and Node, read no other.
+            Algorithm::EdDsa => Ed25519KeyPair::generate_pkcs8v1(&random),
+            Algorithm::Es256 => {
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &random)
+            }
+        };
+        Self::from_der(der.map_err(|_| PrivateKeyError::Library)?.as_ref())
+    }
+
+    fn from_der(der: &[u8]) -> Result<Self, PrivateKeyError> {
+        let public = if let Ok(pair) = Ed25519KeyPair::from_pkcs8_maybe_unchecked(der) {
+            PublicKey::from_bytes(Algorithm::EdDsa, pair.public_key().as_ref())
+        } else {
+            let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der)
+                .map_err(|_| PrivateKeyError::Kind)?;
+            PublicKey::from_bytes(Algorithm::Es256, pair.public_key().as_ref())
+        };
+        Ok(Self {
+            der: der.to_vec(),
+            public: public.map_err(|_| PrivateKeyError::Kind)?,
+        })
+    }
+
+    /// Reads what [`Self::to_pem`] writes.
+    pub fn from_pem(text: &str) -> Result<Self, PrivateKeyError> {
+        let inner = text
+            .trim()
+            .strip_prefix(BEGIN)
+            .and_then(|t| t.strip_suffix(END))
+            .ok_or(PrivateKeyError::Form)?;
+        let inner: String = inner.split_ascii_whitespace().collect();
+        let der = STANDARD.decode(inner).map_err(|_| PrivateKeyError::Form)?;
+        Self::from_der(&der)
+    }
+
+    /// As PEM, for a file that nobody else can read.
+    pub fn to_pem(&self) -> String {
+        let text = STANDARD.encode(&self.der);
+        let mut pem = format!("{BEGIN}\n");
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let (line, more) = rest.split_at(rest.len().min(64));
+            pem.push_str(line);
+            pem.push('\n');
+            rest = more;
+        }
+        pem + END + "\n"
+    }
+
+    /// The half for the server.
+    pub fn public(&self) -> &PublicKey {
+        &self.public
+    }
+
+    /// The ID it has unless somebody gives it another: the same each time, from the public key.
+    pub fn default_id(&self) -> String {
+        let hash = digest(&SHA256, &self.public.to_der());
+        let hex = hash.as_ref().iter().take(4).map(|b| format!("{b:02x}"));
+        format!("k_{}", hex.collect::<String>())
+    }
+
+    /// Signs `claims`, as a platform's backend does.
+    pub fn sign(&self, key_id: &str, claims: &impl Serialize) -> Result<String, PrivateKeyError> {
+        let (algorithm, key) = match self.public.algorithm() {
+            Algorithm::EdDsa => (
+                jsonwebtoken::Algorithm::EdDSA,
+                EncodingKey::from_ed_der(&self.der),
+            ),
+            Algorithm::Es256 => (
+                jsonwebtoken::Algorithm::ES256,
+                EncodingKey::from_ec_der(&self.der),
+            ),
+        };
+        let mut header = Header::new(algorithm);
+        header.kid = Some(key_id.to_owned());
+        jsonwebtoken::encode(&header, claims, &key).map_err(|_| PrivateKeyError::Library)
+    }
+}
+
+/// A `jti` that no other token has.
+pub fn new_id() -> Result<String, PrivateKeyError> {
+    let mut bytes = [0; 16];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| PrivateKeyError::Library)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_json::{Value, json};
+
+    const NOW: u64 = 1_800_000_000;
+    const ALL: [Algorithm; 2] = [Algorithm::EdDsa, Algorithm::Es256];
+
+    fn rules() -> Rules<'static> {
+        Rules {
+            audience: "radio.example",
+            max_ttl: 900,
+            now: NOW,
+        }
+    }
+
+    fn good() -> Value {
+        json!({"aud": "radio.example", "exp": NOW + 600, "sub": "u123", "jti": "t1", "mounts": ["/premium/live"]})
+    }
+
+    fn with(name: &str, value: Value) -> Value {
+        let mut claims = good();
+        claims[name] = value;
+        claims
+    }
+
+    fn known(pair: &PrivateKey) -> Arc<Key> {
+        Arc::new(Key::new("k1", pair.public().clone(), None).unwrap())
+    }
+
+    fn checked(token: &str, key: &Arc<Key>) -> Result<Grant, Refused> {
+        let find = |id: &str| (id == key.id()).then(|| Arc::clone(key));
+        check(token.as_bytes(), find, rules())
+    }
+
+    /// Any header and payload, really signed.
+    fn signed(pair: &PrivateKey, header: &str, payload: &str) -> String {
+        let text = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode(payload)
+        );
+        let signature = match pair.public().algorithm() {
+            Algorithm::EdDsa => Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pair.der)
+                .unwrap()
+                .sign(text.as_bytes()),
+            Algorithm::Es256 => {
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pair.der)
+                    .unwrap()
+                    .sign(&SystemRandom::new(), text.as_bytes())
+                    .unwrap()
+            }
+        };
+        format!("{text}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    #[test]
+    fn a_good_token_opens_its_mounts() {
+        for algorithm in ALL {
+            let pair = PrivateKey::generate(algorithm).unwrap();
+            let key = known(&pair);
+            let grant = checked(&pair.sign("k1", &good()).unwrap(), &key).unwrap();
+            assert_eq!((grant.subject(), grant.id()), (Some("u123"), Some("t1")));
+            assert_eq!(grant.expires(), NOW + 600);
+            assert!(Arc::ptr_eq(grant.key(), &key));
+            assert!(grant.opens("/premium/live") && !grant.opens("/premium"));
+            assert!(grant.is_for(None));
+
+            let below = with("mounts", json!("/premium/*"));
+            let token = pair.sign("k1", &below).unwrap();
+            assert!(checked(&token, &key).unwrap().opens("/premium/b/c"));
+            // The key may be for less than the token says.
+            let less = Some(vec!["/premium/b/*".parse().unwrap()]);
+            let key = Arc::new(Key::new("k1", pair.public().clone(), less).unwrap());
+            let grant = checked(&token, &key).unwrap();
+            assert!(grant.opens("/premium/b/c") && !grant.opens("/premium/live"));
+        }
+    }
+
+    #[test]
+    fn each_claim_is_checked() {
+        use Refused::{Audience, Claim, Expired, NotYet, TooLong, Unsupported};
+        let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        let key = known(&pair);
+        let long = "x".repeat(MAX_ID + 1);
+        let refused = [
+            ("aud", Value::Null, Claim("aud")),
+            ("aud", json!(7), Claim("aud")),
+            ("aud", json!([]), Claim("aud")),
+            ("aud", json!("radio.example.org"), Audience),
+            ("aud", json!(["a", "Radio.Example"]), Audience),
+            ("exp", Value::Null, Claim("exp")),
+            ("exp", json!("1800000600"), Claim("exp")),
+            ("exp", json!(-1), Claim("exp")),
+            ("exp", json!(1e300), Claim("exp")),
+            ("exp", json!(0), Expired),
+            ("exp", json!(NOW - LEEWAY), Expired),
+            ("exp", json!(NOW + 900 + LEEWAY + 1), TooLong),
+            ("exp", json!(u64::MAX), TooLong),
+            ("nbf", json!(NOW + LEEWAY + 1), NotYet),
+            ("nbf", json!("soon"), Claim("nbf")),
+            ("mounts", Value::Null, Claim("mounts")),
+            ("mounts", json!([]), Claim("mounts")),
+            ("mounts", json!(["/a", "*"]), Claim("mounts")),
+            ("mounts", json!(["/a", 1]), Claim("mounts")),
+            ("mounts", json!(vec!["/a"; MAX_MOUNTS + 1]), Claim("mounts")),
+            ("sub", json!(123), Claim("sub")),
+            ("sub", json!(""), Claim("sub")),
+            ("sub", json!("a\nb"), Claim("sub")),
+            ("sub", json!(long), Claim("sub")),
+            ("jti", json!(["a"]), Claim("jti")),
+            ("ip", json!("10.0.0.0/8"), Claim("ip")),
+            ("ip", json!([]), Claim("ip")),
+            ("cidr", json!("10.0.0.1/8"), Claim("cidr")),
+            ("cidr", json!("home"), Claim("cidr")),
+            ("tier", json!("gold"), Unsupported("tier")),
+            ("max_streams", json!(1), Unsupported("max_streams")),
+            ("session_ttl", json!(60), Unsupported("session_ttl")),
+        ];
+        for (name, value, why) in refused {
+            let token = pair.sign("k1", &with(name, value.clone())).unwrap();
+            let got = checked(&token, &key).unwrap_err();
+            assert_eq!(got, why, "{name}: {value}");
+            assert!(!got.is_guess(), "the platform signed it");
+        }
+        let taken = [
+            ("aud", json!(["other", "radio.example"])),
+            ("exp", json!(NOW - LEEWAY + 1)),
+            ("exp", json!(NOW + 900 + LEEWAY)),
+            ("exp", json!(NOW as f64 + 0.5)),
+            ("nbf", json!(NOW + LEEWAY)),
+            ("sub", Value::Null),
+            ("tier", Value::Null),
+            ("email", json!("nobody reads this")),
+        ];
+        for (name, value) in taken {
+            let token = pair.sign("k1", &with(name, value.clone())).unwrap();
+            assert!(checked(&token, &key).is_ok(), "{name}: {value}");
+        }
+    }
+
+    #[test]
+    fn a_token_can_be_for_an_address() {
+        let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        let key = known(&pair);
+        let mut claims = with("ip", json!("192.0.2.7"));
+        claims["cidr"] = json!(["2001:db8::/32"]);
+        let grant = checked(&pair.sign("k1", &claims).unwrap(), &key).unwrap();
+        for (ip, is) in [
+            ("192.0.2.7", true),
+            ("::ffff:192.0.2.7", true),
+            ("2001:db8::1", true),
+            ("192.0.2.8", false),
+            ("2001:db9::1", false),
+        ] {
+            assert_eq!(grant.is_for(Some(ip.parse().unwrap())), is, "{ip}");
+        }
+        assert!(!grant.is_for(None));
+    }
+
+    #[test]
+    fn forgeries_are_refused() {
+        let b64 = |t: &str| URL_SAFE_NO_PAD.encode(t);
+        let claims = good().to_string();
+        for algorithm in ALL {
+            let pair = PrivateKey::generate(algorithm).unwrap();
+            let other = PrivateKey::generate(algorithm).unwrap();
+            let (key, name) = (known(&pair), algorithm.as_str());
+            let token = pair.sign("k1", &good()).unwrap();
+            let parts: Vec<&str> = token.split('.').collect();
+            let refused = |token: &str, why| {
+                let got = checked(token, &key).unwrap_err();
+                assert_eq!(got, why, "{token}");
+                assert!(got.is_guess());
+            };
+            // Another key under the same ID, and the ID of no key.
+            refused(&other.sign("k1", &good()).unwrap(), Refused::Signature);
+            refused(&pair.sign("k2", &good()).unwrap(), Refused::UnknownKey);
+            let header = format!(r#"{{"alg":"{name}"}}"#);
+            refused(&signed(&pair, &header, &claims), Refused::UnknownKey);
+            // Other claims under the old signature.
+            let more = b64(&with("mounts", json!("/*")).to_string());
+            refused(
+                &format!("{}.{more}.{}", parts[0], parts[2]),
+                Refused::Signature,
+            );
+            // No signature, whatever it says.
+            refused(&format!("{}.{}.", parts[0], parts[1]), Refused::Signature);
+            for none in ["none", "None", "NONE"] {
+                let header = b64(&format!(r#"{{"alg":"{none}","kid":"k1"}}"#));
+                let token = format!("{header}.{}.", parts[1]);
+                refused(&token, Refused::Unreadable);
+            }
+            // The public key as the secret of an HMAC, as text and as bytes.
+            for secret in [
+                pair.public().as_bytes(),
+                &pair.public().to_der(),
+                pair.public().to_string().as_bytes(),
+            ] {
+                let mut header = Header::new(jsonwebtoken::Algorithm::HS256);
+                header.kid = Some("k1".into());
+                let secret = EncodingKey::from_secret(secret).unwrap();
+                let token = jsonwebtoken::encode(&header, &good(), &secret).unwrap();
+                refused(&token, Refused::Signature);
+            }
+            // The other algorithm, really signed with this key.
+            let wrong = ALL.iter().find(|a| **a != algorithm).unwrap().as_str();
+            let header = format!(r#"{{"alg":"{wrong}","kid":"k1"}}"#);
+            refused(&signed(&pair, &header, &claims), Refused::Signature);
+            // A key that comes with the token is not used.
+            let x = URL_SAFE_NO_PAD.encode(&other.public().as_bytes()[..32]);
+            let header = format!(
+                r#"{{"alg":"{name}","kid":"k1","jku":"https://evil.example/k","jwk":{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}}}"#
+            );
+            refused(&signed(&other, &header, &claims), Refused::Signature);
+        }
+    }
+
+    #[test]
+    fn unreadable_ones_too() {
+        let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        let key = known(&pair);
+        let token = pair.sign("k1", &good()).unwrap();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "...",
+            "a.b.c",
+            "cmxt_7KQ2M9XA_00000000000000000000000000000000",
+            &format!("{token}.x"),
+            &format!(" {token}"),
+            &format!("{token}="),
+        ] {
+            assert!(checked(bad, &key).unwrap_err().is_guess(), "{bad}");
+        }
+        let long = pair
+            .sign("k1", &with("note", json!("x".repeat(MAX_TOKEN))))
+            .unwrap();
+        assert_eq!(checked(&long, &key).unwrap_err(), Refused::Unreadable);
+
+        // Signed, but not what it should be.
+        let header = r#"{"alg":"EdDSA","kid":"k1"}"#;
+        let twice = good().to_string().replacen('{', r#"{"mounts":"/*","#, 1);
+        for payload in [&twice, "[]", "7", "{", ""] {
+            assert!(
+                checked(&signed(&pair, header, payload), &key).is_err(),
+                "{payload}"
+            );
+        }
+        // Something that has to be understood, and isn't.
+        let crit = r#"{"alg":"EdDSA","kid":"k1","crit":["x"],"x":1}"#;
+        assert!(checked(&signed(&pair, crit, &good().to_string()), &key).is_err());
+        // The same without it is fine.
+        assert!(checked(&signed(&pair, header, &good().to_string()), &key).is_ok());
+    }
+
+    #[test]
+    fn keys_are_written_and_read_again() {
+        for algorithm in ALL {
+            let pair = PrivateKey::generate(algorithm).unwrap();
+            let pem = pair.to_pem();
+            assert!(pem.lines().all(|l| l.len() <= 64));
+            let again = PrivateKey::from_pem(&pem).unwrap();
+            assert_eq!(again.public(), pair.public());
+            assert_eq!(again.default_id(), pair.default_id());
+            assert!(cmx_core::config::listener_tokens::is_key_id(
+                &pair.default_id()
+            ));
+            // The two are not taken for each other.
+            assert!(pem.parse::<PublicKey>().is_err());
+            assert!(PrivateKey::from_pem(&pair.public().to_string()).is_err());
+            assert!(!format!("{pair:?}").contains(&pem[30..60]));
+        }
+        assert!(PrivateKey::from_pem(&format!("{BEGIN}\nMAA=\n{END}")).is_err());
+        // No point on the curve.
+        let off = [&[4][..], &[7; 64]].concat();
+        let off = PublicKey::from_bytes(Algorithm::Es256, &off).unwrap();
+        assert!(Key::new("k", off, None).is_err());
+        assert_ne!(new_id().unwrap(), new_id().unwrap());
+    }
+}
