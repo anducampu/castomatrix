@@ -289,7 +289,7 @@ fn the_copy_made_before_an_upgrade_can_be_used() {
 /// for this test only.
 #[test]
 fn files_of_every_earlier_version_can_be_opened() {
-    for (version, priority) in [(1, 50), (2, 80), (3, 80)] {
+    for (version, priority) in [(1, 50), (2, 80), (3, 80), (4, 80)] {
         let dir = Dir::new("versions");
         let path = format!("{}/tests/state/v{version}.redb", env!("CARGO_MANIFEST_DIR"));
         std::fs::write(dir.file(), std::fs::read(&path).unwrap()).unwrap();
@@ -309,6 +309,7 @@ fn files_of_every_earlier_version_can_be_opened() {
                 (&mounts[..], k.expires),
                 (&["/a/*".to_owned()][..], Some(4_000_000_000))
             );
+            assert_eq!(k.max_streams, (version > 3).then_some(2));
         }
         let [t] = &tokens[..] else {
             panic!("{tokens:?}")
@@ -345,6 +346,7 @@ fn write_a_state_file() {
         sub: Some("u1".into()),
         mounts: vec!["/a/*".into()],
         expires: Some(4_000_000_000),
+        max_streams: Some(2),
     };
     let (k, key) = ListenKey::create(key, 1).unwrap();
     let store = Store::open(&dir).unwrap();

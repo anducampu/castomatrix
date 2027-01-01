@@ -168,7 +168,7 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 - **Backup:** `sudo castomatrix token backup /root/castomatrix-tokens.redb` writes a copy while the server runs. To use one, stop
   the server and put it in place of `state.redb`, with the same owner. Don't copy the file itself while the server runs: that copy may be
   damaged, and the server would refuse it. An upgrade that changes the file keeps a copy beside it
-  (`state.redb.v1`, `state.redb.v2`). An older version of the server refuses the changed file, and needs that copy. What was made after the upgrade
+  (`state.redb.v1`, `.v2`, `.v3`). An older version of the server refuses the changed file, and needs that copy. What was made after the upgrade
   isn't in it.
 - **The command** talks to the running server through `/run/castomatrix/control.sock` (`control_socket`), which answers
   only root and the service's own user. Two servers on one machine each need a `state_dir` and a `control_socket`.

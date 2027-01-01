@@ -199,6 +199,7 @@ async fn credentials_never_reach_the_log() {
         let keys = Tokens::load(Store::open(&state).unwrap()).unwrap();
         for (mount, expires) in [("/k", None), ("/b", None), ("/k", Some(5))] {
             let new = cmx_auth::NewListenKey {
+                max_streams: None,
                 name: "Radio".into(),
                 sub: Some("u9".into()),
                 mounts: vec![mount.into()],

@@ -281,6 +281,7 @@ mod tests {
             sub: Some(sub.into()),
             mounts: mounts.iter().map(|m| (*m).to_owned()).collect(),
             expires: Some(100),
+            max_streams: None,
         }
     }
 

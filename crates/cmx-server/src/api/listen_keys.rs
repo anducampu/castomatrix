@@ -150,6 +150,7 @@ where
         sub: new.sub,
         mounts: new.mounts,
         expires: new.expires_in.map(|s| now.saturating_add(s)),
+        max_streams: None,
     };
     let by = who.token();
     let audit = Arc::clone(&ctx.audit);
@@ -210,6 +211,7 @@ where
         expires: change
             .expires_in
             .map(|time| time.map(|s| now.saturating_add(s))),
+        max_streams: None,
     };
     let id = id.to_owned();
     let by = who.token();

@@ -18,6 +18,8 @@ pub const PREFIX: &str = "cmxk_";
 pub const MAX_KEYS: usize = 100_000;
 /// Mounts one key may name.
 pub const MAX_MOUNTS: usize = 100;
+/// Most streams at once that a limit can allow.
+pub const MAX_STREAMS: u32 = 1000;
 /// Longest `sub`, in bytes: as in signed tokens.
 pub const MAX_SUB: usize = crate::listener::MAX_ID;
 
@@ -40,6 +42,8 @@ pub enum ListenKeyError {
     Mount(usize),
     #[error("these mounts are not all yours to give out")]
     NotYours,
+    #[error("max_streams must be 1 to {MAX_STREAMS}")]
+    Streams,
     #[error("the expiry is in the past")]
     Expired,
     #[error("no random numbers from the system")]
@@ -57,6 +61,8 @@ pub struct NewListenKey {
     pub mounts: Vec<String>,
     /// Unix time from which it is refused.
     pub expires: Option<u64>,
+    /// How many may listen with it at once.
+    pub max_streams: Option<u32>,
 }
 
 /// What is to change; `None` stays.
@@ -66,6 +72,8 @@ pub struct ListenKeyChange {
     pub mounts: Option<Vec<String>>,
     /// `Some(None)`: it never expires.
     pub expires: Option<Option<u64>>,
+    /// `Some(None)`: as many as want to.
+    pub max_streams: Option<Option<u32>>,
 }
 
 fn check_name(name: &str) -> Result<(), ListenKeyError> {
@@ -87,6 +95,13 @@ fn check_mounts(mounts: &[String]) -> Result<Vec<MountPattern>, ListenKeyError> 
     Ok(out)
 }
 
+fn check_streams(most: Option<u32>) -> Result<(), ListenKeyError> {
+    match most {
+        Some(n) if !(1..=MAX_STREAMS).contains(&n) => Err(ListenKeyError::Streams),
+        _ => Ok(()),
+    }
+}
+
 fn check_expires(expires: Option<u64>, now: u64) -> Result<(), ListenKeyError> {
     match expires {
         Some(at) if at <= now => Err(ListenKeyError::Expired),
@@ -102,6 +117,8 @@ pub struct ListenKey {
     pub mounts: Vec<MountPattern>,
     pub created: u64,
     pub expires: Option<u64>,
+    /// How many may listen with it at once.
+    pub max_streams: Option<u32>,
     hash: [u8; 32],
     /// 0: never.
     last_used: AtomicU64,
@@ -117,6 +134,7 @@ impl std::fmt::Debug for ListenKey {
             .field("sub", &self.sub)
             .field("mounts", &self.mounts)
             .field("expires", &self.expires)
+            .field("max_streams", &self.max_streams)
             .finish_non_exhaustive()
     }
 }
@@ -132,6 +150,7 @@ impl ListenKey {
         }
         let mounts = check_mounts(&new.mounts)?;
         check_expires(new.expires, now)?;
+        check_streams(new.max_streams)?;
         let (id, secret, hash) = random(PREFIX).map_err(|_| ListenKeyError::Random)?;
         let key = Self {
             id,
@@ -140,6 +159,7 @@ impl ListenKey {
             mounts,
             created: now,
             expires: new.expires,
+            max_streams: new.max_streams,
             hash,
             last_used: AtomicU64::new(0),
             saved_use: AtomicU64::new(0),
@@ -163,6 +183,7 @@ impl ListenKey {
         if let Some(expires) = change.expires {
             check_expires(expires, now)?;
         }
+        check_streams(change.max_streams.flatten())?;
         let used = self.last_used.load(Ordering::Relaxed);
         Ok(Self {
             id: self.id.clone(),
@@ -171,6 +192,7 @@ impl ListenKey {
             mounts,
             created: self.created,
             expires: change.expires.unwrap_or(self.expires),
+            max_streams: change.max_streams.unwrap_or(self.max_streams),
             hash: self.hash,
             last_used: AtomicU64::new(used),
             saved_use: AtomicU64::new(used),
@@ -225,6 +247,7 @@ impl ListenKey {
             mounts: self.mounts.clone(),
             created: self.created,
             expires: self.expires,
+            max_streams: self.max_streams,
             last_used: self.last_used(),
             sha256: self.hash,
         })
@@ -246,6 +269,7 @@ impl ListenKey {
             mounts: r.mounts,
             created: r.created,
             expires: r.expires,
+            max_streams: r.max_streams,
             hash: r.sha256,
             last_used: AtomicU64::new(r.last_used.unwrap_or(0)),
             saved_use: AtomicU64::new(r.last_used.unwrap_or(0)),
@@ -253,7 +277,39 @@ impl ListenKey {
     }
 }
 
-const RECORD_VERSION: u32 = 1;
+const RECORD_VERSION: u32 = 2;
+
+/// An entry as it was before keys had a limit of streams.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record1 {
+    v: u32,
+    name: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    sub: Option<String>,
+    mounts: Vec<MountPattern>,
+    created: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    expires: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    last_used: Option<u64>,
+    sha256: [u8; 32],
+}
+
+/// Turns an entry of version 1 into one of version 2, which added `max_streams`. The error doesn't quote
+/// it.
+pub(crate) fn record_1_to_2(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    const DAMAGED: &str = "the entry is damaged";
+    let old: Record1 = serde_json::from_slice(bytes).map_err(|_| DAMAGED)?;
+    if old.v != 1 {
+        return Err("the entry's version is unknown");
+    }
+    // Not through `Record`: what version 1 turns into must stay the same.
+    let mut new = serde_json::to_value(old).map_err(|_| DAMAGED)?;
+    new["v"] = 2.into();
+    new["max_streams"] = serde_json::Value::Null;
+    serde_json::to_vec(&new).map_err(|_| "the entry can't be written")
+}
 
 /// A key in the state file (JSON). A field that is missing or unknown makes it unreadable: a limit
 /// must not get lost.
@@ -269,6 +325,8 @@ struct Record {
     #[serde(deserialize_with = "Option::deserialize")]
     expires: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
+    max_streams: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
     last_used: Option<u64>,
     sha256: [u8; 32],
 }
@@ -283,6 +341,7 @@ mod tests {
             sub: Some("u123".into()),
             mounts: vec!["/premium/*".into(), "/live".into(), "/live".into()],
             expires: Some(2000),
+            max_streams: Some(1),
         }
     }
 
@@ -344,6 +403,14 @@ mod tests {
             ListenKeyError::Mount(4)
         );
         assert_eq!(refused(|n| n.expires = Some(1000)), ListenKeyError::Expired);
+        for most in [0, MAX_STREAMS + 1] {
+            let n = NewListenKey {
+                max_streams: Some(most),
+                ..new()
+            };
+            let e = ListenKey::create(n, 1000).unwrap_err();
+            assert_eq!(e, ListenKeyError::Streams, "{most}");
+        }
     }
 
     #[test]
@@ -356,11 +423,18 @@ mod tests {
             name: Some("Car".into()),
             mounts: Some(vec!["/b".into()]),
             expires: Some(None),
+            max_streams: Some(Some(3)),
         };
         let c = k.changed(change, 5000).unwrap();
         assert!(c.is_same(&k) && c.matches(&parse(secret.reveal().as_bytes()).unwrap()));
         assert!(c.opens("/b") && !c.opens("/live"));
         assert_eq!((&*c.name, c.expires), ("Car", None));
+        assert_eq!((same.max_streams, c.max_streams), (Some(1), Some(3)));
+        let none = ListenKeyChange {
+            max_streams: Some(Some(0)),
+            ..Default::default()
+        };
+        assert_eq!(k.changed(none, 5000).unwrap_err(), ListenKeyError::Streams);
         assert_eq!((c.created, c.last_used()), (1000, Some(1500)));
         let past = ListenKeyChange {
             expires: Some(Some(5000)),
@@ -388,7 +462,7 @@ mod tests {
             cut.as_object_mut().unwrap().remove(field);
             assert!(read(&cut).is_err(), "without {field}");
         }
-        for (field, value) in [("max_streams", 1.into()), ("v", 2.into())] {
+        for (field, value) in [("max_devices", 1.into()), ("v", 3.into())] {
             let mut other = json.clone();
             other[field] = value;
             assert!(read(&other).is_err(), "{field}");
@@ -397,5 +471,28 @@ mod tests {
         bad["mounts"][0] = "everything".into();
         assert!(read(&bad).is_err());
         assert!(ListenKey::from_record("nope", &bytes).is_err());
+    }
+
+    #[test]
+    fn a_record_from_before_the_limits_gets_none() {
+        let (k, _) = ListenKey::create(new(), 1000).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&k.to_record().unwrap()).unwrap();
+        old["v"] = 1.into();
+        old.as_object_mut().unwrap().remove("max_streams");
+        let bytes = |v: &serde_json::Value| serde_json::to_vec(v).unwrap();
+        let new = record_1_to_2(&bytes(&old)).unwrap();
+        let back = ListenKey::from_record(&k.id, &new).unwrap();
+        assert!(back.is_same(&k) && back.max_streams.is_none() && back.expires == k.expires);
+        for (field, value) in [
+            ("v", 2.into()),
+            ("max_streams", 1.into()),
+            ("other", 1.into()),
+            ("sub", 1.into()),
+        ] {
+            let mut bad = old.clone();
+            bad[field] = value;
+            assert!(record_1_to_2(&bytes(&bad)).is_err(), "{field}");
+        }
+        assert!(record_1_to_2(b"{").is_err());
     }
 }

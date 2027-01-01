@@ -34,17 +34,27 @@ const CACHE: usize = 1024 * 1024;
 type Upgrade = fn(&WriteTransaction) -> Result<(), StoreError>;
 
 /// The first one leads from version 1 to 2. The current version is one more than there are.
-const UPGRADES: &[Upgrade] = &[add_priorities, add_listen_keys];
+const UPGRADES: &[Upgrade] = &[add_priorities, add_listen_keys, add_stream_limits];
 
 /// Version 2: tokens have a priority.
 fn add_priorities(tx: &WriteTransaction) -> Result<(), StoreError> {
-    let mut table = tx.open_table(TOKENS).map_err(failed)?;
+    rewrite(tx, TOKENS, "token", record_1_to_2)
+}
+
+/// Makes every record of a table anew.
+fn rewrite(
+    tx: &WriteTransaction,
+    table: Table,
+    what: &str,
+    with: fn(&[u8]) -> Result<Vec<u8>, &'static str>,
+) -> Result<(), StoreError> {
+    let mut table = tx.open_table(table).map_err(failed)?;
     let mut new = Vec::new();
     for entry in table.iter().map_err(damaged)? {
         let (id, record) = entry.map_err(damaged)?;
         let id = id.value().to_owned();
-        let record = record_1_to_2(record.value())
-            .map_err(|e| StoreError::Damaged(format!("token {id:?}: {e}")))?;
+        let record =
+            with(record.value()).map_err(|e| StoreError::Damaged(format!("{what} {id:?}: {e}")))?;
         new.push((id, record));
     }
     for (id, record) in &new {
@@ -59,6 +69,16 @@ fn add_priorities(tx: &WriteTransaction) -> Result<(), StoreError> {
 fn add_listen_keys(tx: &WriteTransaction) -> Result<(), StoreError> {
     tx.open_table(LISTEN_KEYS).map_err(failed)?;
     Ok(())
+}
+
+/// Version 4: a listen key can have a limit of streams.
+fn add_stream_limits(tx: &WriteTransaction) -> Result<(), StoreError> {
+    rewrite(
+        tx,
+        LISTEN_KEYS,
+        "listen key",
+        crate::listen_key::record_1_to_2,
+    )
 }
 
 /// Why the state file can't be used. The text never quotes what is in it.

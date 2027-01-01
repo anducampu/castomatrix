@@ -1112,6 +1112,7 @@ impl Keys {
             ("revoked", &["/k"], now, None),
         ] {
             let new = cmx_auth::NewListenKey {
+                max_streams: None,
                 name: name.into(),
                 sub: Some("u123".into()),
                 mounts: mounts.iter().map(|m| (*m).to_owned()).collect(),
