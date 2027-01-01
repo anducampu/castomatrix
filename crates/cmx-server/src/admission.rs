@@ -37,6 +37,10 @@ pub(crate) struct User {
 }
 
 impl User {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     fn is_same(&self, other: &Self) -> bool {
         self.name == other.name && self.secret.is_same(&other.secret)
     }

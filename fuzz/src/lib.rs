@@ -21,6 +21,7 @@ pub mod flac;
 pub mod forwarded;
 pub mod icy;
 pub mod import;
+pub mod login;
 pub mod metadata;
 pub mod mp3;
 pub mod networks;

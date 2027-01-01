@@ -41,7 +41,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | `GET /mounts`, `GET /mounts/{mount}` | on air or not, format, title, listeners, what is played instead | `viewer` |
 | `GET /mounts/{mount}/source` | who is on air, from where, since when | `operator` |
 | `DELETE /mounts/{mount}/source` | ends the source; listeners move to the fallback | `operator` |
-| `GET /mounts/{mount}/listeners` | who listens: address, player, since when | `operator` |
+| `GET /mounts/{mount}/listeners` | who listens: address, player, user, since when | `operator` |
 | `PATCH /mounts/{mount}/listeners` | moves them to another mount, without a new connection | `operator` of both |
 | `DELETE /listeners/{id}` | disconnects a listener | `operator` |
 | `GET /mounts/{mount}/history` | the last titles | none |
@@ -97,8 +97,8 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/mounts/live/metada
 ```console
 $ curl -H "$AUTH" "https://stream.example.com/api/v1/mounts/live/listeners?limit=2"
 {"mount":"/live","total":412,"listeners":[
-  {"id":"00c1…","address":"192.0.2.7","player":"VLC/3.0.20 LibVLC/3.0.20","since":"2026-12-30T09:12:44Z","https":true,"connections":1},
-  {"id":"01f4…","address":"2001:db8::7","player":null,"since":"2026-12-30T08:01:02Z","https":false,"connections":1}],
+  {"id":"00c1…","address":"192.0.2.7","player":"VLC/3.0.20 LibVLC/3.0.20","user":null,"since":"2026-12-30T09:12:44Z","https":true,"connections":1},
+  {"id":"01f4…","address":"2001:db8::7","player":null,"user":null,"since":"2026-12-30T08:01:02Z","https":false,"connections":1}],
  "next":"01f4…"}
 $ curl -H "$AUTH" "https://stream.example.com/api/v1/mounts/live/listeners?limit=2&after=01f4…"
 $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listeners/00c1…
@@ -110,6 +110,7 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listeners/00c1…
   every mount that your token is for. The answer names those mounts.
 - **Addresses are personal data.** Only `operator` and `admin` see them, and the server's log has who asked for a list, not what
   was in it. Nothing is kept: the list is of those connected now.
+- **`user`** is who logged in, on a private mount.
 - **Player names** are what players say about themselves, cut to 128 characters. The server keeps up to 4,096 different ones; the
   rest show as `other`.
 

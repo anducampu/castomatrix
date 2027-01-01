@@ -58,6 +58,7 @@ pub(super) async fn list(
             id: l.id,
             address: l.address.map(|a| a.to_string()),
             player: l.player,
+            user: l.user,
             since: rfc3339_date(l.since),
             https: l.https,
             connections: l.connections,

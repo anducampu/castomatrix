@@ -1512,6 +1512,7 @@
           "id",
           "address",
           "player",
+          "user",
           "since",
           "https",
           "connections"
@@ -1536,6 +1537,13 @@
             ],
             "description": "What it calls itself (User-Agent).",
             "maxLength": 128
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who logged in, on a private mount. null: nobody had to."
           },
           "since": {
             "type": "string",

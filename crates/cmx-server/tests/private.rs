@@ -94,7 +94,12 @@ roles = ["listeners", "sources", "admin", "api", "metrics"]
 {mounts}"#
     );
     let server = Server::bind_with_env(Config::parse(&config).unwrap(), |v| {
-        (v == "PW").then(|| "a-long-source-password".into())
+        match v {
+            "PW" => Some("a-long-source-password".into()),
+            // A relay needs the password itself, not a hash.
+            "RELAY" => Some("anas-password-123".into()),
+            _ => None,
+        }
     })
     .await
     .unwrap();
@@ -549,6 +554,9 @@ async fn an_operator_moves_only_those_who_may() {
         sleep(Duration::from_millis(200)).await;
         assert_eq!(["/p", "/q", "/open"].map(listeners), now, "{from} to {to}");
     };
+    let list = "GET /admin/listclients?mount=/q HTTP/1.1\r\nHost: localhost\r\n";
+    let list = srv.send("127.0.0.1", &format!("{list}{ADMIN}\r\n")).await;
+    assert_eq!(list.status(), 200, "private mounts are there for the admin");
     // Bo is no user of /p, and nobody knows who listens to /open.
     go("/q", "/p", [1, 1, 1]).await;
     go("/open", "/p", [1, 1, 1]).await;
@@ -579,4 +587,30 @@ async fn a_private_mount_falls_back_to_an_open_one() {
 
 fn mounts_without_ana(config: &str) -> String {
     config.replacen("ana = \"ANA\"", "cy = \"BO\"", 1)
+}
+
+#[tokio::test]
+async fn a_relay_logs_in_to_a_private_mount() {
+    let origin = start("origin", "", MOUNTS).await;
+    origin.source("/p").await;
+    let relay = |name: &str| {
+        format!(
+            "[[mount]]\npath = \"/r\"\n[mount.relay]\nurl = \"http://{}/p\"\nusername = {name:?}\npassword_env = \"RELAY\"\n",
+            origin.addr
+        )
+    };
+    let edge = start("edge", "", &relay("ana")).await;
+    let stranger = start("stranger", "", &relay("bo")).await;
+    let live = |s: &Srv| s.mounts.stats("/r").unwrap().content_type.is_some();
+    for _ in 0..100 {
+        if live(&edge) {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let mut a = edge.get(1, "/r", "").await;
+    assert_eq!(a.status(), 200);
+    let mut audio = [0; 417];
+    a.stream.read_exact(&mut audio).await.unwrap();
+    assert!(!live(&stranger));
 }

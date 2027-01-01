@@ -299,6 +299,7 @@ where
         start_ms: on_requested.then_some(start_ms),
         address: peer.address(),
         player: head.header_str("user-agent"),
+        user: user.as_ref().map(|u| u.name()),
         https,
     };
     let guard = ctx.sessions.register(&session, path, &joined);
@@ -341,7 +342,8 @@ where
             return None;
         }
     }
-    tracing::debug!(mount = %path, playing = %playing_mount.path, %peer, "listener connected");
+    let name = user.as_ref().map(|u| u.name());
+    tracing::debug!(mount = %path, playing = %playing_mount.path, %peer, user = name, "listener connected");
     Some(Playing {
         stream,
         peer,
@@ -387,7 +389,8 @@ impl From<End> for Done {
 }
 
 fn log_end<S>(l: &Playing<S>, end: End) {
-    tracing::debug!(mount = %l.mount.path, peer = %l.peer, reason = end.as_str(),
+    let user = l.user.as_ref().map(|u| u.name());
+    tracing::debug!(mount = %l.mount.path, peer = %l.peer, user, reason = end.as_str(),
         bytes = l.sent, "listener disconnected");
 }
 

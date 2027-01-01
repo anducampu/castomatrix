@@ -77,23 +77,26 @@ impl Key {
 const MAX_PLAYER: usize = 128;
 /// Most different names of players at once. There are far fewer, unless somebody makes them up.
 const MAX_PLAYERS: usize = 4096;
-/// Instead of a name when there are [`MAX_PLAYERS`].
+/// Most different users at once: what fits the number of a name.
+const MAX_USERS: usize = 65_000;
+/// Instead of a name when there are too many.
 const OTHER: &str = "other";
 
-/// The names that players give themselves, each kept once, however many use it.
+/// Names that many listeners share, each kept once, however many use it.
 #[derive(Debug, Default)]
-struct Players {
+struct Names {
     by_name: HashMap<Arc<str>, u16>,
     /// Name and how many entries have it. Free places have no name.
     list: Vec<(Option<Arc<str>>, u32)>,
     free: Vec<u16>,
 }
 
-impl Players {
+impl Names {
     const NONE: u16 = u16::MAX;
     const OTHER: u16 = u16::MAX - 1;
 
-    fn take(&mut self, name: Option<&str>) -> u16 {
+    /// `max`: most different ones at once.
+    fn take(&mut self, name: Option<&str>, max: usize) -> u16 {
         let clean = |c: char| if c.is_control() { ' ' } else { c };
         let name: String = name
             .unwrap_or_default()
@@ -109,7 +112,7 @@ impl Players {
             self.list[usize::from(at)].1 += 1;
             return at;
         }
-        if self.by_name.len() >= MAX_PLAYERS {
+        if self.by_name.len() >= max {
             return Self::OTHER;
         }
         let name: Arc<str> = name.into();
@@ -183,8 +186,10 @@ struct Entry {
     connected: u32,
     /// Changes whenever a listener joins or leaves, to match `departed` entries.
     generation: u32,
-    /// In [`Players`].
+    /// In [`Names`].
     player: u16,
+    /// The same for who logged in.
+    user: u16,
     https: bool,
 }
 
@@ -197,6 +202,8 @@ pub(crate) struct Joined<'a> {
     pub(crate) address: Option<IpAddr>,
     /// `User-Agent`.
     pub(crate) player: Option<&'a str>,
+    /// Who logged in, on a private mount.
+    pub(crate) user: Option<&'a str>,
     pub(crate) https: bool,
 }
 
@@ -206,6 +213,7 @@ pub(crate) struct Shown {
     pub(crate) id: String,
     pub(crate) address: Option<IpAddr>,
     pub(crate) player: Option<String>,
+    pub(crate) user: Option<String>,
     pub(crate) since: SystemTime,
     pub(crate) https: bool,
     /// Connected with this ID; the rest is about the newest.
@@ -295,7 +303,8 @@ struct Inner {
     generation: u32,
     /// Listeners so far.
     joined: u64,
-    players: Players,
+    players: Names,
+    users: Names,
     cuts: HashMap<Place, Cut>,
     /// By the mount that is left.
     moves: HashMap<u32, Move>,
@@ -344,6 +353,7 @@ impl Inner {
     fn remove(&mut self, id: &Place) {
         if let Some(e) = self.map.remove(id) {
             self.players.give_back(e.player);
+            self.users.give_back(e.user);
         }
     }
 
@@ -472,11 +482,13 @@ impl Sessions {
             left: CONNECTED,
             connected: 1 + inner.map.get(&place).map_or(0, |e| e.connected),
             generation: inner.generation,
-            player: inner.players.take(joined.player),
+            player: inner.players.take(joined.player, MAX_PLAYERS),
+            user: inner.users.take(joined.user, MAX_USERS),
             https: joined.https,
         };
         if let Some(old) = inner.map.insert(place, entry) {
             inner.players.give_back(old.player);
+            inner.users.give_back(old.user);
         }
         inner.trim(self.max.load(Ordering::Relaxed), now);
         drop(guard);
@@ -562,6 +574,7 @@ impl Sessions {
                 .filter(|a| !a.is_unspecified())
                 .map(|a| IpAddr::V6(a).to_canonical()),
             player: inner.players.name(e.player).map(str::to_owned),
+            user: inner.users.name(e.user).map(str::to_owned),
             since: SystemTime::UNIX_EPOCH + Duration::from_secs(e.since.into()),
             https: e.https,
             connections: e.connected,
@@ -760,10 +773,12 @@ impl SessionGuard {
                 connected: 1 + inner.map.get(&new).map_or(0, |e| e.connected),
                 generation: inner.generation,
                 player: inner.players.again(e.player),
+                user: inner.users.again(e.user),
                 https: e.https,
             };
             if let Some(old) = inner.map.insert(new, entry) {
                 inner.players.give_back(old.player);
+                inner.users.give_back(old.user);
             }
         }
         inner.leave(&place, now);
@@ -1002,6 +1017,7 @@ mod tests {
             let joined = Joined {
                 address,
                 player: Some("  VLC\t3.0 "),
+                user: Some("ana"),
                 https: i == 0,
                 ..Joined::default()
             };
@@ -1009,24 +1025,28 @@ mod tests {
             let l = s.page("/live", None, 10).0.remove(0);
             assert_eq!((l.id.as_str(), l.address), ("session-1", address));
             assert_eq!((l.player.as_deref(), l.https), (Some("VLC 3.0"), i == 0));
+            assert_eq!(l.user.as_deref(), Some("ana"));
             assert!(l.since.elapsed().unwrap() < Duration::from_secs(60));
         }
     }
 
     #[test]
     fn players_are_kept_once_and_forgotten_with_their_last_listener() {
-        let mut p = Players::default();
-        let (a, b) = (p.take(Some("VLC")), p.take(Some("VLC")));
+        let mut p = Names::default();
+        let (a, b) = (
+            p.take(Some("VLC"), MAX_PLAYERS),
+            p.take(Some("VLC"), MAX_PLAYERS),
+        );
         assert_eq!((a, p.name(a)), (b, Some("VLC")));
-        let long = p.take(Some(&"ü".repeat(500)));
+        let long = p.take(Some(&"ü".repeat(500)), MAX_PLAYERS);
         assert_eq!(p.name(long).unwrap().chars().count(), MAX_PLAYER);
         for nothing in [None, Some(""), Some("  ")] {
-            assert_eq!(p.take(nothing), Players::NONE);
+            assert_eq!(p.take(nothing, MAX_PLAYERS), Names::NONE);
         }
-        assert_eq!(p.name(Players::NONE), None);
-        p.give_back(Players::NONE);
+        assert_eq!(p.name(Names::NONE), None);
+        p.give_back(Names::NONE);
         let made_up: Vec<_> = (0..5000)
-            .map(|i| p.take(Some(&format!("bot {i}"))))
+            .map(|i| p.take(Some(&format!("bot {i}")), MAX_PLAYERS))
             .collect();
         assert_eq!(p.by_name.len(), MAX_PLAYERS);
         assert_eq!(p.name(made_up[4999]), Some("other"));
@@ -1038,7 +1058,7 @@ mod tests {
         p.give_back(b);
         p.give_back(long);
         assert!(p.by_name.is_empty() && p.list.iter().all(|(n, _)| n.is_none()));
-        let again = p.take(Some("mpv"));
+        let again = p.take(Some("mpv"), MAX_PLAYERS);
         assert!(p.list.len() <= MAX_PLAYERS);
         assert_eq!(p.name(again), Some("mpv"));
     }

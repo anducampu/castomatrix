@@ -130,6 +130,8 @@ pub struct Listener {
     pub address: Option<String>,
     /// What it calls itself (`User-Agent`), cut to 128 characters.
     pub player: Option<String>,
+    /// Who logged in; `None` on a public mount.
+    pub user: Option<String>,
     pub since: String,
     pub https: bool,
     /// Connected with this ID. The rest is about the newest of them.

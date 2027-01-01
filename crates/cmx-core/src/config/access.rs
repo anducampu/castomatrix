@@ -30,8 +30,8 @@ pub struct BasicConfig {
     pub users: BTreeMap<String, String>,
 }
 
-/// What is wrong with a user name. It can't have a colon, which ends it in the login.
-fn name_problem(name: &str) -> Option<&'static str> {
+/// What is wrong with a user name, if anything. It can't have a colon, which ends it in the login.
+pub fn name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("is empty")
     } else if name.len() > MAX_USER_NAME {
@@ -40,6 +40,8 @@ fn name_problem(name: &str) -> Option<&'static str> {
         Some("has a colon, which can't be part of a user name")
     } else if name.chars().any(char::is_control) {
         Some("has a control character")
+    } else if name.trim() != name {
+        Some("starts or ends with a space")
     } else {
         None
     }
@@ -232,6 +234,7 @@ mod tests {
             "\"SuperSecret:Pw123\" = \"ana\"",
             "\"SuperSecret\\nPw123\" = \"ana\"",
             "\"\" = \"A\"",
+            "\" SuperSecret\" = \"ana\"",
         ] {
             let e = parse(&private("/a", "", users)).unwrap_err();
             assert!(!e.contains("SuperSecret"), "{e}");
