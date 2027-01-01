@@ -406,7 +406,8 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
                 k if k.ends_with("_password_env") => format!(
                     "{o} → {nn} (read now; an environment variable's new value needs a restart, server.secrets_file is read on every reload)"
                 ),
-                "max_streams" | "on_limit" | "user_group" | "enforce_expiry" => {
+                "max_streams" | "on_limit" | "user_group" | "enforce_expiry" | "on_denied"
+                | "on_too_many" => {
                     format!("{o} → {nn} (new connections)")
                 }
                 "access" if n.is_private() => {

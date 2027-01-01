@@ -8,6 +8,7 @@
 
 pub mod access;
 pub mod callback;
+mod denied;
 pub mod listener_tokens;
 pub mod net;
 pub mod relay;
@@ -419,6 +420,8 @@ macro_rules! mount_settings {
             user_group: Option<String>,
             #[serde(default)]
             enforce_expiry: bool,
+            on_denied: Option<String>,
+            on_too_many: Option<String>,
             basic: Option<BasicConfig>,
             callback: Option<CallbackConfig>,
             relay: Option<RelayConfig>,
@@ -443,6 +446,8 @@ macro_rules! mount_settings {
                     on_limit: self.on_limit,
                     user_group: self.user_group,
                     enforce_expiry: self.enforce_expiry,
+                    on_denied: self.on_denied,
+                    on_too_many: self.on_too_many,
                     basic: self.basic,
                     callback: self.callback,
                     relay: self.relay,
@@ -719,6 +724,12 @@ pub struct MountConfig {
     /// A stream ends when the token or listen key that it came with expires.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub enforce_expiry: bool,
+    /// What listeners hear who are refused: `401`, or a public mount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_denied: Option<String>,
+    /// The same for users with too many streams: `429`, or a public mount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_too_many: Option<String>,
     /// The users of a private mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basic: Option<BasicConfig>,
@@ -808,6 +819,8 @@ pub enum Warning {
     CallbackFailsOpen { mount: String },
     /// A private mount with Icecast's callback format takes every login over plain HTTP.
     LoginsOverHttp { mount: String },
+    /// Who comes without a login hears another mount, and is never asked for one.
+    LoginNotAskedFor { mount: String },
     /// Two signing keys for different mounts, whose users are counted together.
     SharedUsers { keys: (String, String) },
     /// The mount's name ends like an endpoint of the REST API.
@@ -878,6 +891,10 @@ impl fmt::Display for Warning {
             Self::LoginsOverHttp { mount } => write!(
                 f,
                 "mount {mount}: require_tls = false takes names and passwords over plain HTTP, where anybody on the way can read them; that is for old radios, everybody else should get https:// links"
+            ),
+            Self::LoginNotAskedFor { mount } => write!(
+                f,
+                "mount {mount}: with on_denied nobody is asked for a user name and password, and most players send those only when asked; links with a ticket or token work"
             ),
             Self::SharedUsers { keys: (a, b) } => write!(
                 f,
@@ -1429,6 +1446,7 @@ impl Config {
                 });
             }
         }
+        self.denied_warnings(&mut out);
         if let Some((a, b)) = self.shared_users() {
             out.push(Warning::SharedUsers {
                 keys: (a.to_owned(), b.to_owned()),

@@ -23,6 +23,7 @@ use group::{Member, SendNow};
 
 use crate::admission::User;
 use crate::conn::{Ctx, Listener, Peer};
+use crate::denied::{Instead, Why};
 use crate::metrics::Lane;
 use crate::mounts::{Announced, ListenerSlot, LiveInfo, MountRuntime};
 use crate::relays::{Relay, Relays};
@@ -155,7 +156,69 @@ impl<S> Playing<S> {
 /// Admits a listener and sends the response head and the first batch of its burst. Runs on the
 /// control runtime, so that starting to play never queues behind a shard's work for the
 /// listeners it has. `None`: refused, a `HEAD` request, or gone.
-pub(crate) async fn begin<S>(request: Listener<S>) -> Option<Playing<S>>
+pub(crate) async fn begin<S>(mut request: Listener<S>) -> Option<Playing<S>>
+where
+    S: AsyncRead + Wire + Tune,
+{
+    loop {
+        match begin_on(request).await {
+            Ok(playing) => return Some(playing),
+            // At most once: the other mount is public, and refuses nobody like this.
+            Err(instead) => request = *instead?,
+        }
+    }
+}
+
+/// What is left of a request: stream, client, head, `hsts`, `https`, server.
+type Back<S> = (S, Peer, RequestHead, Option<String>, bool, Arc<Ctx>);
+
+/// For a listener whom `mount` refuses: its request for the mount that plays instead, or `None` after it
+/// got the `refusal`.
+async fn play_instead<S>(
+    (mut stream, peer, head, hsts, https, ctx): Back<S>,
+    mount: &Arc<MountRuntime>,
+    why: Why,
+    refusal: Vec<u8>,
+) -> Option<Box<Listener<S>>>
+where
+    S: AsyncRead + Wire + Tune,
+{
+    match crate::denied::other(&ctx, mount, why, refusal, (peer, https)) {
+        Ok((mount, why)) => Some(Box::new(Listener {
+            stream,
+            peer,
+            head,
+            mount,
+            hsts,
+            https,
+            instead: Some(why),
+            ctx,
+        })),
+        Err(r) => {
+            reply(&mut stream, &r).await;
+            None
+        }
+    }
+}
+
+/// The answer `r`, or what the mount said that it asked for first.
+async fn refuse<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    instead: Option<Instead>,
+    mut r: Vec<u8>,
+    hsts: Option<&str>,
+) {
+    if let Some(instead) = instead {
+        r = instead.refusal();
+        if let Some(value) = hsts {
+            r = crate::transport::with_header(r, "Strict-Transport-Security", value);
+        }
+    }
+    reply(stream, &r).await;
+}
+
+/// [`begin`] on the mount that the request names. `Err`: not there; perhaps on another one.
+async fn begin_on<S>(request: Listener<S>) -> Result<Playing<S>, Option<Box<Listener<S>>>>
 where
     S: AsyncRead + Wire + Tune,
 {
@@ -166,6 +229,7 @@ where
         mount,
         hsts,
         https,
+        instead,
         ctx,
     } = request;
     let (mount, user) = mount.into_parts();
@@ -186,8 +250,8 @@ where
     // told us is already marked seen, so look.
     if mount.is_removed() {
         let r = response::simple(version, 404, "Not Found", &[], "not found\n", head_only);
-        reply(&mut stream, &r).await;
-        return None;
+        refuse(&mut stream, instead, r, hsts.as_deref()).await;
+        return Err(None);
     }
     // It counts as a listener while it waits: that is what starts the relay.
     let global = (&ctx.listeners, ctx.cfg().limits.max_listeners);
@@ -202,8 +266,9 @@ where
             ..Joined::default()
         };
         if !head_only && ctx.sessions.has_room(&joined).is_err() {
-            refuse_stream(&mut stream, &head, &mount, peer, user.as_deref()).await;
-            return None;
+            let r = too_many(&head, &mount, peer, user.as_deref());
+            let back = (stream, peer, head, hsts, https, ctx);
+            return Err(play_instead(back, &mount, Why::TooMany, r).await);
         }
         slot = mount.admit_listener(global.0, global.1);
         if slot.is_some() {
@@ -214,8 +279,8 @@ where
     // A reload since it logged in, which may be as long ago as the wait.
     if mount.admits(user.as_ref()).is_none() {
         let r = crate::admission::Denied::Login.answer(&head, &config, false, https);
-        reply(&mut stream, &r).await;
-        return None;
+        let back = (stream, peer, head, hsts, https, ctx);
+        return Err(play_instead(back, &mount, Why::Login, r).await);
     }
     let Some((at, info)) = pick(&chain, None, true) else {
         let r = response::simple(
@@ -226,8 +291,8 @@ where
             "mount is not live\n",
             head_only,
         );
-        reply(&mut stream, &r).await;
-        return None;
+        refuse(&mut stream, instead, r, hsts.as_deref()).await;
+        return Err(None);
     };
     let Some(slot) = slot.or_else(|| mount.admit_listener(global.0, global.1)) else {
         tracing::debug!(mount = %path, %peer, "listener refused: full");
@@ -239,8 +304,8 @@ where
             "too many listeners\n",
             head_only,
         );
-        reply(&mut stream, &r).await;
-        return None;
+        refuse(&mut stream, instead, r, hsts.as_deref()).await;
+        return Err(None);
     };
 
     stream.tune_listener(&ListenerTuning {
@@ -306,6 +371,11 @@ where
         extra.insert(0, ("Castomatrix-Start-Time", start.as_str()));
     }
     extra.extend(hsts.as_deref().map(|v| ("Strict-Transport-Security", v)));
+    extra.extend(
+        instead
+            .as_ref()
+            .map(|i| (crate::denied::HEADER, i.why().as_str())),
+    );
     let head_bytes = response::listener_head(
         version,
         &info.content_type,
@@ -315,7 +385,7 @@ where
     );
     if head_only {
         reply(&mut stream, head_bytes.as_bytes()).await;
-        return None;
+        return Err(None);
     }
     let joined = Joined {
         start_ms: on_requested.then_some(start_ms),
@@ -329,8 +399,11 @@ where
         https,
     };
     let Ok((guard, nudge)) = ctx.sessions.enter(&session, path, &joined) else {
-        refuse_stream(&mut stream, &head, &mount, peer, user.as_deref()).await;
-        return None;
+        let r = too_many(&head, &mount, peer, user.as_deref());
+        // Its place is free before it takes one on the other mount: there is a limit for all together.
+        drop((slot, reader));
+        let back = (stream, peer, head, hsts, https, ctx);
+        return Err(play_instead(back, &mount, Why::TooMany, r).await);
     };
     if !nudge.is_empty() {
         let replaced = &mount.metrics().streams_replaced;
@@ -339,18 +412,21 @@ where
     for path in nudge {
         ctx.mounts.nudge_chain(&path);
     }
+    if let Some(instead) = instead {
+        instead.played();
+    }
     drop((head, start, cfg, config, hsts, session));
     if write_all(&mut stream, head_bytes.as_bytes(), &guard)
         .await
         .is_err()
     {
-        return None;
+        return Err(None);
     }
     drop(head_bytes);
     let mut sent: u64 = 0;
     if let Some(h) = &info.header {
         if write_all(&mut stream, &h.bytes, &guard).await.is_err() {
-            return None;
+            return Err(None);
         }
         sent += h.bytes.len() as u64;
         mount
@@ -375,12 +451,12 @@ where
         let written = write_all_vectored(&mut stream, to_write, &guard, &mut sent).await;
         mount.metrics().add_egress(Lane::CONTROL, sent - before);
         if written.is_err() {
-            return None;
+            return Err(None);
         }
     }
     let name = user.as_ref().and_then(|u| u.name());
     tracing::debug!(mount = %path, playing = %playing_mount.path, %peer, user = name, "listener connected");
-    Some(Playing {
+    Ok(Playing {
         stream,
         peer,
         ctx,
@@ -913,26 +989,19 @@ fn skip_count(skips: u32, last: u32, now: u32) -> u32 {
 
 /// `429` for a user who has as many streams as they may. Not `401`: the login was right, and a browser would
 /// ask for the password again.
-async fn refuse_stream<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    head: &RequestHead,
-    mount: &MountRuntime,
-    peer: Peer,
-    user: Option<&User>,
-) {
+fn too_many(head: &RequestHead, mount: &MountRuntime, peer: Peer, user: Option<&User>) -> Vec<u8> {
     tracing::debug!(mount = %mount.path, user = user.and_then(User::name), key = user.and_then(User::listen_key),
         %peer, "listener refused: too many streams of this user");
     let refused = &mount.metrics().streams_refused;
     refused.fetch_add(1, Ordering::Relaxed);
-    let r = response::simple(
+    response::simple(
         head.version,
         429,
         "Too Many Requests",
         &[("Retry-After", &crate::streams::QUIET.to_string())],
         "this login plays on as many devices as it may\n",
         false,
-    );
-    reply(stream, &r).await;
+    )
 }
 
 async fn reply<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) {

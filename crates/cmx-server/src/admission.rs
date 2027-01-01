@@ -201,6 +201,12 @@ impl Admitted {
         Self { mount, user }
     }
 
+    /// A mount that everybody may hear. If a reload makes it private meanwhile, [`MountRuntime::admits`]
+    /// finds nobody here who may.
+    pub(crate) fn public(mount: Arc<MountRuntime>) -> Self {
+        Self { mount, user: None }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(mount: Arc<MountRuntime>) -> Self {
         Self { mount, user: None }

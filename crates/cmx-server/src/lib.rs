@@ -13,6 +13,7 @@ mod callback;
 mod conn;
 pub mod control;
 mod cors;
+mod denied;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing;

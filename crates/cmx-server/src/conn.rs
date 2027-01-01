@@ -9,7 +9,9 @@ use cmx_icy::request::{HeadError, HeadLimits, Method, RequestHead, Version, pars
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{timeout, timeout_at};
 
+use crate::admission::Denied;
 use crate::callback::Channel;
+use crate::denied::Why;
 use crate::gate::{Refused, Slot};
 use crate::metrics::Handshake;
 use crate::mounts::Mounts;
@@ -161,6 +163,8 @@ pub(crate) struct Listener<S> {
     pub(crate) hsts: Option<String>,
     /// How it came, also if a trusted proxy says so.
     pub(crate) https: bool,
+    /// It asked for another mount and was refused there.
+    pub(crate) instead: Option<crate::denied::Instead>,
     pub(crate) ctx: Arc<Ctx>,
 }
 
@@ -506,7 +510,7 @@ where
     // On this machine or through HTTPS, so that nobody in between can read a login.
     let direct = (named.is_none() && !trust.trusts_peer(proxy_peer)).then_some(proxy_peer);
     let private = crate::api::is_private(https, direct, &head);
-    let mut admitted = None;
+    let (mut admitted, mut instead) = (None, None);
     if let Some((mount, channel)) = channel {
         let cors = channel != Channel::Audio;
         let way = crate::transport::Way {
@@ -528,15 +532,32 @@ where
         let config = mount.config();
         // Boxed: in place it would make every connection's future bigger.
         match Box::pin(crate::admission::admit(
-            &ctx, mount, &head, peer, channel, private,
+            &ctx,
+            Arc::clone(&mount),
+            &head,
+            peer,
+            channel,
+            private,
         ))
         .await
         {
             Ok(a) => admitted = Some(a),
             Err(denied) => {
-                let r = denied.answer(&head, &config, cors, private);
-                reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
-                return None;
+                let refusal = denied.answer(&head, &config, cors, private);
+                // Only what a login would change, and only sound: an operator's mistake must not
+                // sound like a missing subscription.
+                let other = if channel == Channel::Audio && denied == Denied::Login {
+                    crate::denied::other(&ctx, &mount, Why::Login, refusal, (peer, https))
+                } else {
+                    Err(refusal)
+                };
+                match other {
+                    Ok((other, why)) => (admitted, instead) = (Some(other), Some(why)),
+                    Err(r) => {
+                        reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -690,6 +711,7 @@ where
                 mount,
                 hsts,
                 https,
+                instead,
                 ctx,
             });
         }

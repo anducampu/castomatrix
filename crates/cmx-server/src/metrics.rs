@@ -106,6 +106,8 @@ pub(crate) struct MountMetrics {
     /// Streams that ended because their user started another one, and those refused (`max_streams`).
     pub(crate) streams_replaced: AtomicU64,
     pub(crate) streams_refused: AtomicU64,
+    /// Listeners who heard another mount instead, by [`crate::denied::Why`].
+    pub(crate) denied_played: [AtomicU64; 2],
 }
 
 /// Sets of listener counters per mount. Shards beyond this share them, which costs a little
@@ -454,6 +456,18 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         ] {
             let n = n.load(Ordering::Relaxed);
             let _ = writeln!(out, "{name}{{mount=\"{mount}\",result=\"{result}\"}} {n}");
+        }
+    }
+    let name = "castomatrix_denied_played_total";
+    let help =
+        "Listeners who were refused and heard another mount instead (on_denied, on_too_many).";
+    header(&mut out, name, "counter", help);
+    for m in mounts.iter().filter(|m| m.config().is_private()) {
+        let (mount, m) = (label(&m.path), m.metrics());
+        for why in crate::denied::Why::ALL {
+            let n = m.denied_played[why as usize].load(Ordering::Relaxed);
+            let why = why.as_str();
+            let _ = writeln!(out, "{name}{{mount=\"{mount}\",why=\"{why}\"}} {n}");
         }
     }
     callbacks(&mut out, ctx);

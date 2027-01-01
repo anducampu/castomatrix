@@ -141,7 +141,7 @@ impl Config {
     }
 
     fn access_problem(&self, m: &MountConfig) -> Option<String> {
-        if let Some(problem) = m.limits_problem() {
+        if let Some(problem) = m.limits_problem().or_else(|| self.denied_problem(m)) {
             return Some(problem);
         }
         if !m.is_private() {

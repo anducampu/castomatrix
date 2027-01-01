@@ -348,6 +348,7 @@ pub(crate) mod tests {
             mount: crate::admission::Admitted::for_test(ctx.mounts.get(path).unwrap()),
             hsts: None,
             https: false,
+            instead: None,
             ctx: Arc::clone(ctx),
         })
         .await

@@ -1768,3 +1768,223 @@ async fn a_stream_can_end_with_its_token() {
     }
     assert_eq!(srv.get(1, "/t", &old).await.status(), 401);
 }
+
+/// `/t` and `/k`, where who is refused hears `/msg`.
+fn with_message(platform: &Platform, more: &str) -> String {
+    format!(
+        "{}[[mount]]\npath = \"/t\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"token\", \"key\"]\non_denied = \"/msg\"\n{more}\n\
+         [[mount]]\npath = \"/msg\"\nsource_password_env = \"PW\"\n{MSG}\n\
+         [listener_tokens]\naudience = \"radio.test\"\n{}",
+        "",
+        platform.key("")
+    )
+}
+
+/// Replaced in a test that needs something else there.
+const MSG: &str = "max_listeners = 50";
+
+fn denied(a: &Answer) -> Option<&str> {
+    a.head
+        .lines()
+        .find_map(|l| l.strip_prefix("Castomatrix-Denied: "))
+}
+
+#[tokio::test]
+async fn who_is_refused_hears_the_other_mount() {
+    let platform = Platform::new();
+    let srv = start(
+        "denied",
+        "auth_max_failures = 3",
+        &with_message(&platform, ""),
+    )
+    .await;
+    srv.source("/t").await;
+    let mut all: Vec<String> = platform.refused().iter().map(|t| bearer(t)).collect();
+    all.extend([String::new(), login("ana", "x")]);
+
+    // Nobody plays the message: the refusal as without it.
+    for sent in &all {
+        let a = srv.get(1, "/t", sent).await;
+        assert_eq!((a.status(), denied(&a)), (401, None), "{sent}");
+        assert!(a.head.contains("WWW-Authenticate: Bearer"), "{}", a.head);
+    }
+    srv.source("/msg").await;
+    let without_ids = |head: &str| {
+        let lines = head.lines().filter(|l| {
+            !["Date", "Castomatrix-Session", "Castomatrix-Start"]
+                .iter()
+                .any(|h| l.starts_with(h))
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let mut answers = std::collections::BTreeSet::new();
+    for sent in &all {
+        for method in ["GET", "HEAD"] {
+            let mut a = srv.ask(1, method, "/t", sent).await;
+            assert_eq!((a.status(), denied(&a)), (200, Some("login")), "{sent}");
+            answers.insert(without_ids(&a.head));
+            if method == "GET" {
+                let mut audio = [0; 417];
+                a.stream.read_exact(&mut audio).await.unwrap();
+            }
+        }
+        // Titles stay closed: so a page can tell.
+        for path in &channels("/t")[1..] {
+            let a = srv.get(1, path, sent).await;
+            assert_eq!((a.status(), denied(&a)), (401, None), "{path}");
+        }
+    }
+    assert_eq!(answers.len(), 1, "the same for every reason: {answers:?}");
+    let played = "castomatrix_denied_played_total{mount=\"/t\",why=\"login\"}";
+    assert_eq!(srv.metric(played).await, all.len() as u64);
+
+    // Who is let in hears what they asked for.
+    let mut good = srv.get(1, "/t", &bearer(&platform.good())).await;
+    assert_eq!((good.status(), denied(&good)), (200, None));
+    let listening = srv.get(1, "/t", "").await;
+    let here = || ["/t", "/msg"].map(|m| srv.mounts.stats(m).unwrap().listeners);
+    for _ in 0..50 {
+        if here() == [1, 1] {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(here(), [1, 1], "a listener of the mount that plays");
+    drop(listening);
+
+    // Guesses count as ever, and a lockout is no missing subscription.
+    for forged in platform.forged() {
+        srv.get(9, "/t", &bearer(&forged)).await;
+    }
+    let a = srv.get(9, "/t", &bearer(&platform.good())).await;
+    assert_eq!((a.status(), denied(&a)), (429, None));
+
+    // Who loses the access is cut, and hears the message when the player comes again.
+    let other = srv
+        .config
+        .replace(&platform.key(""), &Platform::new().key(""));
+    srv.reload(&other).await;
+    assert!(good.ends().await);
+    let a = srv.get(1, "/t", &bearer(&platform.good())).await;
+    assert_eq!(denied(&a), Some("login"));
+}
+
+#[tokio::test]
+async fn a_message_that_cannot_be_played_changes_nothing() {
+    let platform = Platform::new();
+    let base = with_message(&platform, "");
+    for (test, more, from, status) in [
+        ("full", "max_listeners = 1", 2, 401),
+        ("address", "allow_cidrs = [\"198.51.100.0/24\"]", 1, 401),
+        ("http", "transport = \"http_only\"", 1, 401),
+    ] {
+        let config = base.replace(MSG, more);
+        let srv = start(&format!("denied-{test}"), "", &config).await;
+        srv.source("/msg").await;
+        let _full = srv.get(1, "/msg", "").await;
+        let a = srv.get(from, "/t", "").await;
+        assert_eq!((a.status(), denied(&a)), (status, None), "{test}");
+        assert!(a.head.contains("WWW-Authenticate"), "{test}: {}", a.head);
+    }
+    // Over plain HTTP it says what is wrong, not that somebody should subscribe.
+    let srv = start("denied-plain", "", &base).await;
+    srv.source("/msg").await;
+    let a = plain(&srv, 1, "/t", "").await;
+    assert_eq!((a.status(), denied(&a)), (403, None));
+}
+
+#[tokio::test]
+async fn one_device_too_many_hears_that() {
+    let platform = Platform::new();
+    let more = "max_streams = 1\non_limit = \"reject_new\"\non_too_many = \"/many\"";
+    let config = with_message(&platform, more)
+        + "[[mount]]\npath = \"/many\"\nsource_password_env = \"PW\"\n";
+    let srv = start("too-many", "", &config).await;
+    srv.source("/t").await;
+    let good = bearer(&platform.good());
+    let mut first = srv.get(1, "/t", &good).await;
+    assert_eq!(srv.get(2, "/t", &good).await.status(), 429, "off air");
+    srv.source("/many").await;
+    let second = srv.get(2, "/t", &good).await;
+    assert_eq!((second.status(), denied(&second)), (200, Some("too_many")));
+    assert_eq!(srv.mounts.stats("/many").unwrap().listeners, 1);
+    assert!(!first.ends().await);
+    drop(first);
+    sleep(Duration::from_millis(300)).await;
+    // It isn't counted for the message.
+    let again = srv.get(2, "/t", &good).await;
+    assert_eq!((again.status(), denied(&again)), (200, None));
+    drop(second);
+
+    // With the other rule it is the one that was there.
+    let kick = config.replace("\non_limit = \"reject_new\"", "");
+    let srv = start("too-many-kick", "", &kick).await;
+    for mount in ["/t", "/many"] {
+        srv.source(mount).await;
+    }
+    let mut first = srv.get(1, "/t", &good).await;
+    let mut second = srv.get(2, "/t", &good).await;
+    assert!(first.ends().await);
+    let back = srv.get(1, "/t", &good).await;
+    assert_eq!(denied(&back), Some("too_many"));
+    assert!(!second.ends().await);
+}
+
+#[tokio::test]
+async fn a_relay_does_not_pass_the_message_on() {
+    let platform = Platform::new();
+    let origin = start("denied-origin", "", &with_message(&platform, "")).await;
+    for mount in ["/t", "/msg"] {
+        origin.source(mount).await;
+    }
+    let relay = |mount: &str, query: &str| {
+        format!(
+            "[[mount]]\npath = \"{mount}\"\n[mount.relay]\nurl = \"http://{}/t{query}\"\n",
+            origin.addr
+        )
+    };
+    let good = format!("?token={}", platform.good());
+    let edge = start(
+        "denied-edge",
+        "",
+        &(relay("/good", &good) + &relay("/bad", "?token=x")),
+    )
+    .await;
+    let live = |m: &str| edge.mounts.stats(m).unwrap().content_type.is_some();
+    for _ in 0..100 {
+        if live("/good") {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(live("/good"));
+    assert!(!live("/bad"));
+    let refused = "castomatrix_relay_failures_total{mount=\"/bad\",reason=\"refused\"}";
+    assert!(edge.metric(refused).await > 0);
+}
+
+#[tokio::test]
+async fn a_radio_with_a_revoked_key_hears_why() {
+    let keys = Keys::new("denied");
+    let mounts = KEYED.replacen(
+        "auth = [\"key\"]",
+        "auth = [\"key\"]\non_denied = \"/open\"",
+        1,
+    );
+    let srv = keys.start("k-denied", "", &mounts).await;
+    for mount in ["/k", "/open"] {
+        srv.source(mount).await;
+    }
+    for key in keys.refused() {
+        for a in [
+            srv.get(1, &format!("/k?key={key}"), "").await,
+            srv.get(1, "/k", &login("radio", &key)).await,
+        ] {
+            assert_eq!((a.status(), denied(&a)), (200, Some("login")));
+        }
+    }
+    let a = srv
+        .get(1, &format!("/k?key={}", keys.text["good"]), "")
+        .await;
+    assert_eq!((a.status(), denied(&a)), (200, None));
+}

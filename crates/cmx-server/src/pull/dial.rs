@@ -27,6 +27,8 @@ pub(crate) enum Failure {
     NotAudio(String),
     #[error("{}", .0.as_str())]
     Ended(End),
+    #[error("the server refuses this login, and plays something else instead ({0})")]
+    Instead(&'static str),
     #[error("no audio within reconnect_grace")]
     NoAudio,
 }
@@ -38,7 +40,7 @@ impl Failure {
             Self::Http(Http::Lookup(_) | Http::Connect(_) | Http::NoAuthorities | Http::Tls(_)) => {
                 RelayFailure::Connect
             }
-            Self::Status(_) => RelayFailure::Refused,
+            Self::Status(_) | Self::Instead(_) => RelayFailure::Refused,
             Self::Ended(_) | Self::NoAudio => RelayFailure::Ended,
             _ => RelayFailure::Answer,
         }
@@ -117,6 +119,11 @@ pub(super) async fn dial(
             request(stream, &url, settings.authorization_for(&url)).await?;
         match head.status {
             200 => {
+                // "Please subscribe" must not go out as this station's programme.
+                let denied = crate::denied::HEADER.to_ascii_lowercase();
+                if head.header(&denied).is_some() {
+                    return Err(Failure::Instead(crate::denied::HEADER));
+                }
                 check_type(&head)?;
                 return Ok(Upstream {
                     metaint: head.metaint().map_err(http_client::Failure::from)?,
