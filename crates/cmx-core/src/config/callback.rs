@@ -19,7 +19,8 @@ pub enum CallbackFail {
     /// They are told to try again.
     #[default]
     Deny,
-    /// They get in.
+    /// They get in, if it can't be reached. Not if it gives an answer that can't be used: a listener
+    /// could bring that about.
     Allow,
 }
 

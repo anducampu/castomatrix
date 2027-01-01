@@ -10,7 +10,7 @@
 //!   a time, each counted before the next is sent, so that guessing in parallel gains next to nothing.
 //! - What a listener sent is never logged and not kept: only a keyed fingerprint is.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
@@ -20,7 +20,7 @@ use cmx_core::config::listener_tokens::MountPattern;
 use cmx_core::config::{CallbackConfig, CallbackFail, Config, MountConfig, RelayUrl};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, timeout};
 
 use crate::conn::{Ctx, Peer};
@@ -45,6 +45,8 @@ const MAX_ALLOW_FOR: Duration = Duration::from_secs(3600);
 const REFUSE_FOR: Duration = Duration::from_secs(10);
 /// How long a backend that can't be reached is not asked, if everybody gets in meanwhile.
 const DOWN_FOR: Duration = Duration::from_secs(5);
+/// So many addresses that got no answer in time make it one that can't be reached.
+const DOWN_AFTER: usize = 3;
 /// The largest answer.
 const MAX_ANSWER: usize = 16 * 1024;
 /// Longest `sub`, in bytes.
@@ -270,8 +272,10 @@ impl Consent {
 pub(crate) enum Outcome {
     Allowed(Arc<Allowed>),
     Refused,
-    /// The backend doesn't answer, or not in a way that can be read.
-    NoAnswer,
+    /// The backend can't be reached.
+    Down,
+    /// It answered in a way that can't be read, which the listener may have caused: never let in.
+    Unclear,
     /// It was not asked: too many wait.
     Busy,
     LockedOut(Duration),
@@ -342,8 +346,10 @@ struct State {
     counted: Memory<()>,
     /// Questions on their way.
     flights: HashMap<Print, watch::Receiver<Option<Outcome>>>,
-    /// Turns of each address.
-    addresses: HashMap<lockout::Key, Arc<Semaphore>>,
+    /// Who waits, by address.
+    addresses: HashMap<lockout::Key, Address>,
+    /// Who got no answer in time since the last one that came.
+    timeouts: HashSet<lockout::Key>,
     down_until: Option<Instant>,
     /// When trouble was last logged, and how much there was since.
     logged: Option<Instant>,
@@ -380,32 +386,36 @@ impl Drop for Flight<'_> {
     }
 }
 
-/// An address's turn.
-struct Turn<'a> {
+/// Somebody from an address who waits for an answer, whoever asks.
+struct Here<'a> {
     backend: &'a Backend,
     address: lockout::Key,
-    turns: Option<Arc<Semaphore>>,
-    permit: Option<OwnedSemaphorePermit>,
+    turns: Arc<Semaphore>,
 }
 
-impl Drop for Turn<'_> {
+impl Drop for Here<'_> {
     fn drop(&mut self) {
         let mut state = self.backend.state();
-        self.permit = None;
-        self.turns = None;
-        // Only the table has it: nobody waits.
-        if state
-            .addresses
-            .get(&self.address)
-            .is_some_and(|t| Arc::strong_count(t) == 1)
-        {
-            state.addresses.remove(&self.address);
+        if let Some(a) = state.addresses.get_mut(&self.address) {
+            a.here -= 1;
+            if a.here == 0 {
+                state.addresses.remove(&self.address);
+            }
         }
     }
 }
 
+/// Those from one address who wait for answers.
+struct Address {
+    here: usize,
+    /// For questions sent.
+    turns: Arc<Semaphore>,
+}
+
 enum Trouble {
     Failure(Failure),
+    /// Something in front of the backend says that it isn't there.
+    Unavailable(u16),
     Answer(String),
 }
 
@@ -413,6 +423,7 @@ impl std::fmt::Display for Trouble {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Failure(e) => e.fmt(f),
+            Self::Unavailable(status) => write!(f, "status {status}"),
             Self::Answer(why) => write!(f, "it can't be understood: {why}"),
         }
     }
@@ -441,6 +452,7 @@ impl Backend {
                 counted: Memory::new(),
                 flights: HashMap::new(),
                 addresses: HashMap::new(),
+                timeouts: HashSet::new(),
                 down_until: None,
                 logged: None,
                 unsaid: 0,
@@ -559,13 +571,16 @@ impl Backend {
             let state = self.state();
             let down = self.fails_open() && state.down_until.is_some_and(|t| t > now);
             let answer = state.answers.get(&print, now);
-            answer.or(down.then_some(Outcome::NoAnswer))
+            answer.or(down.then_some(Outcome::Down))
         };
         if let Some(known) = known {
             self.count(Count::Remembered);
             return known;
         }
-        let Ok(_place) = self.places.try_acquire() else {
+        // The address first: one that asks all day takes no more than its share of the places.
+        let here = self.here(peer);
+        let place = here.as_ref().and_then(|_| self.places.try_acquire().ok());
+        let (Some(here), Some(_place)) = (here, place) else {
             self.count(Count::Busy);
             return Outcome::Busy;
         };
@@ -599,8 +614,11 @@ impl Backend {
             });
             return answer.unwrap_or(Outcome::Busy);
         }
-        let turn = timeout(limit, self.turn(peer)).await.ok().flatten();
-        let Some((turn, permit)) = turn else {
+        let turn = timeout(limit, async {
+            let turn = here.turns.acquire().await.ok()?;
+            Some((turn, self.asking.acquire().await.ok()?))
+        });
+        let Some((turn, asking)) = turn.await.ok().flatten() else {
             self.count(Count::Busy);
             return Outcome::Busy;
         };
@@ -609,7 +627,7 @@ impl Backend {
             return Outcome::LockedOut(left);
         }
         let outcome = self.ask(q, peer, print, limit).await;
-        drop(permit);
+        drop(asking);
         // Before the next from this address gets its turn.
         if matches!(outcome, Outcome::Refused) && q.has_login() {
             self.count_refusal(ctx, q, peer);
@@ -621,29 +639,23 @@ impl Backend {
         outcome
     }
 
-    async fn turn(&self, peer: Peer) -> Option<(Turn<'_>, SemaphorePermit<'_>)> {
+    /// A place among those from `peer`'s address. `None`: there are too many.
+    fn here(&self, peer: Peer) -> Option<Here<'_>> {
         let address = lockout::Key::of(peer);
-        let mut turn = {
-            let mut state = self.state();
-            let turns = state
-                .addresses
-                .entry(address)
-                .or_insert_with(|| Arc::new(Semaphore::new(PER_ADDRESS)));
-            // Each has two: its own, and one in its permit or its wait for one.
-            if Arc::strong_count(turns) > 2 * (PER_ADDRESS + WAITING_PER_ADDRESS) {
-                return None;
-            }
-            Turn {
-                backend: self,
-                address,
-                turns: Some(Arc::clone(turns)),
-                permit: None,
-            }
-        };
-        let turns = turn.turns.clone()?;
-        turn.permit = turns.acquire_owned().await.ok();
-        let asking = self.asking.acquire().await.ok()?;
-        Some((turn, asking))
+        let mut state = self.state();
+        let a = state.addresses.entry(address).or_insert_with(|| Address {
+            here: 0,
+            turns: Arc::new(Semaphore::new(PER_ADDRESS)),
+        });
+        if a.here >= PER_ADDRESS + WAITING_PER_ADDRESS {
+            return None;
+        }
+        a.here += 1;
+        Some(Here {
+            backend: self,
+            address,
+            turns: Arc::clone(&a.turns),
+        })
     }
 
     async fn ask(&self, q: &Question, peer: Peer, print: Print, limit: Duration) -> Outcome {
@@ -655,6 +667,9 @@ impl Backend {
         let started = Instant::now();
         let answer = self.client.post(&headers, body.as_bytes(), MAX_ANSWER);
         let answer = match timeout(limit, answer).await {
+            Ok(Ok((head, _))) if matches!(head.status, 502..=504) => {
+                Err(Trouble::Unavailable(head.status))
+            }
             Ok(Ok((head, body))) => read_answer(head.status, &body).map_err(Trouble::Answer),
             Ok(Err(e)) => Err(Trouble::Failure(e)),
             Err(_) => Err(Trouble::Failure(Failure::Timeout)),
@@ -667,8 +682,7 @@ impl Backend {
             Ok(Verdict::No) => (Outcome::Refused, REFUSE_FOR),
             Err(why) => {
                 self.count(Count::Failed);
-                self.in_trouble(&why, now);
-                return Outcome::NoAnswer;
+                return self.in_trouble(&why, peer, now);
             }
         };
         self.count(if matches!(outcome, Outcome::Refused) {
@@ -679,21 +693,32 @@ impl Backend {
         let mut state = self.state();
         state.answers.put(print, outcome.clone(), now, keep);
         state.down_until = None;
+        state.timeouts.clear();
         outcome
     }
 
-    fn in_trouble(&self, why: &Trouble, now: Instant) {
+    fn in_trouble(&self, why: &Trouble, peer: Peer, now: Instant) -> Outcome {
         let mut state = self.state();
-        // Not after an answer that one listener's login may have caused.
-        if matches!(why, Trouble::Failure(_)) {
+        // What one listener can bring about must not open the mount, least of all for everybody.
+        let (outcome, down) = match why {
+            Trouble::Failure(e) if e.is_unreachable() => (Outcome::Down, true),
+            Trouble::Failure(Failure::Timeout) => {
+                state.timeouts.insert(lockout::Key::of(peer));
+                (Outcome::Down, state.timeouts.len() >= DOWN_AFTER)
+            }
+            Trouble::Unavailable(_) => (Outcome::Down, false),
+            _ => (Outcome::Unclear, false),
+        };
+        if down {
             state.down_until = Some(now + DOWN_FOR);
+            state.timeouts.clear();
         }
         state.unsaid += 1;
         if state.logged.is_none_or(|t| now - t >= LOG_EVERY) {
             state.logged = Some(now);
             let times = std::mem::take(&mut state.unsaid);
             drop(state);
-            let listeners = if self.fails_open() {
+            let listeners = if self.fails_open() && matches!(outcome, Outcome::Down) {
                 "let in"
             } else {
                 "told to try again"
@@ -703,6 +728,7 @@ impl Backend {
                 "no answer about a listener from the callback; listeners are {listeners}"
             );
         }
+        outcome
     }
 }
 

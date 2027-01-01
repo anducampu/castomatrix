@@ -441,8 +441,8 @@ async fn by_asking(
     let backend = ctx.callbacks.of(&mount.path).ok_or(Denied::Busy)?;
     let allowed = match backend.decide(ctx, &question, peer).await {
         Outcome::Allowed(allowed) => allowed,
-        Outcome::NoAnswer if backend.fails_open() => Arc::default(),
-        Outcome::NoAnswer | Outcome::Busy => return Err(Denied::Busy),
+        Outcome::Down if backend.fails_open() => Arc::default(),
+        Outcome::Down | Outcome::Unclear | Outcome::Busy => return Err(Denied::Busy),
         Outcome::LockedOut(left) => return Err(Denied::LockedOut(left)),
         Outcome::Refused => {
             tracing::debug!(mount = %mount.path, %peer, "listener refused by the callback");

@@ -53,6 +53,16 @@ pub(crate) enum Failure {
     Answer(#[from] ResponseError),
 }
 
+impl Failure {
+    /// The server isn't there, whatever it is asked.
+    pub(crate) fn is_unreachable(&self) -> bool {
+        matches!(
+            self,
+            Self::Lookup(_) | Self::Connect(_) | Self::NoAuthorities | Self::Tls(_)
+        )
+    }
+}
+
 /// Where a request may go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reach {

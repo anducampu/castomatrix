@@ -508,6 +508,7 @@ fn trouble(q: &Value) -> Reply {
     let good = json!({"allow": true});
     match q["query"].as_str().unwrap_or_default() {
         "500" => raw("500 Oops", "", &good.to_string()),
+        "502" => raw("502 Bad Gateway", "", "<html>"),
         "404" => raw("404 Not Found", "", "{\"allow\":false}"),
         "moved" => raw("302 Found", "Location: /other\r\n", ""),
         "html" => raw("200 OK", "", "<html>"),
@@ -566,17 +567,53 @@ async fn no_answer_is_not_a_no() {
     }
     assert_eq!(srv.get(1, "/p?no", "").await.status(), 401);
 
-    for wrong in ["500", "html", "ttl"] {
+    // Nobody gets in by making it stumble.
+    for wrong in ["500", "html", "ttl", "close"] {
         let a = srv.get(1, &format!("/open?{wrong}"), "").await;
-        assert_eq!(a.status(), 200, "{wrong}");
+        assert_eq!(a.status(), 503, "{wrong}");
     }
     assert_eq!(srv.get(1, "/open?no", "").await.status(), 401);
-    assert_eq!(srv.get(1, "/open?hang", "").await.status(), 200);
-    // For a while nobody has to wait for a backend that is gone.
+    assert_eq!(srv.get(1, "/open?502", "").await.status(), 200);
+    // One who gets no answer in time opens it for nobody else.
+    for _ in 0..4 {
+        assert_eq!(srv.get(1, "/open?hang", "").await.status(), 200);
+        assert_eq!(srv.get(2, "/open?no", "").await.status(), 401);
+    }
+    // Three from different places do: for a while nobody has to wait.
+    for client in 3..6 {
+        assert_eq!(srv.get(client, "/open?hang", "").await.status(), 200);
+    }
     let (started, before) = (Instant::now(), backend.questions());
-    assert_eq!(srv.get(1, "/open?fine", "").await.status(), 200);
+    assert_eq!(srv.get(6, "/open?fine", "").await.status(), 200);
     assert!(started.elapsed() < Duration::from_millis(300));
     assert_eq!(backend.questions(), before);
+}
+
+#[tokio::test]
+async fn one_address_does_not_take_all_the_places() {
+    let backend = Backend::start(|q| match q["query"].as_str() {
+        Some("in") => Reply::Json(json!({"allow": true})),
+        _ => Reply::Hang,
+    })
+    .await;
+    let limits = "max_connections_per_ip = 0";
+    let srv = start(limits, &backend.mount("/p", "timeout = \"2s\"")).await;
+    srv.source("/p").await;
+    // The same question, and different ones.
+    let crowd: Vec<_> = (0..400)
+        .map(|i| {
+            let addr = srv.addr;
+            let path = format!("/p?out{}", if i % 2 == 0 { 0 } else { i });
+            tokio::spawn(async move { get(addr, "113.1", &path, "").await.status() })
+        })
+        .collect();
+    sleep(Duration::from_millis(700)).await;
+    let started = Instant::now();
+    assert_eq!(srv.get(2, "/p?in", "").await.status(), 200);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    for c in crowd {
+        assert_eq!(c.await.unwrap(), 503);
+    }
 }
 
 #[tokio::test]
