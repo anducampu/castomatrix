@@ -144,18 +144,26 @@ impl Keys {
         client: Option<IpAddr>,
         now: u64,
     ) -> Result<Grant, Refused> {
+        let grant = self.check(token, client, now)?;
+        if grant.opens(mount) {
+            Ok(grant)
+        } else {
+            Err(Refused::Mount)
+        }
+    }
+
+    /// Checks a token, whatever mounts it is for.
+    pub fn check(&self, token: &[u8], client: Option<IpAddr>, now: u64) -> Result<Grant, Refused> {
         let rules = Rules {
             audience: &self.audience,
             max_ttl: self.max_ttl,
             now,
         };
         let grant = check(token, |id| self.by_id.get(id).cloned(), rules)?;
-        if !grant.opens(mount) {
-            Err(Refused::Mount)
-        } else if !grant.is_for(client) {
-            Err(Refused::Address)
-        } else {
+        if grant.is_for(client) {
             Ok(grant)
+        } else {
+            Err(Refused::Address)
         }
     }
 

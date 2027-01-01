@@ -60,6 +60,8 @@ pub fn reserved_reason(path: &str) -> Option<&'static str> {
         Some("is under /admin")
     } else if path == "/api" || path.starts_with("/api/") {
         Some("is under /api")
+    } else if path == "/auth" || path.starts_with("/auth/") {
+        Some("is under /auth")
     } else if path.ends_with("/metadata") || path.ends_with("/metadata.json") {
         Some("ends in /metadata or /metadata.json, which are a mount's metadata channels")
     } else {
@@ -116,6 +118,7 @@ mod tests {
             "/admin",
             "/admin/metadata",
             "/api/v1",
+            "/auth/session",
             "/live/metadata",
             "/live/metadata.json",
         ] {
@@ -124,6 +127,7 @@ mod tests {
         for p in [
             "/live",
             "/administrator",
+            "/author",
             "/apiary",
             "/metadata-show",
             "/live.mp3",

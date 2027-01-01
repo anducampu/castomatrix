@@ -6,7 +6,7 @@
 //! keep answers per origin apart; `[]` sends nothing. Only a private mount lets a page send a login, and
 //! only a listed one: it never has `["*"]`.
 
-use cmx_core::config::{Access, Config, MountConfig, MountSettings};
+use cmx_core::config::{Access, AuthMethod, Config, MountConfig, MountSettings};
 use cmx_icy::request::{RequestHead, Version};
 
 use crate::response::SERVER;
@@ -41,6 +41,21 @@ impl<'a> Cors<'a> {
                 .map(|m| m.settings.cors_origins.as_slice()),
             origin,
         )
+    }
+
+    /// For `/auth/session`: pages that a mount with tokens lists may send one.
+    pub(crate) fn for_tokens(mounts: &[MountConfig], origin: Option<&'a str>) -> Self {
+        let lists = mounts
+            .iter()
+            .filter(|m| m.takes(AuthMethod::Token))
+            .map(|m| m.settings.cors_origins.as_slice());
+        let cors = Self::for_lists(lists, origin);
+        Self {
+            // The config doesn't allow `*` there.
+            allow: cors.allow.filter(|a| *a != "*"),
+            credentials: cors.allow.is_some(),
+            ..cors
+        }
     }
 
     fn for_lists<'l>(
@@ -122,24 +137,31 @@ pub(crate) fn preflight(
     mount: Option<&MountSettings>,
 ) -> Vec<u8> {
     let cors = mount.map_or_else(|| Cors::for_mount(&[], None), |m| Cors::of(head, m));
+    let headers = if cors.credentials {
+        "Last-Event-ID, If-None-Match, Authorization"
+    } else {
+        "Last-Event-ID, If-None-Match"
+    };
+    allowing(version, &cors, "GET, HEAD", headers)
+}
+
+/// The same for `/auth/session`.
+pub(crate) fn preflight_for_session(version: Version, cors: &Cors<'_>) -> Vec<u8> {
+    allowing(version, cors, "POST, DELETE", "Authorization")
+}
+
+fn allowing(version: Version, cors: &Cors<'_>, methods: &str, headers: &str) -> Vec<u8> {
     let mut out = format!(
         "{} 204 No Content\r\nServer: {SERVER}\r\nConnection: close\r\n",
         version.as_str()
     );
     cors.write(&mut out, None);
     if cors.allow.is_some() {
-        out.push_str(
-            "Access-Control-Allow-Methods: GET, HEAD\r\n\
-             Access-Control-Allow-Headers: Last-Event-ID, If-None-Match",
-        );
-        out.push_str(if cors.credentials {
-            ", Authorization\r\n"
-        } else {
-            "\r\n"
-        });
-        out.push_str("Access-Control-Max-Age: ");
-        out.push_str(PREFLIGHT_MAX_AGE);
-        out.push_str("\r\n");
+        out.push_str(&format!(
+            "Access-Control-Allow-Methods: {methods}\r\n\
+             Access-Control-Allow-Headers: {headers}\r\n\
+             Access-Control-Max-Age: {PREFLIGHT_MAX_AGE}\r\n"
+        ));
     }
     out.push_str("\r\n");
     out.into_bytes()

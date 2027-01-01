@@ -8,6 +8,7 @@ mod admin;
 mod admission;
 mod api;
 mod audit;
+mod auth_session;
 mod conn;
 pub mod control;
 mod cors;

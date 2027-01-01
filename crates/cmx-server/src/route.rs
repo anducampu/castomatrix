@@ -4,7 +4,7 @@
 //! exist, so a public listener does not reveal that admin or source endpoints are reachable
 //! elsewhere.
 
-use cmx_core::config::{Config, ListenConfig, Role};
+use cmx_core::config::{AuthMethod, Config, ListenConfig, Role};
 use cmx_icy::request::Method;
 
 /// Where a request goes.
@@ -28,6 +28,8 @@ pub enum Route {
     Source { mount: String },
     /// `/<mount>/metadata` (SSE) or `/<mount>/metadata.json` (snapshot).
     MountMetadata { mount: String, snapshot: bool },
+    /// `/auth/session`: a web player brings its token and gets a cookie.
+    AuthSession,
     /// `OPTIONS` on a mount's JSON channel (CORS preflight).
     Preflight { path: String },
     /// `OPTIONS` on a mount itself: `allow` is what it takes here.
@@ -51,6 +53,7 @@ fn allow_header(methods: &[Method]) -> &'static str {
         [Method::Get, Method::Head] => "GET, HEAD",
         [Method::Get, Method::Head, Method::Options] => "GET, HEAD, OPTIONS",
         [Method::Get, Method::Post] => "GET, POST",
+        [Method::Post, Method::Delete, Method::Options] => "POST, DELETE, OPTIONS",
         [Method::Get] => "GET",
         [Method::Put, Method::Source] => "PUT, SOURCE",
         [Method::Put, Method::Source, Method::Options] => "PUT, SOURCE, OPTIONS",
@@ -84,6 +87,15 @@ pub fn route(
         // Health checks are answered on every listener, for load balancers.
         "/healthz" => return check(true, GET_HEAD, Route::Health { ready: false }),
         "/readyz" => return check(true, GET_HEAD, Route::Health { ready: true }),
+        // Only if it is of any use.
+        "/auth/session" => {
+            let used = cfg.mounts.iter().any(|m| m.takes(AuthMethod::Token));
+            return check(
+                used && has(Role::Listeners),
+                &[Method::Post, Method::Delete, Method::Options],
+                Route::AuthSession,
+            );
+        }
         "/metrics" => return check(has(Role::Metrics), &[Method::Get], Route::Metrics),
         _ => {}
     }

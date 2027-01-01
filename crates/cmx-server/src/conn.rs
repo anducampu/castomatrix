@@ -637,6 +637,12 @@ where
             }
             return None;
         }
+        Ok(Route::AuthSession) => {
+            let r = crate::auth_session::answer(&head, peer, private, &ctx);
+            reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
+            crate::wire::drain(&mut stream).await;
+            return None;
+        }
         Ok(Route::Metrics) => {
             let body = crate::metrics::render(&ctx);
             let r = response::with_type(

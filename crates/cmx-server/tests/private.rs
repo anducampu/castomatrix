@@ -915,3 +915,127 @@ async fn a_token_goes_where_it_is_for() {
     sleep(Duration::from_millis(200)).await;
     assert_eq!(now(), [1, 1]);
 }
+
+/// The cookie of an answer as a browser sends it, and its attributes.
+fn cookie(a: &Answer) -> (String, String) {
+    let line = a.head.lines().find_map(|l| l.strip_prefix("Set-Cookie: "));
+    let (pair, attributes) = line.expect("a cookie").split_once("; ").unwrap();
+    (format!("Cookie: a=b; {pair}\r\n"), attributes.to_owned())
+}
+
+#[tokio::test]
+async fn a_web_player_changes_its_token_for_a_cookie() {
+    let platform = Platform::new();
+    let srv = start("cookie", "auth_max_failures = 3", &platform.config()).await;
+    srv.source("/t").await;
+    let good = platform.good();
+    let session = "/auth/session";
+    let origin = "Origin: https://a.test\r\n";
+
+    let a = srv
+        .ask(1, "POST", session, &format!("{origin}{}", bearer(&good)))
+        .await;
+    assert_eq!(a.status(), 204, "{}", a.head);
+    for line in [
+        "Access-Control-Allow-Origin: https://a.test",
+        "Access-Control-Allow-Credentials: true",
+        "Vary: Origin",
+        "Cache-Control: no-store",
+    ] {
+        assert!(
+            a.head.contains(&format!("\r\n{line}\r\n")),
+            "{line}: {}",
+            a.head
+        );
+    }
+    let (sent, attributes) = cookie(&a);
+    let (age, rest) = attributes
+        .strip_prefix("Path=/; Max-Age=")
+        .and_then(|r| r.split_once("; "))
+        .unwrap();
+    assert!((590..=600).contains(&age.parse::<u32>().unwrap()), "{age}");
+    assert_eq!(rest, "Secure; HttpOnly; SameSite=Lax");
+    for path in channels("/t") {
+        assert_eq!(srv.get(1, &path, &sent).await.status(), 200, "{path}");
+        // What a browser sends for another mount of this server.
+        let more = format!("{ANA}{sent}");
+        assert_eq!(srv.get(1, &path, &more).await.status(), 200, "{path}");
+    }
+    assert_eq!(srv.get(1, "/open/metadata.json", &sent).await.status(), 204);
+
+    // Out again.
+    let a = srv.ask(1, "DELETE", session, origin).await;
+    assert_eq!(a.status(), 204);
+    let (empty, attributes) = cookie(&a);
+    assert!(
+        attributes.contains("Path=/; Max-Age=0; Secure"),
+        "{attributes}"
+    );
+    assert_eq!(srv.get(1, "/t", &empty).await.status(), 401);
+
+    // A page that no mount lists.
+    for (origin, ok) in [("https://a.test", true), ("https://b.test", false)] {
+        let ask = format!("Origin: {origin}\r\nAccess-Control-Request-Method: POST\r\n");
+        let a = srv.ask(1, "OPTIONS", session, &ask).await;
+        assert_eq!(a.status(), 204);
+        let allows = a.head.contains("Allow-Methods: POST, DELETE\r\n")
+            && a.head.contains("Allow-Headers: Authorization\r\n");
+        assert_eq!(allows, ok, "{}", a.head);
+        assert_eq!(a.head.contains("Allow-Origin"), ok, "{}", a.head);
+    }
+
+    // Old ones, and what is not in the header. No cookie, and nobody is locked out.
+    let mut answers = std::collections::BTreeSet::new();
+    let long = platform.sign(|c| c["note"] = "x".repeat(2900).into());
+    for token in platform.refused().iter().chain([&long]) {
+        // One that is for another mount gets its cookie.
+        let a = srv.ask(1, "POST", session, &bearer(token)).await;
+        if a.status() == 204 {
+            let (sent, _) = cookie(&a);
+            assert_eq!(srv.get(1, "/t", &sent).await.status(), 401);
+            continue;
+        }
+        answers.insert((same(&a.head), a.body().await));
+    }
+    for (path, header) in [
+        (session.to_owned(), String::new()),
+        (session.to_owned(), ANA.to_owned()),
+        (format!("{session}?token={good}"), String::new()),
+        (session.to_owned(), sent.clone()),
+    ] {
+        let a = srv.ask(1, "POST", &path, &header).await;
+        answers.insert((same(&a.head), a.body().await));
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let (head, _) = answers.first().unwrap();
+    assert!(
+        head.contains(" 401 ") && !head.contains("Set-Cookie"),
+        "{head}"
+    );
+    // A bad cookie is the same as none: browsers send it with everything.
+    for _ in 0..5 {
+        let bad = format!("Cookie: __Host-cmx_listener={}\r\n", Platform::new().good());
+        assert_eq!(srv.get(1, "/t", &bad).await.status(), 401);
+    }
+    assert_eq!(srv.get(1, "/t", &sent).await.status(), 200);
+    // Forgeries count here too.
+    for token in &platform.forged()[..3] {
+        let a = srv.ask(7, "POST", session, &bearer(token)).await;
+        assert_eq!(a.status(), 401);
+    }
+    let a = srv.ask(7, "POST", session, &bearer(&good)).await;
+    assert_eq!(a.status(), 429);
+
+    // Not over plain HTTP, and not where nobody takes tokens.
+    let ask = format!(
+        "POST {session} HTTP/1.1\r\nHost: radio.test\r\n{}\r\n",
+        bearer(&good)
+    );
+    let a = srv.send("127.0.0.1", &ask).await;
+    assert_eq!(a.status(), 403);
+    assert!(!a.head.contains("Set-Cookie"));
+    assert_eq!(srv.get(1, session, "").await.status(), 405);
+    let plain = start("no-cookie", "", MOUNTS).await;
+    let a = plain.ask(1, "POST", session, &bearer(&good)).await;
+    assert_eq!(a.status(), 404);
+}

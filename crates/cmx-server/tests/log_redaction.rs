@@ -288,6 +288,14 @@ metadata_password_env = "META"
                 "GET {path} HTTP/1.1\r\n{local}Authorization: Bearer {token}\r\n\r\n"
             ));
         }
+        for (method, path, name) in [
+            ("POST", "/auth/session", "Authorization: Bearer "),
+            ("GET", "/p", "Cookie: __Host-cmx_listener="),
+        ] {
+            requests.push(format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{name}{token}\r\n\r\n"
+            ));
+        }
         // Not taken here, and over plain HTTP.
         requests.push(get(&format!("/live/metadata.json?token={token}"), ""));
         requests.push(get(&format!("/p?token={token}"), ""));
@@ -358,6 +366,7 @@ metadata_password_env = "META"
         "token refused",
         "listener came with a token",
         "listener refused: token",
+        "listener's cookie is not good",
         "the server answered 401",
         "relay redirected",
         "the server redirects too many times",

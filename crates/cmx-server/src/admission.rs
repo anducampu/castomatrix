@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cmx_auth::Permission;
-use cmx_auth::listener::Grant;
+use cmx_auth::listener::{Grant, Refused};
 use cmx_core::config::{AuthMethod, MountConfig};
 use cmx_icy::auth::{BasicCredentials, parse_basic};
-use cmx_icy::request::{Method, RequestHead};
+use cmx_icy::request::{Method, RequestHead, Version};
 
 use crate::access::Identity;
 use crate::conn::{Ctx, Peer};
@@ -162,6 +162,8 @@ pub(crate) enum Denied {
 enum Shown<'a> {
     /// A listener token.
     Token(Cow<'a, [u8]>),
+    /// One that the browser keeps.
+    Cookie(&'a [u8]),
     /// An access token, for the API.
     Api(&'a [u8]),
     Login(BasicCredentials),
@@ -186,9 +188,12 @@ fn shown<'a>(head: &'a RequestHead, config: &MountConfig, api_tokens: bool) -> O
             api_tokens.then_some(Shown::Api(bearer))
         };
     }
-    parse_basic(head.header("authorization")?)
-        .filter(|_| config.takes(AuthMethod::Basic))
-        .map(Shown::Login)
+    let sent = head.header("authorization").and_then(parse_basic);
+    if let Some(sent) = sent.filter(|_| config.takes(AuthMethod::Basic)) {
+        return Some(Shown::Login(sent));
+    }
+    let cookie = crate::auth_session::token(head).filter(|_| token);
+    cookie.map(Shown::Cookie)
 }
 
 /// Decides about a request for `mount`. `api_tokens`: one that may look at the mounts will do as well
@@ -213,7 +218,8 @@ pub(crate) async fn admit(
         .map_err(Denied::LockedOut)?;
     let sent = match shown {
         Shown::Login(sent) => sent,
-        Shown::Token(token) => return by_token(ctx, mount, &token, peer),
+        Shown::Token(token) => return by_token(ctx, mount, &token, peer, false),
+        Shown::Cookie(token) => return by_token(ctx, mount, token, peer, true),
         Shown::Api(token) => return by_api_token(ctx, mount, token, peer),
     };
     let user = std::str::from_utf8(&sent.user)
@@ -245,12 +251,14 @@ pub(crate) async fn admit(
     }
 }
 
-/// With a listener token. Quick enough to do here: some 50 µs.
+/// With a listener token. Quick enough to do here: some 50 µs. `cookie`: the browser sent it by
+/// itself, so a bad one is the same as none.
 fn by_token(
     ctx: &Ctx,
     mount: Arc<MountRuntime>,
     token: &[u8],
     peer: Peer,
+    cookie: bool,
 ) -> Result<Admitted, Denied> {
     match mount.grant(token, peer.address(), cmx_auth::unix_now()) {
         Ok(grant) => {
@@ -261,19 +269,25 @@ fn by_token(
             let user = Some(Arc::new(User::Token(grant)));
             Ok(Admitted { mount, user })
         }
-        Err(why) => {
-            tracing::debug!(mount = %mount.path, %peer, reason = %why, "listener refused: token");
-            ctx.audit
-                .refused(peer, Some(&mount.path), why.reason(), None);
-            // An old link is no guess. One player that tries it again and again must not lock out
-            // everybody behind its address.
-            if why.is_guess() {
-                ctx.listener_lockout.failed(peer);
-            }
-            ctx.metrics.auth_failed(AuthKind::Listener);
+        Err(why) if cookie => {
+            tracing::debug!(mount = %mount.path, %peer, reason = %why, "listener's cookie is not good");
             Err(Denied::Login)
         }
+        Err(why) => Err(refused_token(ctx, Some(&mount.path), peer, why)),
     }
+}
+
+/// Counts a token that was refused.
+pub(crate) fn refused_token(ctx: &Ctx, mount: Option<&str>, peer: Peer, why: Refused) -> Denied {
+    tracing::debug!(mount, %peer, reason = %why, "listener refused: token");
+    ctx.audit.refused(peer, mount, why.reason(), None);
+    // An old link is no guess. One player that tries it again and again must not lock out
+    // everybody behind its address.
+    if why.is_guess() {
+        ctx.listener_lockout.failed(peer);
+    }
+    ctx.metrics.auth_failed(AuthKind::Listener);
+    Denied::Login
 }
 
 /// With an access token: for the history, which is part of the API.
@@ -299,31 +313,35 @@ fn by_api_token(
     }
 }
 
+const BASIC: &str = "Basic realm=\"Castomatrix\", charset=\"UTF-8\"";
+const BEARER: &str = "Bearer realm=\"Castomatrix\"";
+
 impl Denied {
+    /// The answer where only tokens are taken.
+    pub(crate) fn by_token_only(self, version: Version) -> Vec<u8> {
+        self.with_ways(version, &[("WWW-Authenticate", BEARER)])
+    }
+
+    fn with_ways(self, version: Version, ways: &[(&str, &str)]) -> Vec<u8> {
+        match self {
+            Self::Busy => crate::logins::busy(version),
+            Self::LockedOut(left) => crate::lockout::too_many(version, left),
+            Self::Login => {
+                let text = "a login is needed\n";
+                response::simple(version, 401, "Unauthorized", ways, text, false)
+            }
+        }
+    }
+
     /// The answer. `cors`: it is for a JSON channel, and pages of the mount's `cors_origins` may
     /// see it.
     pub(crate) fn answer(self, head: &RequestHead, config: &MountConfig, cors: bool) -> Vec<u8> {
-        let mut answer = match self {
-            Self::Busy => crate::logins::busy(head.version),
-            Self::LockedOut(left) => crate::lockout::too_many(head.version, left),
-            Self::Login => {
-                // Only `Basic` makes a browser ask for a name and a password.
-                let ways = [
-                    (
-                        AuthMethod::Basic,
-                        "Basic realm=\"Castomatrix\", charset=\"UTF-8\"",
-                    ),
-                    (AuthMethod::Token, "Bearer realm=\"Castomatrix\""),
-                ];
-                let ways: Vec<_> = ways
-                    .into_iter()
-                    .filter(|(way, _)| config.takes(*way))
-                    .map(|(_, text)| ("WWW-Authenticate", text))
-                    .collect();
-                let text = "a login is needed\n";
-                response::simple(head.version, 401, "Unauthorized", &ways, text, false)
-            }
-        };
+        // Only `Basic` makes a browser ask for a name and a password.
+        let ways = [(AuthMethod::Basic, BASIC), (AuthMethod::Token, BEARER)]
+            .into_iter()
+            .filter(|(way, _)| config.takes(*way))
+            .map(|(_, text)| ("WWW-Authenticate", text));
+        let mut answer = self.with_ways(head.version, &ways.collect::<Vec<_>>());
         if cors {
             answer = Cors::of(head, &config.settings).add_to(answer);
         }
