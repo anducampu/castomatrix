@@ -1,5 +1,5 @@
-//! What signed listener tokens are checked with (spec "Signed listener tokens"): public keys and the
-//! mounts they can open. The check itself is in `cmx-auth`.
+//! `[listener_tokens]`: what signed listener tokens are checked with (spec "Signed listener tokens"),
+//! public keys and the mounts they can open. The check itself is in `cmx-auth`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -8,10 +8,116 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
+use super::Duration;
 use crate::path::check_path;
 
 /// Longest key ID, in bytes.
 pub const MAX_KEY_ID: usize = 64;
+/// Most keys.
+pub const MAX_KEYS: usize = 100;
+/// Longest audience, in bytes.
+pub const MAX_AUDIENCE: usize = 255;
+/// Longest `max_ttl`. For a link that has to work longer there are other ways to log in.
+pub const MAX_TTL: Duration = Duration::from_secs(7 * 86_400);
+
+/// `[listener_tokens]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerTokensConfig {
+    /// The `aud` that tokens for this server have.
+    pub audience: String,
+    /// How far ahead a token's `exp` may be.
+    #[serde(default = "default_ttl")]
+    pub max_ttl: Duration,
+    /// `[[listener_tokens.key]]`.
+    #[serde(default, rename = "key")]
+    pub keys: Vec<ListenerKey>,
+}
+
+fn default_ttl() -> Duration {
+    Duration::from_secs(15 * 60)
+}
+
+/// `[[listener_tokens.key]]`: one that may sign tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerKey {
+    /// The `kid` of its tokens.
+    pub id: String,
+    /// The `alg` of its tokens.
+    pub algorithm: Algorithm,
+    /// The public half.
+    pub public_key: PublicKey,
+    /// The most its tokens can open. Default: every mount that takes tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<Vec<MountPattern>>,
+}
+
+impl ListenerKey {
+    /// Whether its tokens can open this mount, if they name it.
+    pub fn may_open(&self, mount: &str) -> bool {
+        self.mounts
+            .as_ref()
+            .is_none_or(|m| m.iter().any(|p| p.contains(mount)))
+    }
+
+    /// Whether it can still open all that `old` could.
+    pub(super) fn covers(&self, old: &Self) -> bool {
+        match (&self.mounts, &old.mounts) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(new), Some(old)) => old.iter().all(|o| new.iter().any(|n| n.covers(o))),
+        }
+    }
+}
+
+impl ListenerTokensConfig {
+    /// What is wrong with it, if anything.
+    pub(super) fn problem(&self) -> Option<String> {
+        let wrong = |text: String| Some(format!("listener_tokens: {text}"));
+        if self.audience.is_empty()
+            || self.audience.len() > MAX_AUDIENCE
+            || self.audience.chars().any(char::is_control)
+        {
+            return wrong(format!(
+                "audience must have 1 to {MAX_AUDIENCE} bytes and no control characters"
+            ));
+        }
+        if self.max_ttl < Duration::from_secs(1) || self.max_ttl > MAX_TTL {
+            return wrong(format!("max_ttl must be between 1s and {MAX_TTL}"));
+        }
+        if self.keys.is_empty() || self.keys.len() > MAX_KEYS {
+            return wrong(format!(
+                "1 to {MAX_KEYS} [[listener_tokens.key]] blocks are needed (castomatrix keygen makes one)"
+            ));
+        }
+        for (i, key) in self.keys.iter().enumerate() {
+            if !is_key_id(&key.id) {
+                return wrong(format!(
+                    "key[{i}]: an id has 1 to {MAX_KEY_ID} letters, digits, '_', '-' and '.'"
+                ));
+            }
+            let id = &key.id;
+            if self.keys.iter().take(i).any(|k| k.id == *id) {
+                return wrong(format!("the key id {id} is there twice"));
+            }
+            let is = key.public_key.algorithm();
+            if is != key.algorithm {
+                return wrong(format!(
+                    "key {id}: algorithm is {}, but its public_key is for {}",
+                    key.algorithm.as_str(),
+                    is.as_str()
+                ));
+            }
+            if key.mounts.as_ref().is_some_and(Vec::is_empty) {
+                return wrong(format!(
+                    "key {id}: with mounts = [] it opens nothing; leave mounts out for no limit"
+                ));
+            }
+        }
+        None
+    }
+}
 
 /// How a key signs. Each key has one: a token can't choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +175,8 @@ pub enum KeyError {
 }
 
 /// The public half of a signing key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PublicKey {
     algorithm: Algorithm,
     /// Ed25519: 32 bytes. P-256: the point, uncompressed.
@@ -152,7 +259,8 @@ impl fmt::Display for PublicKey {
 pub struct PatternError;
 
 /// Mounts that a token or a key is for: one, or all below a path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum MountPattern {
     /// `/live`.
     One(Box<str>),
@@ -204,6 +312,32 @@ impl fmt::Display for MountPattern {
             Self::One(p) => f.write_str(p),
             Self::Below(p) => write!(f, "{p}*"),
         }
+    }
+}
+
+impl TryFrom<String> for PublicKey {
+    type Error = KeyError;
+    fn try_from(text: String) -> Result<Self, KeyError> {
+        text.parse()
+    }
+}
+
+impl From<PublicKey> for String {
+    fn from(key: PublicKey) -> Self {
+        key.to_string()
+    }
+}
+
+impl TryFrom<String> for MountPattern {
+    type Error = PatternError;
+    fn try_from(text: String) -> Result<Self, PatternError> {
+        text.parse()
+    }
+}
+
+impl From<MountPattern> for String {
+    fn from(pattern: MountPattern) -> Self {
+        pattern.to_string()
     }
 }
 

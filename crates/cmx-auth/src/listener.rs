@@ -6,8 +6,10 @@
 //! - Nothing that a token says is looked at before its signature is right, but for the key's ID.
 //! - What a token asks for and this version can't enforce refuses it.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::SystemRandom;
@@ -17,8 +19,8 @@ use aws_lc_rs::signature::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use cmx_core::config::Cidr;
 use cmx_core::config::listener_tokens::{Algorithm, MountPattern, PublicKey};
+use cmx_core::config::{Cidr, ListenerTokensConfig};
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -42,6 +44,8 @@ pub struct Key {
     /// The most its tokens can open; `None`: every mount that takes tokens.
     mounts: Option<Vec<MountPattern>>,
     decoding: DecodingKey,
+    /// How many [`Grant`]s there are, one for each client. The same after a reload.
+    clients: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for Key {
@@ -50,16 +54,10 @@ impl std::fmt::Debug for Key {
     }
 }
 
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        (&self.id, &self.public, &self.mounts) == (&other.id, &other.public, &other.mounts)
-    }
-}
-
 /// Bytes of the right length that are no point on the curve: no signature could ever match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("this public key can't be used: it is damaged")]
-pub struct DamagedKey;
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("listener_tokens: the public key of {0} can't be used: it is damaged")]
+pub struct DamagedKey(String);
 
 impl Key {
     /// A key from the config.
@@ -79,12 +77,13 @@ impl Key {
                 DecodingKey::from_ec_der(bytes),
             ),
         };
-        parsed.map_err(|_| DamagedKey)?;
+        parsed.map_err(|_| DamagedKey(id.to_owned()))?;
         Ok(Self {
             id: id.into(),
             public,
             mounts,
             decoding,
+            clients: Arc::default(),
         })
     }
 
@@ -98,6 +97,79 @@ impl Key {
         self.mounts
             .as_ref()
             .is_none_or(|m| m.iter().any(|p| p.contains(mount)))
+    }
+}
+
+/// What `[listener_tokens]` says: whose tokens are good here.
+#[derive(Debug, Default)]
+pub struct Keys {
+    audience: Box<str>,
+    max_ttl: u64,
+    by_id: HashMap<Box<str>, Arc<Key>>,
+}
+
+impl Keys {
+    /// From the config. A key of `old` that is still the same keeps its clients.
+    pub fn load(
+        config: Option<&ListenerTokensConfig>,
+        old: Option<&Self>,
+    ) -> Result<Self, DamagedKey> {
+        let Some(config) = config else {
+            return Ok(Self::default());
+        };
+        let mut by_id = HashMap::new();
+        for k in &config.keys {
+            let mut key = Key::new(&k.id, k.public_key.clone(), k.mounts.clone())?;
+            if let Some(same) = old.and_then(|o| o.same(&key)) {
+                key.clients = Arc::clone(&same.clients);
+            }
+            by_id.insert(k.id.as_str().into(), Arc::new(key));
+        }
+        Ok(Self {
+            audience: config.audience.as_str().into(),
+            max_ttl: config.max_ttl.as_std().as_secs(),
+            by_id,
+        })
+    }
+
+    fn same(&self, key: &Key) -> Option<&Arc<Key>> {
+        self.by_id.get(&key.id).filter(|k| k.public == key.public)
+    }
+
+    /// Checks a token that a client at this address (`None`: it has none) sent for `mount`.
+    pub fn admit(
+        &self,
+        token: &[u8],
+        mount: &str,
+        client: Option<IpAddr>,
+        now: u64,
+    ) -> Result<Grant, Refused> {
+        let rules = Rules {
+            audience: &self.audience,
+            max_ttl: self.max_ttl,
+            now,
+        };
+        let grant = check(token, |id| self.by_id.get(id).cloned(), rules)?;
+        if !grant.opens(mount) {
+            Err(Refused::Mount)
+        } else if !grant.is_for(client) {
+            Err(Refused::Address)
+        } else {
+            Ok(grant)
+        }
+    }
+
+    /// Whether who came with this may have what `mount` sends, here or after a reload. Not whether it
+    /// has expired: that counts when somebody connects.
+    pub fn still_opens(&self, grant: &Grant, mount: &str) -> bool {
+        self.same(&grant.key).is_some_and(|k| k.may_open(mount)) && grant.names(mount)
+    }
+
+    /// How many clients are here with tokens of this key.
+    pub fn clients(&self, id: &str) -> usize {
+        self.by_id
+            .get(id)
+            .map_or(0, |k| k.clients.load(Ordering::Relaxed))
     }
 }
 
@@ -175,10 +247,28 @@ impl Refused {
     }
 }
 
+/// Counted for as long as it is there.
+#[derive(Debug)]
+struct Client(Arc<AtomicUsize>);
+
+impl Client {
+    fn new(clients: &Arc<AtomicUsize>) -> Self {
+        clients.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(clients))
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// What a token with a right signature gives.
 #[derive(Debug)]
 pub struct Grant {
     key: Arc<Key>,
+    _client: Client,
     subject: Option<Box<str>>,
     id: Option<Box<str>>,
     mounts: Vec<MountPattern>,
@@ -210,7 +300,11 @@ impl Grant {
 
     /// Whether it is for this mount.
     pub fn opens(&self, mount: &str) -> bool {
-        self.key.may_open(mount) && self.mounts.iter().any(|p| p.contains(mount))
+        self.key.may_open(mount) && self.names(mount)
+    }
+
+    fn names(&self, mount: &str) -> bool {
+        self.mounts.iter().any(|p| p.contains(mount))
     }
 
     /// Whether it is good from this address (`None`: a client without one).
@@ -355,6 +449,7 @@ pub fn check(
     Ok(Grant {
         subject: id(claims.sub, "sub")?,
         id: id(claims.jti, "jti")?,
+        _client: Client::new(&key.clients),
         key,
         mounts,
         networks,
@@ -788,5 +883,65 @@ mod tests {
         let off = PublicKey::from_bytes(Algorithm::Es256, &off).unwrap();
         assert!(Key::new("k", off, None).is_err());
         assert_ne!(new_id().unwrap(), new_id().unwrap());
+    }
+
+    #[test]
+    fn a_reload_keeps_what_a_key_may_still_open() {
+        let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        let other = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        let keys = |pair: &PrivateKey, mounts: Option<&[&str]>, old: Option<&Keys>| {
+            let config = ListenerTokensConfig {
+                audience: "radio.example".into(),
+                max_ttl: cmx_core::config::Duration::from_secs(900),
+                keys: vec![cmx_core::config::ListenerKey {
+                    id: "k1".into(),
+                    algorithm: Algorithm::EdDsa,
+                    public_key: pair.public().clone(),
+                    mounts: mounts.map(|m| m.iter().map(|p| p.parse().unwrap()).collect()),
+                }],
+            };
+            Keys::load(Some(&config), old).unwrap()
+        };
+        let first = keys(&pair, None, None);
+        let token = pair
+            .sign("k1", &with("mounts", json!(["/a", "/b"])))
+            .unwrap();
+        let admit = |keys: &Keys, mount| keys.admit(token.as_bytes(), mount, None, NOW);
+        let grant = admit(&first, "/a").unwrap();
+        assert_eq!(admit(&first, "/c").unwrap_err(), Refused::Mount);
+        assert_eq!(first.clients("k1"), 1);
+        assert!(first.still_opens(&grant, "/b") && !first.still_opens(&grant, "/c"));
+
+        // Less than before: counted on, and only /a is left.
+        let less = keys(&pair, Some(&["/a"]), Some(&first));
+        assert_eq!((less.clients("k1"), first.clients("k1")), (1, 1));
+        assert!(less.still_opens(&grant, "/a") && !less.still_opens(&grant, "/b"));
+        let second = admit(&less, "/a").unwrap();
+        assert_eq!(admit(&less, "/b").unwrap_err(), Refused::Mount);
+        // No limit again, as if nothing had happened.
+        let more = keys(&pair, None, Some(&less));
+        assert!(more.still_opens(&grant, "/b"));
+        assert_eq!(more.clients("k1"), 2);
+        drop((grant, second));
+        assert_eq!(more.clients("k1"), 0);
+
+        // Another key under the same ID.
+        let grant = admit(&more, "/a").unwrap();
+        let next = keys(&other, None, Some(&more));
+        assert!(!next.still_opens(&grant, "/a"));
+        assert_eq!((next.clients("k1"), more.clients("k1")), (0, 1));
+        assert!(
+            !Keys::load(None, Some(&more))
+                .unwrap()
+                .still_opens(&grant, "/a")
+        );
+
+        let bound = pair.sign("k1", &with("ip", json!("192.0.2.7"))).unwrap();
+        let from = |ip: &str| {
+            let ip = ip.parse().ok();
+            more.admit(bound.as_bytes(), "/premium/live", ip, NOW)
+        };
+        assert!(from("192.0.2.7").is_ok());
+        assert_eq!(from("192.0.2.8").unwrap_err(), Refused::Address);
     }
 }

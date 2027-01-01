@@ -25,6 +25,7 @@ use thiserror::Error;
 use crate::password::{PREFIX, weakness};
 
 pub use access::{AuthMethod, BasicConfig};
+pub use listener_tokens::{ListenerKey, ListenerTokensConfig};
 pub use net::{
     Cidr, ListenAddress, ListenConfig, NetError, Networks, ProxyProtocol, Role, Tls, TrustedProxy,
     read_cidr_file,
@@ -130,6 +131,9 @@ pub struct Config {
     /// `[tls]`: certificates, for the listeners with `tls`.
     #[serde(skip_serializing_if = "TlsConfig::is_default")]
     pub tls: TlsConfig,
+    /// `[listener_tokens]`: whose signed tokens open private mounts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listener_tokens: Option<ListenerTokensConfig>,
     /// Network listeners (`[[listen]]`).
     pub listen: Vec<ListenConfig>,
     /// Mounts with every setting resolved.
@@ -714,6 +718,7 @@ struct RawConfig {
     audit: AuditConfig,
     #[serde(default)]
     tls: TlsConfig,
+    listener_tokens: Option<ListenerTokensConfig>,
     #[serde(default)]
     listen: Vec<ListenConfig>,
     #[serde(default)]
@@ -935,6 +940,7 @@ impl Config {
             api: raw.api,
             audit: raw.audit,
             tls,
+            listener_tokens: raw.listener_tokens,
             listen,
             mounts,
         };

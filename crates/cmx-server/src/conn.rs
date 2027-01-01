@@ -525,7 +525,7 @@ where
         match Box::pin(crate::admission::admit(&ctx, mount, &head, peer, tokens)).await {
             Ok(a) => admitted = Some(a),
             Err(denied) => {
-                let r = denied.answer(&head, &config.settings, cors);
+                let r = denied.answer(&head, &config, cors);
                 reply_with(&mut stream, r, hsts.as_deref(), header_timeout).await;
                 return None;
             }

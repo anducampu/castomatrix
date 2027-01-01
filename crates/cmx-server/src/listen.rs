@@ -195,7 +195,7 @@ where
     }
     // A reload since it logged in, which may be as long ago as the wait.
     if mount.admits(user.as_ref()).is_none() {
-        let r = crate::admission::Denied::Login.answer(&head, settings, false);
+        let r = crate::admission::Denied::Login.answer(&head, &config, false);
         reply(&mut stream, &r).await;
         return None;
     }
@@ -299,7 +299,7 @@ where
         start_ms: on_requested.then_some(start_ms),
         address: peer.address(),
         player: head.header_str("user-agent"),
-        user: user.as_ref().map(|u| u.name()),
+        user: user.as_ref().and_then(|u| u.name()),
         https,
     };
     let guard = ctx.sessions.register(&session, path, &joined);
@@ -342,7 +342,7 @@ where
             return None;
         }
     }
-    let name = user.as_ref().map(|u| u.name());
+    let name = user.as_ref().and_then(|u| u.name());
     tracing::debug!(mount = %path, playing = %playing_mount.path, %peer, user = name, "listener connected");
     Some(Playing {
         stream,
@@ -389,7 +389,7 @@ impl From<End> for Done {
 }
 
 fn log_end<S>(l: &Playing<S>, end: End) {
-    let user = l.user.as_ref().map(|u| u.name());
+    let user = l.user.as_ref().and_then(|u| u.name());
     tracing::debug!(mount = %l.mount.path, peer = %l.peer, user, reason = end.as_str(),
         bytes = l.sent, "listener disconnected");
 }

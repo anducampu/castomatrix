@@ -10,7 +10,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cmx_auth::listener::PrivateKey;
 use cmx_auth::{NewToken, Role, Store, Tokens};
+use cmx_core::config::listener_tokens::Algorithm;
 use cmx_core::config::{Config, ListenAddress};
 use cmx_server::Server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -132,6 +134,23 @@ async fn credentials_never_reach_the_log() {
         }
     }
     access.push(format!("cmxt_00000000_{}", "7".repeat(32)));
+    // Listener tokens: one that works, an old one, and a forged one.
+    let platform = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+    let now = cmx_auth::unix_now();
+    let sign = |pair: &PrivateKey, exp: u64| {
+        let claims = serde_json::json!({"aud": "a", "exp": exp, "sub": "u123", "mounts": "/p"});
+        pair.sign("k1", &claims).unwrap()
+    };
+    let forger = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+    let signed = [
+        sign(&platform, now + 600),
+        sign(&platform, now - 600),
+        sign(&forger, now + 600),
+    ];
+    let listener_tokens = format!(
+        "[[mount]]\npath = \"/p\"\naccess = \"private\"\nauth = [\"token\"]\n[listener_tokens]\naudience = \"a\"\n[[listener_tokens.key]]\nid = \"k1\"\nalgorithm = \"EdDSA\"\npublic_key = \"{}\"\n",
+        platform.public()
+    );
     let cfg = Config::parse(
         &(format!("[server]\nstate_dir = {state:?}\n")
             + r#"
@@ -147,7 +166,7 @@ roles = ["listeners", "api", "sources", "admin"]
 path = "/live"
 source_password_env = "PW"
 metadata_password_env = "META"
-"# + &relays),
+"# + &relays + &listener_tokens),
     )
     .unwrap();
     let server = Server::bind_with_env(cfg, |v| match v {
@@ -261,6 +280,18 @@ metadata_password_env = "META"
         post(format!("Bearer {META_PW}")),
         get(&format!("{updinfo}&pass={SOURCE_PW}"), ""),
     ];
+    for token in &signed {
+        for path in ["/p", "/p/metadata", "/p/metadata.json"] {
+            let local = "Host: localhost\r\n";
+            requests.push(format!("GET {path}?token={token} HTTP/1.1\r\n{local}\r\n"));
+            requests.push(format!(
+                "GET {path} HTTP/1.1\r\n{local}Authorization: Bearer {token}\r\n\r\n"
+            ));
+        }
+        // Not taken here, and over plain HTTP.
+        requests.push(get(&format!("/live/metadata.json?token={token}"), ""));
+        requests.push(get(&format!("/p?token={token}"), ""));
+    }
     // Before the lockout.
     for token in &access {
         requests.insert(0, get(&format!("{updinfo}&pass={token}"), ""));
@@ -294,6 +325,8 @@ metadata_password_env = "META"
         "not_allowed",
         "locked_out",
         "token_used",
+        "wrong_signature",
+        "expired",
     ];
     let read = || {
         let files = std::fs::read_dir(state.join("audit")).unwrap();
@@ -323,6 +356,8 @@ metadata_password_env = "META"
         "bad credentials",
         "locked out",
         "token refused",
+        "listener came with a token",
+        "listener refused: token",
         "the server answered 401",
         "relay redirected",
         "the server redirects too many times",
@@ -353,6 +388,10 @@ metadata_password_env = "META"
         for user in ["source", "admin", "playout"] {
             forms.push(base64(format!("{user}:{token}").as_bytes()));
         }
+    }
+    for token in &signed {
+        // Header, claims and signature.
+        forms.extend(token.split('.').map(str::to_owned));
     }
     let _ = std::fs::remove_dir_all(&state);
     for f in &forms {

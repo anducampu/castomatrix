@@ -168,6 +168,22 @@ cors_origins = []
 # ana = "CMX_LISTEN_ANA"
 # "front desk" = "CMX_LISTEN_DESK"
 
+# A private mount for the listeners of your own website or app, which signs a token for each of them:
+# https://stream.example.com/premium/live?token=... Make the key with: castomatrix keygen listener.pem
+# [listener_tokens]
+# audience = "stream.example.com"  # the "aud" of every token
+# max_ttl = "15m"                  # a token can't be good for longer; who listens already goes on
+# [[listener_tokens.key]]
+# id = "k_04986295"                # the "kid" of its tokens
+# algorithm = "EdDSA"              # or "ES256"
+# public_key = "MCowBQYDK2VwAyEAy0E4v9tWXHokjLUeokzRvLCGdbLH0TpQtGEADuboZjY="
+# mounts = ["/premium/*"]          # the most its tokens can open; default: every mount with "token"
+# [[mount]]
+# path = "/premium/live"
+# source_password_env = "CMX_SOURCE_PREMIUM"
+# access = "private"
+# auth = ["token"]                 # or ["token", "basic"]
+
 # A mount that takes its stream from another server (Icecast, Castomatrix or another ICY server).
 # An encoder that publishes here replaces the relay, and gives the mount back when it leaves.
 # [[mount]]

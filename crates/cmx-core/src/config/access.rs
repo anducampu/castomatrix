@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Access, Config, ConfigError, ListenAddress, MountConfig, Role, Tls, Transport};
+use super::{
+    Access, Config, ConfigError, ListenAddress, ListenerKey, ListenerTokensConfig, MountConfig,
+    Role, Tls, Transport,
+};
 
 /// Most users of one mount.
 pub const MAX_USERS: usize = 1000;
@@ -18,6 +21,18 @@ pub const MAX_USER_NAME: usize = 128;
 pub enum AuthMethod {
     /// User name and password (`[mount.basic]`).
     Basic,
+    /// A token that a platform signed (`[listener_tokens]`).
+    Token,
+}
+
+impl AuthMethod {
+    /// The name in the config.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Token => "token",
+        }
+    }
 }
 
 /// `[mount.basic]`: the users of a private mount.
@@ -59,18 +74,44 @@ impl MountConfig {
         users.map(|(name, var)| (name.as_str(), var.as_str()))
     }
 
-    /// Whether everybody who may listen here may also listen to `other`.
-    fn all_may_hear(&self, other: &Self) -> bool {
-        !other.is_private()
-            || self.is_private()
-                && self
-                    .users()
-                    .all(|(name, var)| other.users().any(|(n, v)| n == name && v == var))
+    /// Whether listeners can log in this way.
+    pub fn takes(&self, method: AuthMethod) -> bool {
+        self.is_private() && self.auth.contains(&method)
     }
 }
 
 impl Config {
+    fn listener_keys(&self) -> &[ListenerKey] {
+        self.listener_tokens.as_ref().map_or(&[], |t| &t.keys)
+    }
+
+    /// Whether everybody who may listen to `m` may also hear `other` when `m` is off air. Of tokens
+    /// only the keys are known here: one that opens `m` opens what the operator plays there, if
+    /// its key may open that at all.
+    fn all_may_hear(&self, m: &MountConfig, other: &MountConfig) -> bool {
+        let users = || {
+            m.users()
+                .all(|(name, var)| other.users().any(|(n, v)| n == name && v == var))
+        };
+        let tokens = || {
+            !m.takes(AuthMethod::Token)
+                || other.takes(AuthMethod::Token)
+                    && self
+                        .listener_keys()
+                        .iter()
+                        .all(|k| !k.may_open(&m.path) || k.may_open(&other.path))
+        };
+        !other.is_private() || m.is_private() && users() && tokens()
+    }
+
     pub(super) fn validate_access(&self) -> Result<(), ConfigError> {
+        if let Some(problem) = self
+            .listener_tokens
+            .as_ref()
+            .and_then(ListenerTokensConfig::problem)
+        {
+            return Err(ConfigError::Invalid(problem));
+        }
         for m in &self.mounts {
             self.access_problem(m).map_or(Ok(()), |problem| {
                 Err(ConfigError::Invalid(format!("{}: {problem}", m.path)))
@@ -90,11 +131,28 @@ impl Config {
         } else {
             if m.auth.is_empty() {
                 return Some(
-                    "access = \"private\" needs a way to log in: auth = [\"basic\"] and [mount.basic.users]"
+                    "access = \"private\" needs a way to log in: auth = [\"basic\"] and [mount.basic.users], or auth = [\"token\"] and [listener_tokens]"
                         .into(),
                 );
             }
-            if m.users().next().is_none() {
+            if m.basic.is_some() && !m.takes(AuthMethod::Basic) {
+                return Some("[mount.basic.users] can't log in without \"basic\" in auth".into());
+            }
+            if m.takes(AuthMethod::Token) {
+                if self.listener_tokens.is_none() {
+                    return Some(
+                        "auth = [\"token\"] needs [listener_tokens] with the public key of who signs them"
+                            .into(),
+                    );
+                }
+                if !self.listener_keys().iter().any(|k| k.may_open(&m.path)) {
+                    return Some(
+                        "it takes tokens, but no [[listener_tokens.key]] may open it (mounts)"
+                            .into(),
+                    );
+                }
+            }
+            if m.takes(AuthMethod::Basic) && m.users().next().is_none() {
                 return Some(
                     "auth = [\"basic\"] needs at least one user in [mount.basic.users]".into(),
                 );
@@ -120,10 +178,10 @@ impl Config {
         let mut at = m;
         // The chain has no loops: checked before.
         while let Some(next) = at.fallback.as_deref().and_then(|f| self.mount(f)) {
-            if !m.all_may_hear(next) {
+            if !self.all_may_hear(m, next) {
                 return Some(if m.is_private() {
                     format!(
-                        "it falls back to {}, which is private and lacks some of its users (the same names with the same secrets are needed)",
+                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first)",
                         next.path
                     )
                 } else {
@@ -157,7 +215,10 @@ mod tests {
     const LISTEN: &str = "[[listen]]\naddress = \"127.0.0.1:0\"\n";
 
     fn parse(mounts: &str) -> Result<Config, String> {
-        Config::parse(&format!("{LISTEN}{mounts}")).map_err(|e| e.to_string())
+        Config::parse(&format!("{LISTEN}{mounts}")).map_err(|e| {
+            let why = std::error::Error::source(&e).map(ToString::to_string);
+            format!("{e}: {}", why.unwrap_or_default())
+        })
     }
 
     fn private(path: &str, more: &str, users: &str) -> String {
@@ -292,5 +353,103 @@ mod tests {
         assert!(!warned("[[listen]]\naddress = \"unix:/run/x.sock\"\n"));
         let tls = "[[tls.certificate]]\ncert = \"/c\"\nkey = \"/k\"\n";
         assert!(!warned(&format!("{tls}{LISTEN}tls = \"on\"\n")));
+    }
+
+    const ED: &str = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+
+    fn key(id: &str, more: &str) -> String {
+        format!(
+            "[[listener_tokens.key]]\nid = \"{id}\"\nalgorithm = \"EdDSA\"\npublic_key = \"{ED}\"\n{more}\n"
+        )
+    }
+
+    fn tokens(keys: &str) -> String {
+        format!("[listener_tokens]\naudience = \"radio.example\"\n{keys}")
+    }
+
+    fn by_token(path: &str, more: &str) -> String {
+        format!("[[mount]]\npath = \"{path}\"\naccess = \"private\"\nauth = [\"token\"]\n{more}\n")
+    }
+
+    #[test]
+    fn a_mount_can_take_tokens() {
+        let keys = key("k1", "") + &key("k2", "mounts = [\"/premium/*\", \"/b\"]");
+        let c = parse(&(tokens(&keys) + &by_token("/a", ""))).unwrap();
+        let t = c.listener_tokens.as_ref().unwrap();
+        assert_eq!(t.max_ttl, super::super::Duration::from_secs(900));
+        assert!(t.keys[1].may_open("/premium/x") && !t.keys[1].may_open("/a"));
+        assert_eq!(Config::parse(&c.to_effective_toml().unwrap()).unwrap(), c);
+        assert!(c.mounts[0].takes(super::AuthMethod::Token));
+        assert!(!c.mounts[0].takes(super::AuthMethod::Basic));
+        // Both ways, and keys that no mount uses yet.
+        let both = private("/a", "", "a = \"A\"").replace("[\"basic\"]", "[\"token\", \"basic\"]");
+        assert!(parse(&(tokens(&keys) + &both)).is_ok());
+        assert!(parse(&(tokens(&keys) + "[[mount]]\npath = \"/a\"\n")).is_ok());
+    }
+
+    #[test]
+    fn what_cannot_work_with_tokens_is_an_error() {
+        let a = by_token("/a", "");
+        let one = key("k1", "");
+        for (text, says) in [
+            (a.clone(), "needs [listener_tokens]"),
+            (tokens("") + &a, "castomatrix keygen"),
+            (tokens(&(key("k1", "") + &one)) + &a, "there twice"),
+            (tokens(&key("k 1", "")) + &a, "an id has"),
+            (tokens(&key("k1", "mounts = []")) + &a, "opens nothing"),
+            (tokens(&key("k1", "mounts = [\"/b\"]")) + &a, "may open it"),
+            (tokens(&key("k1", "mounts = [\"b*\"]")) + &a, "/premium/*"),
+            (tokens(&one).replace("EdDSA", "ES256") + &a, "is for EdDSA"),
+            (
+                tokens(&one).replace("EdDSA", "HS256") + &a,
+                "unknown variant",
+            ),
+            (tokens(&one).replace("radio.example", "") + &a, "audience"),
+            (
+                tokens(&one).replace("[[", "max_ttl = \"8d\"\n[[") + &a,
+                "max_ttl must be",
+            ),
+            (
+                tokens(&one).replace("[[", "max_ttl = \"0s\"\n[[") + &a,
+                "max_ttl must be",
+            ),
+            (
+                tokens(&one) + &a + "[mount.basic.users]\na = \"A\"\n",
+                "without \"basic\"",
+            ),
+            (
+                tokens(&one) + &by_token("/a", "").replace("[\"token\"]", "[\"token\", \"basic\"]"),
+                "at least one user",
+            ),
+        ] {
+            let e = parse(&text).unwrap_err();
+            assert!(e.contains(says), "{text}: {e}");
+        }
+        // The wrong half of the pair.
+        let secret = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+        let e = parse(&(tokens(&one).replace(ED, secret) + &a)).unwrap_err();
+        assert!(e.contains("private key") && !e.contains("MC4C"), "{e}");
+    }
+
+    #[test]
+    fn a_fallback_for_tokens_needs_the_same_keys() {
+        let public = "[[mount]]\npath = \"/open\"\n";
+        let basic = private("/b", "", "a = \"A\"");
+        let keys = tokens(&(key("k1", "") + &key("k2", "mounts = [\"/a\", \"/a2\"]")));
+        for (to, other, ok) in [
+            ("/open", public, true),
+            ("/a2", &by_token("/a2", ""), true),
+            // k2 may not open it.
+            ("/a3", &by_token("/a3", ""), false),
+            // It takes no tokens.
+            ("/b", &basic, false),
+        ] {
+            let a = by_token("/a", &format!("fallback = \"{to}\""));
+            let got = parse(&format!("{keys}{a}{other}"));
+            assert_eq!(got.is_ok(), ok, "{to}: {got:?}");
+        }
+        // Everybody would hear it.
+        let open = "[[mount]]\npath = \"/open\"\nfallback = \"/a\"\n";
+        assert!(parse(&format!("{keys}{open}{}", by_token("/a", ""))).is_err());
     }
 }

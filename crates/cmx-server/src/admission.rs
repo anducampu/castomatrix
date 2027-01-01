@@ -11,14 +11,16 @@
 //!   radio that keeps trying an old password must not lock out, or hold up, the encoder next to it.
 //! - It uses only what this server has in memory, so an edge can decide the same way.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cmx_auth::Permission;
-use cmx_core::config::{MountConfig, MountSettings};
-use cmx_icy::auth::parse_basic;
+use cmx_auth::listener::Grant;
+use cmx_core::config::{AuthMethod, MountConfig};
+use cmx_icy::auth::{BasicCredentials, parse_basic};
 use cmx_icy::request::{Method, RequestHead};
 
 use crate::access::Identity;
@@ -29,26 +31,47 @@ use crate::metrics::AuthKind;
 use crate::mounts::MountRuntime;
 use crate::response;
 
-/// A user of a private mount.
+/// Who a listener of a private mount is.
 #[derive(Debug)]
-pub(crate) struct User {
+pub(crate) enum User {
+    Named(Named),
+    /// Whoever a platform gave a token to.
+    Token(Grant),
+}
+
+impl User {
+    /// The name of a user with a password, or what the platform calls them (`sub`).
+    pub(crate) fn name(&self) -> Option<&str> {
+        match self {
+            Self::Named(u) => Some(&u.name),
+            Self::Token(t) => t.subject(),
+        }
+    }
+}
+
+/// A user with a password.
+#[derive(Debug)]
+pub(crate) struct Named {
     name: Box<str>,
     secret: Arc<Secret>,
 }
 
-impl User {
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-
+impl Named {
     fn is_same(&self, other: &Self) -> bool {
         self.name == other.name && self.secret.is_same(&other.secret)
     }
 }
 
-/// The users of a mount, by name. Those whose secret is not set can't log in, and are left out.
+/// The users of a mount who have a password, by name. Those whose secret is not set can't log in, and are left out.
 #[derive(Debug, Default)]
 pub(crate) struct Users(HashMap<Box<str>, Arc<User>>);
+
+fn named(user: &Arc<User>) -> Option<&Named> {
+    match &**user {
+        User::Named(u) => Some(u),
+        User::Token(_) => None,
+    }
+}
 
 impl Users {
     /// A user of `old` who is still the same stays, and with them what is known about their
@@ -59,15 +82,18 @@ impl Users {
         old: Option<&Self>,
     ) -> Self {
         let user = |(name, var): (&str, &str)| {
-            let new = User {
+            let new = Named {
                 name: name.into(),
                 secret: Arc::new(Secret::load(Some(var), env)?),
             };
             let old = old
                 .and_then(|o| o.0.get(name))
-                .filter(|o| o.is_same(&new))
+                .filter(|o| named(o).is_some_and(|o| o.is_same(&new)))
                 .cloned();
-            Some((name.into(), old.unwrap_or_else(|| Arc::new(new))))
+            Some((
+                name.into(),
+                old.unwrap_or_else(|| Arc::new(User::Named(new))),
+            ))
         };
         Self(m.users().filter_map(user).collect())
     }
@@ -83,9 +109,9 @@ impl Users {
     }
 
     /// The same user here, if there is one with the same secret.
-    pub(crate) fn same(&self, user: &User) -> Option<Arc<User>> {
+    pub(crate) fn same(&self, user: &Named) -> Option<Arc<User>> {
         let here = self.0.get(&user.name)?;
-        here.is_same(user).then(|| Arc::clone(here))
+        named(here)?.is_same(user).then(|| Arc::clone(here))
     }
 }
 
@@ -132,6 +158,39 @@ pub(crate) enum Denied {
     LockedOut(Duration),
 }
 
+/// What a request shows to get in. One thing only: if that is refused, nothing else is tried.
+enum Shown<'a> {
+    /// A listener token.
+    Token(Cow<'a, [u8]>),
+    /// An access token, for the API.
+    Api(&'a [u8]),
+    Login(BasicCredentials),
+}
+
+/// What of a request counts on this mount. Other ways to log in than the mount's are passed over: a
+/// browser sends the login for one mount to all of them.
+fn shown<'a>(head: &'a RequestHead, config: &MountConfig, api_tokens: bool) -> Option<Shown<'a>> {
+    let token = config.takes(AuthMethod::Token);
+    // In the address first: it was made for this request.
+    if token && let Some(query) = head.query.as_deref() {
+        let pairs = cmx_icy::query::parse(query);
+        let sent = pairs.into_iter().find(|(k, _)| k == "token");
+        if let Some((_, sent)) = sent.filter(|(_, v)| !v.is_empty()) {
+            return Some(Shown::Token(Cow::Owned(sent)));
+        }
+    }
+    if let Some(bearer) = crate::api::bearer(head) {
+        return if token && !bearer.starts_with(cmx_auth::PREFIX.as_bytes()) {
+            Some(Shown::Token(Cow::Borrowed(bearer)))
+        } else {
+            api_tokens.then_some(Shown::Api(bearer))
+        };
+    }
+    parse_basic(head.header("authorization")?)
+        .filter(|_| config.takes(AuthMethod::Basic))
+        .map(Shown::Login)
+}
+
 /// Decides about a request for `mount`. `api_tokens`: one that may look at the mounts will do as well
 /// (the history is part of the API).
 pub(crate) async fn admit(
@@ -141,46 +200,26 @@ pub(crate) async fn admit(
     peer: Peer,
     api_tokens: bool,
 ) -> Result<Admitted, Denied> {
-    if !mount.config().is_private() {
+    let config = mount.config();
+    if !config.is_private() {
         return Ok(Admitted { mount, user: None });
     }
     // Every browser starts without a login: that is no guess.
-    let Some(sent) = head.header("authorization") else {
+    let Some(shown) = shown(head, &config, api_tokens) else {
         return Err(Denied::Login);
     };
-    let basic = parse_basic(sent);
-    let bearer = crate::api::bearer(head).filter(|_| api_tokens);
-    if basic.is_none() && bearer.is_none() {
-        return Err(Denied::Login);
-    }
     ctx.listener_lockout
         .check(peer)
         .map_err(Denied::LockedOut)?;
-    if let Some(token) = bearer {
-        return match crate::access::identify(ctx, token) {
-            Identity::Known(t) if t.role_allows(Permission::View) => {
-                Ok(Admitted { mount, user: None })
-            }
-            // Valid, so no guess.
-            Identity::Known(_) => Err(Denied::Login),
-            Identity::Unusable => Err(Denied::Busy),
-            Identity::Refused(why, token) => {
-                let reason = crate::access::reason(why);
-                ctx.audit
-                    .refused(peer, Some(&mount.path), reason, token.as_deref());
-                ctx.listener_lockout.failed(peer);
-                ctx.metrics.auth_failed(AuthKind::Listener);
-                Err(Denied::Login)
-            }
-        };
-    }
-    let Some(sent) = basic else {
-        return Err(Denied::Login);
+    let sent = match shown {
+        Shown::Login(sent) => sent,
+        Shown::Token(token) => return by_token(ctx, mount, &token, peer),
+        Shown::Api(token) => return by_api_token(ctx, mount, token, peer),
     };
     let user = std::str::from_utf8(&sent.user)
         .ok()
         .and_then(|name| mount.user(name));
-    let secret = user.as_ref().map(|u| &u.secret);
+    let secret = user.as_ref().and_then(named).map(|u| &u.secret);
     let login = ctx
         .listener_logins
         .check_listener(&ctx.listener_lockout, peer, secret, &sent.password)
@@ -188,8 +227,8 @@ pub(crate) async fn admit(
     match login {
         // Who, if not somebody here: nobody else has a secret to match.
         Login::Ok if user.is_some() => {
-            if let Some(u) = &user {
-                tracing::debug!(mount = %mount.path, user = %u.name, %peer, "listener logged in");
+            if let Some(name) = user.as_ref().and_then(|u| u.name()) {
+                tracing::debug!(mount = %mount.path, user = %name, %peer, "listener logged in");
             }
             Ok(Admitted { mount, user })
         }
@@ -206,32 +245,87 @@ pub(crate) async fn admit(
     }
 }
 
+/// With a listener token. Quick enough to do here: some 50 µs.
+fn by_token(
+    ctx: &Ctx,
+    mount: Arc<MountRuntime>,
+    token: &[u8],
+    peer: Peer,
+) -> Result<Admitted, Denied> {
+    match mount.grant(token, peer.address(), cmx_auth::unix_now()) {
+        Ok(grant) => {
+            tracing::debug!(
+                mount = %mount.path, key = grant.key().id(), user = grant.subject(), jti = grant.id(),
+                %peer, "listener came with a token"
+            );
+            let user = Some(Arc::new(User::Token(grant)));
+            Ok(Admitted { mount, user })
+        }
+        Err(why) => {
+            tracing::debug!(mount = %mount.path, %peer, reason = %why, "listener refused: token");
+            ctx.audit
+                .refused(peer, Some(&mount.path), why.reason(), None);
+            // An old link is no guess. One player that tries it again and again must not lock out
+            // everybody behind its address.
+            if why.is_guess() {
+                ctx.listener_lockout.failed(peer);
+            }
+            ctx.metrics.auth_failed(AuthKind::Listener);
+            Err(Denied::Login)
+        }
+    }
+}
+
+/// With an access token: for the history, which is part of the API.
+fn by_api_token(
+    ctx: &Ctx,
+    mount: Arc<MountRuntime>,
+    token: &[u8],
+    peer: Peer,
+) -> Result<Admitted, Denied> {
+    match crate::access::identify(ctx, token) {
+        Identity::Known(t) if t.role_allows(Permission::View) => Ok(Admitted { mount, user: None }),
+        // Valid, so no guess.
+        Identity::Known(_) => Err(Denied::Login),
+        Identity::Unusable => Err(Denied::Busy),
+        Identity::Refused(why, token) => {
+            let reason = crate::access::reason(why);
+            ctx.audit
+                .refused(peer, Some(&mount.path), reason, token.as_deref());
+            ctx.listener_lockout.failed(peer);
+            ctx.metrics.auth_failed(AuthKind::Listener);
+            Err(Denied::Login)
+        }
+    }
+}
+
 impl Denied {
     /// The answer. `cors`: it is for a JSON channel, and pages of the mount's `cors_origins` may
     /// see it.
-    pub(crate) fn answer(
-        self,
-        head: &RequestHead,
-        settings: &MountSettings,
-        cors: bool,
-    ) -> Vec<u8> {
+    pub(crate) fn answer(self, head: &RequestHead, config: &MountConfig, cors: bool) -> Vec<u8> {
         let mut answer = match self {
             Self::Busy => crate::logins::busy(head.version),
             Self::LockedOut(left) => crate::lockout::too_many(head.version, left),
-            Self::Login => response::simple(
-                head.version,
-                401,
-                "Unauthorized",
-                &[(
-                    "WWW-Authenticate",
-                    "Basic realm=\"Castomatrix\", charset=\"UTF-8\"",
-                )],
-                "a login is needed\n",
-                false,
-            ),
+            Self::Login => {
+                // Only `Basic` makes a browser ask for a name and a password.
+                let ways = [
+                    (
+                        AuthMethod::Basic,
+                        "Basic realm=\"Castomatrix\", charset=\"UTF-8\"",
+                    ),
+                    (AuthMethod::Token, "Bearer realm=\"Castomatrix\""),
+                ];
+                let ways: Vec<_> = ways
+                    .into_iter()
+                    .filter(|(way, _)| config.takes(*way))
+                    .map(|(_, text)| ("WWW-Authenticate", text))
+                    .collect();
+                let text = "a login is needed\n";
+                response::simple(head.version, 401, "Unauthorized", &ways, text, false)
+            }
         };
         if cors {
-            answer = Cors::of(head, settings).add_to(answer);
+            answer = Cors::of(head, &config.settings).add_to(answer);
         }
         if head.method == Method::Head {
             response::head_of(answer)
@@ -260,23 +354,24 @@ mod tests {
 
     #[test]
     fn a_user_stays_the_same_until_the_secret_changes() {
+        let same = |users: &Users, user| users.same(named(user).unwrap());
         let text = "ana = \"A\"\nbo = \"B\"\nunset = \"U\"";
         let hash = cmx_core::password::hash("anas-password").unwrap();
         let first = users(text, &[("A", &hash), ("B", "bos-password")], None);
         assert_eq!(first.0.len(), 2, "without a secret nobody can log in");
         let (ana, bo) = (&first.0["ana"], &first.0["bo"]);
 
-        let same = users(text, &[("A", &hash), ("B", "bos-password")], Some(&first));
-        assert!(Arc::ptr_eq(&same.0["ana"], ana) && Arc::ptr_eq(&same.0["bo"], bo));
+        let kept = users(text, &[("A", &hash), ("B", "bos-password")], Some(&first));
+        assert!(Arc::ptr_eq(&kept.0["ana"], ana) && Arc::ptr_eq(&kept.0["bo"], bo));
         // Even the same password: with another hash nobody can tell.
         let again = cmx_core::password::hash("anas-password").unwrap();
         let next = users(text, &[("A", &again), ("B", "another-one")], Some(&first));
-        assert!(next.same(ana).is_none() && next.same(bo).is_none());
+        assert!(same(&next, ana).is_none() && same(&next, bo).is_none());
         // The name counts too.
         let swapped = users("ana = \"B\"", &[("B", "bos-password")], None);
-        assert!(swapped.same(ana).is_none() && swapped.same(bo).is_none());
+        assert!(same(&swapped, ana).is_none() && same(&swapped, bo).is_none());
         // On another mount, or after a reload that kept nothing.
         let other = users("bo = \"X\"", &[("X", "bos-password")], None);
-        assert!(other.same(bo).is_some());
+        assert!(same(&other, bo).is_some());
     }
 }

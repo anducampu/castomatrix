@@ -15,12 +15,14 @@
 //! listener holds one watch receiver and wakes only for changes that can concern it.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use cmx_core::config::{Config, MountConfig, Takeover};
+use cmx_auth::listener::{Grant, Keys, Refused};
+use cmx_core::config::{AuthMethod, Config, MountConfig, Takeover};
 use cmx_core::ring::{self, RingHandle, RingLimits, RingStats, RingWriter};
 use cmx_meta::json::{PatchV1, PostError};
 use cmx_meta::{Metadata, Origin};
@@ -43,14 +45,22 @@ struct Passwords {
     metadata: Option<Arc<Secret>>,
     /// Who may listen, if the mount is private.
     users: Users,
+    /// Whose tokens are good here, if the mount takes tokens.
+    tokens: Option<Arc<Keys>>,
 }
 
 impl Passwords {
-    fn load(m: &MountConfig, env: &dyn Fn(&str) -> Option<String>, old: Option<&Self>) -> Self {
+    fn load(
+        m: &MountConfig,
+        env: &dyn Fn(&str) -> Option<String>,
+        keys: &Arc<Keys>,
+        old: Option<&Self>,
+    ) -> Self {
         Self {
             source: Secret::load(m.source_password_env.as_deref(), env).map(Arc::new),
             metadata: Secret::load(m.metadata_password_env.as_deref(), env).map(Arc::new),
             users: Users::load(m, env, old.map(|o| &o.users)),
+            tokens: m.takes(AuthMethod::Token).then(|| Arc::clone(keys)),
         }
     }
 }
@@ -619,7 +629,12 @@ fn ring_limits(m: &MountConfig) -> RingLimits {
 
 impl MountRuntime {
     /// A new, empty mount (startup, or added by a reload).
-    fn new(m: &MountConfig, env: &dyn Fn(&str) -> Option<String>, first_seq: u64) -> Self {
+    fn new(
+        m: &MountConfig,
+        env: &dyn Fn(&str) -> Option<String>,
+        keys: &Arc<Keys>,
+        first_seq: u64,
+    ) -> Self {
         let (writer, ring) = ring::channel(ring_limits(m));
         Self {
             path: m.path.as_str().into(),
@@ -640,7 +655,7 @@ impl MountRuntime {
             released: Notify::new(),
             settled: Notify::new(),
             vacant: Notify::new(),
-            passwords: RwLock::new(Passwords::load(m, env, None)),
+            passwords: RwLock::new(Passwords::load(m, env, keys, None)),
             live: watch::Sender::new(None),
             chain_changed: Arc::new(watch::Sender::new(0)),
             left_chain: AtomicU64::new(0),
@@ -757,6 +772,30 @@ impl MountRuntime {
         passwords.users.get(name)
     }
 
+    /// What a token that a client sent for this mount gives.
+    pub(crate) fn grant(
+        &self,
+        token: &[u8],
+        client: Option<IpAddr>,
+        now: u64,
+    ) -> Result<Grant, Refused> {
+        let passwords = self.passwords.read();
+        let keys = passwords
+            .unwrap_or_else(PoisonError::into_inner)
+            .tokens
+            .clone();
+        // None: a reload since the mount's settings were read.
+        keys.ok_or(Refused::Mount)?
+            .admit(token, &self.path, client, now)
+    }
+
+    /// Listeners and metadata clients who came with a token.
+    pub(crate) fn clients_with_tokens(&self) -> usize {
+        let config = self.config();
+        let named: usize = config.users().map(|(name, _)| self.clients_of(name)).sum();
+        (self.listeners() + self.push_clients()).saturating_sub(named)
+    }
+
     /// Listeners and metadata clients logged in as `name`.
     pub(crate) fn clients_of(&self, name: &str) -> usize {
         let passwords = self.passwords.read();
@@ -772,17 +811,30 @@ impl MountRuntime {
         }
         let passwords = self.passwords.read();
         let passwords = passwords.unwrap_or_else(PoisonError::into_inner);
-        passwords.users.same(user?).map(Some)
+        let user = user?;
+        match &**user {
+            User::Named(named) => passwords.users.same(named).map(Some),
+            User::Token(grant) => passwords
+                .tokens
+                .as_ref()
+                .filter(|keys| keys.still_opens(grant, &self.path))
+                .map(|_| Some(Arc::clone(user))),
+        }
     }
 
     /// Applies reloaded settings (the whole `MountConfig`) and re-reads the passwords. The
     /// ring's buffer and the fallback chains follow in [`Mounts::apply`], which calls this.
-    pub(crate) fn reconfigure(&self, cfg: &MountConfig, env: &dyn Fn(&str) -> Option<String>) {
+    pub(crate) fn reconfigure(
+        &self,
+        cfg: &MountConfig,
+        env: &dyn Fn(&str) -> Option<String>,
+        keys: &Arc<Keys>,
+    ) {
         let mut passwords = self
             .passwords
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        *passwords = Passwords::load(cfg, env, Some(&passwords));
+        *passwords = Passwords::load(cfg, env, keys, Some(&passwords));
         drop(passwords);
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(cfg.clone());
     }
@@ -1463,6 +1515,8 @@ impl MountRuntime {
 #[derive(Debug)]
 pub struct Mounts {
     table: RwLock<Table>,
+    /// Whose tokens are good here: for the mounts that take tokens.
+    keys: RwLock<Arc<Keys>>,
     /// The `seq` a new mount counts from.
     first_seq: fn() -> u64,
 }
@@ -1503,19 +1557,39 @@ pub struct MountStats {
 }
 
 impl Mounts {
-    /// Builds runtime state for every mount, loading source passwords through `env`.
-    /// `first_seq` gives the metadata `seq` each new mount counts from.
+    #[cfg(test)]
     pub(crate) fn new(
         cfg: &Config,
         env: &dyn Fn(&str) -> Option<String>,
         first_seq: fn() -> u64,
     ) -> Self {
+        Self::with_keys(cfg, env, Keys::default(), first_seq)
+    }
+
+    /// Builds runtime state for every mount, loading source passwords through `env`.
+    /// `first_seq` gives the metadata `seq` each new mount counts from.
+    pub(crate) fn with_keys(
+        cfg: &Config,
+        env: &dyn Fn(&str) -> Option<String>,
+        keys: Keys,
+        first_seq: fn() -> u64,
+    ) -> Self {
         let m = Self {
             table: RwLock::new(Table::default()),
+            keys: RwLock::new(Arc::new(keys)),
             first_seq,
         };
         m.apply(cfg, env);
         m
+    }
+
+    pub(crate) fn keys(&self) -> Arc<Keys> {
+        Arc::clone(&self.keys.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// For a reload: [`Self::apply`] gives them to the mounts.
+    pub(crate) fn set_keys(&self, keys: Keys) {
+        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(keys);
     }
 
     fn table(&self) -> std::sync::RwLockReadGuard<'_, Table> {
@@ -1532,16 +1606,17 @@ impl Mounts {
         cfg: &Config,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Vec<Arc<MountRuntime>> {
+        let keys = &self.keys();
         let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
         let mut by_path = HashMap::new();
         for m in &cfg.mounts {
             let rt = match table.by_path.get(&m.path) {
                 Some(rt) => {
-                    rt.reconfigure(m, env);
+                    rt.reconfigure(m, env, keys);
                     rt.ring.set_limits(ring_limits(m));
                     Arc::clone(rt)
                 }
-                None => Arc::new(MountRuntime::new(m, env, (self.first_seq)())),
+                None => Arc::new(MountRuntime::new(m, env, keys, (self.first_seq)())),
             };
             by_path.insert(m.path.clone(), rt);
         }

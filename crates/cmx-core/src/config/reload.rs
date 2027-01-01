@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use toml::Value;
 
-use super::{Config, ConfigError};
+use super::{AuthMethod, Config, ConfigError};
 
 /// One changed setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +110,85 @@ fn listener_changes(old: &super::MountConfig, new: &super::MountConfig) -> Vec<C
     names.into_iter().filter_map(change).collect()
 }
 
+/// Who may sign tokens, and for what. A key that stays keeps its listeners.
+fn token_changes(old: &Config, new: &Config) -> Vec<Change> {
+    let (a, b) = (&old.listener_tokens, &new.listener_tokens);
+    let mut changes = Vec::new();
+    let mut changed = |what: String, detail: String, drops| {
+        changes.push(Change {
+            what,
+            detail,
+            applied: true,
+            drops,
+        });
+    };
+    if let (Some(a), Some(b)) = (a, b) {
+        for (name, o, n) in [
+            ("audience", &a.audience, &b.audience),
+            ("max_ttl", &a.max_ttl.to_string(), &b.max_ttl.to_string()),
+        ] {
+            if o != n {
+                changed(
+                    format!("listener_tokens.{name}"),
+                    format!("{o:?} → {n:?} (new connections)"),
+                    false,
+                );
+            }
+        }
+    }
+    let keys = |t: &Option<super::ListenerTokensConfig>| -> BTreeMap<String, super::ListenerKey> {
+        let keys = t.iter().flat_map(|t| &t.keys);
+        keys.map(|k| (k.id.clone(), k.clone())).collect()
+    };
+    let (a, b) = (keys(a), keys(b));
+    let ids: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    for id in ids {
+        let (detail, drops) = match (a.get(id), b.get(id)) {
+            (None, _) => ("added", false),
+            (Some(_), None) => ("removed: its listeners are disconnected", true),
+            (Some(o), Some(n)) if o.public_key != n.public_key => {
+                ("is another key: its listeners are disconnected", true)
+            }
+            (Some(o), Some(n)) if o.mounts == n.mounts => continue,
+            (Some(o), Some(n)) if n.covers(o) => ("may open more mounts", false),
+            _ => (
+                "may open other mounts: its listeners elsewhere are disconnected",
+                true,
+            ),
+        };
+        changed(
+            format!("listener_tokens.key {id}"),
+            detail.to_owned(),
+            drops,
+        );
+    }
+    changes
+}
+
+/// Ways to log in to a mount that stays private.
+fn auth_change(old: &super::MountConfig, new: &super::MountConfig) -> Option<Change> {
+    if old.auth == new.auth || !old.is_private() || !new.is_private() {
+        return None;
+    }
+    let names = |m: &super::MountConfig| {
+        let names: Vec<&str> = m.auth.iter().map(|a| a.as_str()).collect();
+        names.join(", ")
+    };
+    // Users with a password are reported one by one.
+    let drops = old.takes(AuthMethod::Token) && !new.takes(AuthMethod::Token);
+    let more = if drops {
+        " (those with a token are disconnected)"
+    } else {
+        ""
+    };
+    Some(Change {
+        what: format!("mount {}: auth", new.path),
+        detail: format!("{} → {}{more}", names(old), names(new)),
+        applied: true,
+        drops,
+    })
+}
+
 /// Plans switching from `old` to `new` (both valid).
 pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
     let (a, b) = (table(old)?, table(new)?);
@@ -147,6 +226,8 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
             drops: false,
         });
     }
+
+    changes.extend(token_changes(old, new));
 
     // Listeners by address: added, removed, or changed in place.
     let by_address = |c: &Config| -> BTreeMap<String, Value> {
@@ -228,6 +309,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
                 drops: false,
             });
         }
+        changes.extend(auth_change(m, n));
         changes.extend(listener_changes(m, n));
         let (mv, nv) = (without_relay(m), without_relay(n));
         let mut d = Vec::new();
@@ -412,5 +494,52 @@ path = "/auto"
         assert_eq!(whats(&p), [("mount /auto".to_owned(), true)]);
         assert!(p.changes[0].drops);
         assert_eq!(p.config.mounts.len(), 1);
+    }
+
+    #[test]
+    fn keys_for_listener_tokens() {
+        const ED: &str = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+        const OTHER: &str = "MCowBQYDK2VwAyEAy0E4v9tWXHokjLUeokzRvLCGdbLH0TpQtGEADuboZjY=";
+        let key = |id: &str, key: &str, more: &str| {
+            format!(
+                "[[listener_tokens.key]]\nid = \"{id}\"\nalgorithm = \"EdDSA\"\npublic_key = \"{key}\"\n{more}\n"
+            )
+        };
+        let with = |audience: &str, keys: &str, auth: &str| {
+            cfg(&format!(
+                "{BASE}[[mount]]\npath = \"/p\"\naccess = \"private\"\nauth = [{auth}]\n[mount.basic.users]\na = \"A\"\n[listener_tokens]\naudience = \"{audience}\"\n{keys}"
+            ))
+        };
+        let both = "\"token\", \"basic\"";
+        let one = |more: &str| with("x", &key("k1", ED, more), both);
+        let old = one("mounts = [\"/p\", \"/q/*\"]");
+        let what = |new: &Config| {
+            let p = plan(&old, new).unwrap();
+            let changes = p.changes.iter().map(|c| (c.what.clone(), c.drops));
+            changes.collect::<Vec<_>>()
+        };
+        let k1 = |drops| vec![("listener_tokens.key k1".to_owned(), drops)];
+        assert_eq!(what(&old), []);
+        assert_eq!(what(&one("")), k1(false), "no limit any more");
+        assert_eq!(what(&one("mounts = [\"/*\"]")), k1(false));
+        assert_eq!(what(&one("mounts = [\"/p\", \"/q/a\"]")), k1(true));
+        let other = with("x", &key("k1", OTHER, "mounts = [\"/p\", \"/q/*\"]"), both);
+        assert_eq!(what(&other), k1(true));
+        let renamed = with("x", &key("k2", ED, ""), both);
+        let k2 = ("listener_tokens.key k2".to_owned(), false);
+        assert_eq!(what(&renamed), [k1(true)[0].clone(), k2]);
+        let more = "mounts = [\"/p\", \"/q/*\"]";
+        let audience = with("y", &key("k1", ED, more), both);
+        assert_eq!(
+            what(&audience),
+            [("listener_tokens.audience".to_owned(), false)]
+        );
+        let basic = with("x", &key("k1", ED, more), "\"basic\"");
+        assert_eq!(what(&basic), [("mount /p: auth".to_owned(), true)]);
+        // And back.
+        let p = plan(&basic, &old).unwrap();
+        assert_eq!(p.changes.len(), 1);
+        assert_eq!(p.changes[0].detail, "basic → token, basic");
+        assert!(!p.changes[0].drops);
     }
 }

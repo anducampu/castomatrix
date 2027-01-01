@@ -51,6 +51,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cmx_audit::{Event, Kind, Record, Who};
+use cmx_auth::listener::Keys;
 use cmx_core::config::{Config, ListenAddress, ListenConfig, SecretsFile};
 use cmx_icy::request::HeadLimits;
 use thiserror::Error;
@@ -93,6 +94,8 @@ pub enum ServerError {
     DenyList(#[source] cmx_core::config::ConfigError),
     #[error("cannot load the passwords")]
     Secrets(#[source] cmx_core::config::ConfigError),
+    #[error(transparent)]
+    ListenerKeys(#[from] cmx_auth::listener::DamagedKey),
     #[error("cannot use the TLS certificates")]
     Certificates(#[from] tls::cert::CertError),
     #[error("cannot set up TLS")]
@@ -253,6 +256,7 @@ impl Server {
         let denied = cfg.denied().map_err(ServerError::DenyList)?;
         let env: Env = Arc::new(env);
         let secrets = cfg.secrets_file(&*env).map_err(ServerError::Secrets)?;
+        let keys = Keys::load(cfg.listener_tokens.as_ref(), None)?;
         let tls = tls::Tls::new()?;
         if cfg.uses_tls() {
             let read = tls::cert::Certificates::default().reread(&cfg.tls)?;
@@ -283,7 +287,12 @@ impl Server {
         tracing::info!(count, "listener threads started");
         warn_on_fd_limit(cfg.limits.max_connections);
         let connections = Arc::new(Semaphore::new(cfg.limits.max_connections));
-        let mounts = Arc::new(Mounts::new(&cfg, &lookup(&secrets, &*env), first_seq));
+        let mounts = Arc::new(Mounts::with_keys(
+            &cfg,
+            &lookup(&secrets, &*env),
+            keys,
+            first_seq,
+        ));
         let admin_password = logins::Secret::load(
             cfg.server.admin_password_env.as_deref(),
             &lookup(&secrets, &*env),
@@ -668,12 +677,18 @@ fn logged_out(what: &str, old: &Config, ctx: &Ctx) -> Option<usize> {
     if let Some(name) = what.strip_prefix("secret ") {
         return Some(users_of(name, old).into_iter().map(clients).sum());
     }
+    if let Some(id) = what.strip_prefix("listener_tokens.key ") {
+        return Some(ctx.mounts.keys().clients(id));
+    }
     old.mounts.iter().find_map(|m| {
         let setting = what.strip_prefix("mount ")?.strip_prefix(&*m.path)?;
         let setting = setting.strip_prefix(": ")?;
         if setting == "access" {
             let m = ctx.mounts.get(&m.path)?;
             return Some(m.listeners() + m.push_clients());
+        }
+        if setting == "auth" {
+            return Some(ctx.mounts.get(&m.path)?.clients_with_tokens());
         }
         let user = m
             .users()
@@ -737,6 +752,8 @@ async fn apply_reload(
     } else {
         None
     };
+    let keys = Keys::load(cfg.listener_tokens.as_ref(), Some(&ctx.mounts.keys()))
+        .map_err(|e| e.to_string())?;
     // The plan, before anything changes (spec: a change that would drop something is
     // reported before it applies).
     let mut somebody = false;
@@ -813,6 +830,7 @@ async fn apply_reload(
         );
     } else {
         *secrets = new_secrets;
+        ctx.mounts.set_keys(keys);
         apply_settings(ctx, &lookup(secrets, &**env), connections, conn_max, &cfg);
     }
 

@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use cmx_auth::listener::PrivateKey;
+use cmx_core::config::listener_tokens::Algorithm;
 use cmx_core::config::reload::Change;
 use cmx_core::config::{Config, ListenAddress};
 use cmx_core::password::hash;
@@ -613,4 +615,303 @@ async fn a_relay_logs_in_to_a_private_mount() {
     let mut audio = [0; 417];
     a.stream.read_exact(&mut audio).await.unwrap();
     assert!(!live(&stranger));
+}
+
+/// A platform with a key, and a server that knows it.
+struct Platform {
+    pair: PrivateKey,
+}
+
+impl Platform {
+    fn new() -> Self {
+        let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        Self { pair }
+    }
+
+    fn key(&self, more: &str) -> String {
+        format!(
+            "[[listener_tokens.key]]\nid = \"k1\"\nalgorithm = \"EdDSA\"\npublic_key = \"{}\"\n{more}\n",
+            self.pair.public()
+        )
+    }
+
+    /// `/t` takes tokens; `/both` also ana's password.
+    fn config(&self) -> String {
+        let mount = |path: &str, auth: &str| {
+            format!(
+                "[[mount]]\npath = \"{path}\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [{auth}]\ncors_origins = [\"https://a.test\"]\n"
+            )
+        };
+        format!(
+            "{}{}[mount.basic.users]\nana = \"ANA\"\n[[mount]]\npath = \"/open\"\nsource_password_env = \"PW\"\n[listener_tokens]\naudience = \"radio.test\"\n{}",
+            mount("/t", "\"token\""),
+            mount("/both", "\"token\", \"basic\""),
+            self.key("")
+        )
+    }
+
+    fn sign(&self, change: impl FnOnce(&mut serde_json::Value)) -> String {
+        let mut claims = serde_json::json!({
+            "aud": "radio.test", "exp": cmx_auth::unix_now() + 600, "sub": "u123", "jti": "t-1",
+            "mounts": ["/t", "/both"],
+        });
+        change(&mut claims);
+        self.pair.sign("k1", &claims).unwrap()
+    }
+
+    fn good(&self) -> String {
+        self.sign(|_| {})
+    }
+
+    /// Signed by the platform, and not good for `/t` now.
+    fn refused(&self) -> Vec<String> {
+        let now = cmx_auth::unix_now();
+        vec![
+            self.sign(|c| c["exp"] = (now - 3600).into()),
+            self.sign(|c| c["exp"] = (now + 86_400).into()),
+            self.sign(|c| c["nbf"] = (now + 300).into()),
+            self.sign(|c| c["aud"] = "other.test".into()),
+            self.sign(|c| c["mounts"] = "/both".into()),
+            self.sign(|c| c["ip"] = "203.0.113.99".into()),
+            self.sign(|c| c["max_streams"] = 1.into()),
+        ]
+    }
+
+    /// Made by somebody else.
+    fn forged(&self) -> Vec<String> {
+        let good = self.good();
+        let (rest, _) = good.rsplit_once('.').unwrap();
+        vec![
+            Self::new().good(),
+            format!("{rest}."),
+            format!("{good}x"),
+            "x".into(),
+            "..".into(),
+        ]
+    }
+}
+
+fn bearer(token: &str) -> String {
+    format!("Authorization: Bearer {token}\r\n")
+}
+
+#[tokio::test]
+async fn a_token_opens_every_channel_of_its_mount() {
+    let platform = Platform::new();
+    let srv = start("token", "auth_max_failures = 0", &platform.config()).await;
+    srv.source("/t").await;
+    let good = platform.good();
+    for path in channels("/t") {
+        for (path, header) in [
+            (format!("{path}?token={good}"), String::new()),
+            // Other parameters stay what they are.
+            (
+                format!("{path}?session=abcdefgh&token={good}"),
+                String::new(),
+            ),
+            (path.clone(), bearer(&good)),
+            // The address counts, not what the browser sends everywhere.
+            (format!("{path}?token={good}"), WRONG.to_owned()),
+        ] {
+            let a = srv.get(1, &path, &header).await;
+            assert_eq!(a.status(), 200, "{path} {header}: {}", a.head);
+            assert!(a.head.contains("no-store"), "{}", a.head);
+        }
+    }
+    let mut a = srv.get(1, &format!("/t?token={good}"), "").await;
+    let mut audio = [0; 417];
+    a.stream.read_exact(&mut audio).await.unwrap();
+    assert_eq!(audio[..2], [0xFF, 0xFB]);
+    let list = "GET /api/v1/mounts/t/listeners HTTP/1.1\r\nHost: localhost\r\n";
+    assert_eq!(
+        srv.send("127.0.0.1", &format!("{list}\r\n")).await.status(),
+        401
+    );
+
+    // The refusals: always the same, whoever signed it.
+    for path in channels("/t") {
+        let mut answers = std::collections::BTreeSet::new();
+        let none = srv.get(1, &path, "").await;
+        assert_eq!(none.status(), 401);
+        assert!(
+            none.head
+                .contains("\r\nWWW-Authenticate: Bearer realm=\"Castomatrix\"\r\n")
+        );
+        assert!(!none.head.contains("Basic"), "no login window");
+        answers.insert((same(&none.head), none.body().await));
+        for token in platform.refused().iter().chain(&platform.forged()) {
+            for (path, header) in [
+                (format!("{path}?token={token}"), String::new()),
+                (path.clone(), bearer(token)),
+                // The first thing that is shown counts.
+                (format!("{path}?token={token}"), bearer(&good)),
+            ] {
+                let a = srv.get(1, &path, &header).await;
+                assert_eq!(a.status(), 401, "{path} {header}");
+                answers.insert((same(&a.head), a.body().await));
+            }
+        }
+        for login in [ANA, SOURCE, "Authorization: Bearer cmxt_x\r\n"] {
+            let a = srv.get(1, &path, login).await;
+            answers.insert((same(&a.head), a.body().await));
+        }
+        assert_eq!(answers.len(), 1, "{path}: {answers:?}");
+    }
+    // Not where no token is taken, and both ways where both are.
+    assert_eq!(srv.get(1, "/open/metadata", "").await.status(), 200);
+    for (path, login) in [
+        (format!("/both/metadata?token={good}"), ""),
+        ("/both/metadata".to_owned(), ANA),
+    ] {
+        assert_eq!(srv.get(1, &path, login).await.status(), 200, "{path}");
+    }
+    let both = srv.get(1, "/both", "").await;
+    assert!(
+        both.head.contains(": Basic realm") && both.head.contains(": Bearer realm"),
+        "{}",
+        both.head
+    );
+}
+
+#[tokio::test]
+async fn an_old_link_locks_nobody_out() {
+    let platform = Platform::new();
+    let srv = start("old-link", "auth_max_failures = 3", &platform.config()).await;
+    srv.title("/t");
+    let good = format!("/t/metadata.json?token={}", platform.good());
+    for token in platform.refused().iter().cycle().take(20) {
+        let a = srv
+            .get(7, &format!("/t/metadata.json?token={token}"), "")
+            .await;
+        assert_eq!(a.status(), 401);
+    }
+    assert_eq!(srv.get(7, &good, "").await.status(), 200);
+    for token in &platform.forged()[..3] {
+        let a = srv.get(7, "/t/metadata.json", &bearer(token)).await;
+        assert_eq!(a.status(), 401);
+    }
+    assert_eq!(srv.get(7, &good, "").await.status(), 429);
+    assert_eq!(srv.get(8, &good, "").await.status(), 200);
+    assert_eq!(srv.ask(7, "PUT", "/t", SOURCE).await.status(), 200);
+    // Over plain HTTP it isn't even looked at.
+    let ask = format!("GET {good} HTTP/1.1\r\nHost: radio.test\r\n\r\n");
+    assert_eq!(srv.send("127.0.0.1", &ask).await.status(), 403);
+}
+
+#[tokio::test]
+async fn a_reload_ends_those_whose_key_is_gone() {
+    let platform = Platform::new();
+    let srv = start("keys", "", &platform.config()).await;
+    for mount in ["/t", "/both"] {
+        srv.source(mount).await;
+    }
+    let good = platform.good();
+    let t = format!("/t?token={good}");
+    let both = format!("/both/metadata?token={good}");
+    let drops = |changes: &[Change]| {
+        let drops = changes.iter().filter(|c| c.drops);
+        drops
+            .map(|c| format!("{} {}", c.what, c.detail))
+            .collect::<Vec<_>>()
+    };
+    let mut on_t = srv.get(1, &t, "").await;
+    let mut on_both = srv.get(1, &both, "").await;
+    let mut ana = srv.get(1, "/both", ANA).await;
+    for a in [&on_t, &on_both, &ana] {
+        assert_eq!(a.status(), 200);
+    }
+
+    // A second key, and less time: nobody has to go.
+    let second = Platform::new().key("").replace("k1", "k2");
+    let more = srv
+        .config
+        .replace("\"radio.test\"\n", "\"radio.test\"\nmax_ttl = \"1m\"\n")
+        + &second;
+    assert_eq!(drops(&srv.reload(&more).await), [""; 0]);
+    assert!(!on_t.ends().await && !on_both.ends().await);
+    assert_eq!(srv.get(1, &t, "").await.status(), 401, "too long now");
+
+    // Only for /both.
+    let less = srv
+        .config
+        .replace(&platform.key(""), &platform.key("mounts = [\"/both\"]"))
+        .replace("path = \"/t\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"token\"]",
+                 "path = \"/t\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"token\", \"basic\"]\nbasic = { users = { ana = \"ANA\" } }");
+    let less = less.replace("mounts = [\"/both\"]", "mounts = [\"/both\", \"/t/none\"]") + &second;
+    let changes = srv.reload(&less).await;
+    let gone = drops(&changes);
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert!(
+        gone[0].starts_with("listener_tokens.key k1") && gone[0].ends_with("(2 connected)"),
+        "{gone:?}"
+    );
+    assert!(on_t.ends().await);
+    assert!(!on_both.ends().await);
+
+    // No tokens on /both any more: ana stays.
+    let none = less.replacen(
+        "path = \"/both\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"token\", \"basic\"]",
+        "path = \"/both\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"basic\"]",
+        1,
+    );
+    let gone = drops(&srv.reload(&none).await);
+    assert_eq!(
+        gone,
+        [
+            "mount /both: auth token, basic → basic (those with a token are disconnected) (1 connected)"
+        ]
+    );
+    assert!(on_both.ends().await);
+    assert!(!ana.ends().await);
+
+    // The first key again, and then it goes.
+    srv.reload(&srv.config).await;
+    let mut on_t = srv.get(1, &t, "").await;
+    assert_eq!(on_t.status(), 200);
+    let other = srv.config.replace(&platform.key(""), &second);
+    let gone = drops(&srv.reload(&other).await);
+    assert_eq!(
+        gone,
+        ["listener_tokens.key k1 removed: its listeners are disconnected (1 connected)"]
+    );
+    assert!(on_t.ends().await);
+    assert_eq!(srv.get(1, &t, "").await.status(), 401);
+}
+
+#[tokio::test]
+async fn a_token_goes_where_it_is_for() {
+    let platform = Platform::new();
+    let config = platform.config().replacen(
+        "auth = [\"token\"]",
+        "auth = [\"token\"]\nfallback = \"/both\"",
+        1,
+    );
+    let srv = start("token-move", "", &config).await;
+    srv.source("/both").await;
+    // What /t plays while nobody is on air there.
+    let only_t = platform.sign(|c| c["mounts"] = "/t".into());
+    let mut a = srv.get(1, &format!("/t?token={only_t}"), "").await;
+    assert_eq!(a.status(), 200);
+    let mut audio = [0; 417];
+    a.stream.read_exact(&mut audio).await.unwrap();
+    let asked = srv.get(1, &format!("/both?token={only_t}"), "").await;
+    assert_eq!(asked.status(), 401);
+
+    // An operator moves the one whose token names the other mount too.
+    let _both = srv
+        .get(2, &format!("/t?token={}", platform.good()), "")
+        .await;
+    let request = format!(
+        "GET /admin/moveclients?mount=/t&destination=/both HTTP/1.1\r\nHost: localhost\r\n{ADMIN}\r\n"
+    );
+    assert_eq!(srv.send("127.0.0.1", &request).await.status(), 200);
+    let now = || ["/t", "/both"].map(|m| srv.mounts.stats(m).unwrap().listeners);
+    for _ in 0..30 {
+        if now() == [1, 1] {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(now(), [1, 1]);
 }
