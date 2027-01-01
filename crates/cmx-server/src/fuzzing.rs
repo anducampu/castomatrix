@@ -31,3 +31,11 @@ pub fn client(peer: SocketAddr, nets: &[Cidr], cloudflare: &[Cidr], head: &Reque
         _ => peer.ip(),
     }
 }
+
+/// Whether an answer of a mount's callback lets somebody in.
+pub fn callback_allows(status: u16, body: &[u8]) -> bool {
+    matches!(
+        crate::callback::read_answer(status, body),
+        Ok(crate::callback::Verdict::Yes(..))
+    )
+}

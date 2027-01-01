@@ -180,6 +180,7 @@
         "wrong_address",
         "unknown_listen_key",
         "expired_listen_key",
+        "refused_by_callback",
         "mount_in_use",
         "closed",
         "idle",

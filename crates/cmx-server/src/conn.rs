@@ -9,6 +9,7 @@ use cmx_icy::request::{HeadError, HeadLimits, Method, RequestHead, Version, pars
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{timeout, timeout_at};
 
+use crate::callback::Channel;
 use crate::gate::{Refused, Slot};
 use crate::metrics::Handshake;
 use crate::mounts::Mounts;
@@ -35,6 +36,8 @@ pub(crate) struct Ctx {
     /// The same two for the listeners of private mounts ([`crate::admission`]).
     pub(crate) listener_logins: crate::logins::Logins,
     pub(crate) listener_lockout: crate::lockout::Lockout,
+    /// The backends that decide about listeners of some private mounts.
+    pub(crate) callbacks: crate::callback::Callbacks,
     /// When the server started (`server_start` in status JSON).
     pub(crate) started: std::time::SystemTime,
     /// Server-wide counters for `/metrics`.
@@ -491,10 +494,12 @@ where
     let routed = route(head.method, &head.path, &ctx.cfg(), &listen);
     // A mount can be for HTTPS or plain HTTP only, or send clients from one to the other.
     let channel = match &routed {
-        Ok(Route::Listen { mount }) => ctx.mounts.get(mount).map(|m| (m, false)),
-        Ok(Route::MountMetadata { mount, .. }) => ctx.mounts.get(mount).map(|m| (m, true)),
+        Ok(Route::Listen { mount }) => ctx.mounts.get(mount).map(|m| (m, Channel::Audio)),
+        Ok(Route::MountMetadata { mount, .. }) => {
+            ctx.mounts.get(mount).map(|m| (m, Channel::Metadata))
+        }
         Ok(Route::Api { path }) if matches!(head.method, Method::Get | Method::Head) => {
-            crate::api::history_mount(path, &ctx).map(|m| (m, true))
+            crate::api::history_mount(path, &ctx).map(|m| (m, Channel::History))
         }
         _ => None,
     };
@@ -502,7 +507,8 @@ where
     let direct = (named.is_none() && !trust.trusts_peer(proxy_peer)).then_some(proxy_peer);
     let private = crate::api::is_private(https, direct, &head);
     let mut admitted = None;
-    if let Some((mount, cors)) = channel {
+    if let Some((mount, channel)) = channel {
+        let cors = channel != Channel::Audio;
         let way = crate::transport::Way {
             cfg: &ctx.cfg(),
             listen: &listen,
@@ -520,10 +526,9 @@ where
             return None;
         }
         let config = mount.config();
-        let tokens = matches!(routed, Ok(Route::Api { .. }));
         // Boxed: in place it would make every connection's future bigger.
         match Box::pin(crate::admission::admit(
-            &ctx, mount, &head, peer, tokens, private,
+            &ctx, mount, &head, peer, channel, private,
         ))
         .await
         {

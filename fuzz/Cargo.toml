@@ -162,6 +162,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "callback_answer"
+path = "fuzz_targets/callback_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "listen_key"
 path = "fuzz_targets/listen_key.rs"
 test = false

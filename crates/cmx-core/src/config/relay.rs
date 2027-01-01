@@ -151,7 +151,7 @@ pub enum UrlError {
     #[error("the URL must start with http:// or https://")]
     Scheme,
     #[error(
-        "the URL must not contain a user or password; use username and password_env in [mount.relay]"
+        "the URL must not contain a user or password; use username and password_env in [mount.relay], or secret_env in [mount.callback]"
     )]
     Login,
     #[error("the URL has no valid host name or port")]
@@ -336,7 +336,11 @@ impl Config {
             let what = "tls.acme.dns secret".to_owned();
             (what, "it is needed itself to change the zone", var)
         });
-        for (what, why, var) in relays.chain(dns) {
+        let callbacks = self.callback_secrets().map(|(path, var)| {
+            let what = format!("mount {path} callback secret");
+            (what, "the backend has to get it as it is", var)
+        });
+        for (what, why, var) in relays.chain(dns).chain(callbacks) {
             let problem = if in_file(var) {
                 "is in server.secrets_file, which holds hashes; set it as an environment variable"
             } else if env(var).is_some_and(|v| v.starts_with(PREFIX)) {
@@ -364,6 +368,7 @@ impl Config {
                 var: var.to_owned(),
             });
         }
+        self.callback_warnings(env, out);
         for (path, relay, var) in self.relay_logins() {
             if env(var).is_none_or(|v| v.is_empty()) {
                 out.push(Warning::RelayPasswordUnset {
@@ -379,11 +384,15 @@ impl Config {
         }
     }
 
-    /// The config as it may be printed: without the queries of relay URLs, which can hold a token.
+    /// The config as it may be printed: without the queries of relay and callback URLs, which can
+    /// hold a token.
     pub fn to_printable_toml(&self) -> Result<String, toml::ser::Error> {
         let mut shown = self.clone();
         for r in shown.mounts.iter_mut().filter_map(|m| m.relay.as_mut()) {
             r.url = r.url.without_secrets();
+        }
+        for c in shown.mounts.iter_mut().filter_map(|m| m.callback.as_mut()) {
+            c.url = c.url.without_secrets();
         }
         shown.to_effective_toml()
     }

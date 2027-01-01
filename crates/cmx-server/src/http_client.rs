@@ -4,20 +4,21 @@
 //! Connects, checks certificates against the system's authorities, and reads answers of a limited
 //! size. Redirects are left to the caller.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use cmx_core::config::RelayUrl;
-use cmx_icy::chunked::ChunkedDecoder;
+use cmx_core::config::net::is_public;
+use cmx_icy::chunked::{ChunkedDecoder, Progress};
 use cmx_icy::request::HeadLimits;
 use cmx_icy::response::{BodyFraming, ResponseError, ResponseHead, parse_head};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_rustls::TlsConnector;
 
 use crate::session::write;
@@ -58,6 +59,8 @@ pub(crate) enum Reach {
     Anywhere,
     /// Only to the internet: a server there sent us on.
     Public,
+    /// Only this machine and private networks: what is sent is for nobody else's eyes.
+    Private,
 }
 
 impl Reach {
@@ -65,6 +68,7 @@ impl Reach {
         match self {
             Self::Anywhere => true,
             Self::Public => is_public(address),
+            Self::Private => !is_public(address),
         }
     }
 
@@ -72,6 +76,9 @@ impl Reach {
         match self {
             Self::Anywhere => "no usable address",
             Self::Public => "the server redirects to an address in a private network",
+            Self::Private => {
+                "http:// leads to an address on the internet, where passwords must not go unencrypted; use https://"
+            }
         }
     }
 }
@@ -125,36 +132,6 @@ impl Authorities {
 /// A connection, encrypted or not.
 pub(crate) trait Connection: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Connection for T {}
-
-/// True for an address on the internet, not in a private network or on this machine.
-pub(crate) fn is_public(address: IpAddr) -> bool {
-    let v4 = |a: Ipv4Addr| {
-        let [first, second, third, _] = a.octets();
-        !(a.is_private()
-            || a.is_loopback()
-            || a.is_link_local()
-            || a.is_multicast()
-            || first == 0
-            || first >= 240
-            || (first == 100 && second & 0xC0 == 64) // carrier-grade NAT
-            || (first == 192 && second == 0 && third == 0)
-            || (first == 198 && second & 0xFE == 18))
-    };
-    let embedded = |high: u16, low: u16| {
-        let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
-        v4(Ipv4Addr::new(a, b, c, d))
-    };
-    match address {
-        IpAddr::V4(a) => v4(a),
-        IpAddr::V6(a) => match a.segments() {
-            // An IPv4 address inside: mapped or compatible, NAT64, 6to4.
-            [0, 0, 0, 0, 0, 0 | 0xFFFF, h, l] if a != Ipv6Addr::LOCALHOST => embedded(h, l),
-            [0x64, 0xFF9B, 0, 0, 0, 0, h, l] | [0x2002, h, l, ..] => embedded(h, l),
-            // Only this block is in use on the internet.
-            [first, ..] => first & 0xE000 == 0x2000,
-        },
-    }
-}
 
 /// Connects to `url`, if its address is one that `reach` allows. Returns the address too.
 pub(crate) async fn open(
@@ -210,14 +187,15 @@ pub(crate) async fn open(
     }
 }
 
-/// The head of a request; `more`: whole lines.
-pub(crate) fn head(method: &str, url: &RelayUrl, more: &str) -> String {
+/// The head of a request; `more`: whole lines. `keep`: another request may follow.
+pub(crate) fn head(method: &str, url: &RelayUrl, more: &str, keep: bool) -> String {
     format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Castomatrix/{}\r\nAccept: */*\r\n\
-         {more}Connection: close\r\n\r\n",
+         {more}Connection: {}\r\n\r\n",
         url.target(),
         url.authority(),
         env!("CARGO_PKG_VERSION"),
+        if keep { "keep-alive" } else { "close" },
     )
 }
 
@@ -243,32 +221,38 @@ pub(crate) async fn fetch(
             body.len()
         );
     }
-    let request = head(method, url, &more) + body.unwrap_or_default();
+    let request = head(method, url, &more, false) + body.unwrap_or_default();
     if !write(&mut stream, request.as_bytes()).await {
         return Err(Failure::NoAnswer);
     }
     let (mut stream, head, got) = answer(stream).await?;
     let read = read_body(&mut stream, head.body, got, MAX_ANSWER);
-    let body = timeout(FETCH_TIMEOUT, read)
+    let (body, _) = timeout(FETCH_TIMEOUT, read)
         .await
         .map_err(|_| Failure::Timeout)??;
     Ok((head.status, body.to_vec()))
 }
 
-/// The body of an answer, of at most `most` bytes, of which `got` came with the head.
+/// The body of an answer, of at most `most` bytes, of which `got` came with the head. Also whether the
+/// server sent just this, so that the connection can take another request.
 async fn read_body(
     stream: &mut dyn Connection,
     framing: BodyFraming,
     mut got: BytesMut,
     most: usize,
-) -> Result<BytesMut, Failure> {
+) -> Result<(BytesMut, bool), Failure> {
     let mut decoder = ChunkedDecoder::new();
     let mut out = BytesMut::new();
     loop {
         match framing {
             BodyFraming::Chunked => {
-                if decoder.decode(&got.split(), &mut out).is_err() {
-                    return Err(Failure::NoAnswer);
+                let got = got.split();
+                match decoder.decode(&got, &mut out) {
+                    Ok(Progress::Done { used }) if out.len() <= most => {
+                        return Ok((out, used == got.len()));
+                    }
+                    Ok(_) => {}
+                    Err(_) => return Err(Failure::NoAnswer),
                 }
             }
             _ => out.extend_from_slice(&got.split()),
@@ -276,16 +260,115 @@ async fn read_body(
         if out.len() > most {
             return Err(Failure::NoAnswer);
         }
-        match framing {
-            BodyFraming::Chunked if decoder.is_done() => return Ok(out),
-            BodyFraming::Length(n) if out.len() as u64 >= n => return Ok(out),
-            _ => {}
+        if let BodyFraming::Length(n) = framing
+            && out.len() as u64 >= n
+        {
+            let exact = out.len() as u64 == n;
+            return Ok((out, exact));
         }
         match stream.read_buf(&mut got).await {
             Ok(n) if n > 0 => {}
-            Ok(_) if framing == BodyFraming::UntilClose => return Ok(out),
+            Ok(_) if framing == BodyFraming::UntilClose => return Ok((out, false)),
             _ => return Err(Failure::NoAnswer),
         }
+    }
+}
+
+/// Most connections kept for the next request.
+const KEEP: usize = 4;
+/// How long one is kept. Servers close them after some seconds themselves.
+const KEEP_FOR: Duration = Duration::from_secs(4);
+
+struct Idle {
+    stream: Box<dyn Connection>,
+    since: Instant,
+}
+
+/// Sends requests to one URL, over the same connections if the server keeps them open. Each can be sent
+/// twice: if a kept connection breaks, nobody knows whether the server has seen it.
+pub(crate) struct Client {
+    url: RelayUrl,
+    authorities: Arc<Authorities>,
+    idle: Mutex<Vec<Idle>>,
+}
+
+impl Client {
+    pub(crate) fn new(url: RelayUrl, authorities: Arc<Authorities>) -> Self {
+        Self {
+            url,
+            authorities,
+            idle: Mutex::default(),
+        }
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Idle>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A `POST`. `headers`: whole lines. An answer of more than `most` bytes is an error. The caller
+    /// limits the time. Unencrypted only to this machine and private networks.
+    pub(crate) async fn post(
+        &self,
+        headers: &str,
+        body: &[u8],
+        most: usize,
+    ) -> Result<(ResponseHead, BytesMut), Failure> {
+        let more = format!("{headers}Content-Length: {}\r\n", body.len());
+        let request = [head("POST", &self.url, &more, true).as_bytes(), body].concat();
+        if let Some(stream) = self.kept().await {
+            match self.exchange(stream, &request, most).await {
+                Err(Failure::NoAnswer) => {}
+                answer => return answer,
+            }
+        }
+        let reach = if self.url.is_https() {
+            Reach::Anywhere
+        } else {
+            Reach::Private
+        };
+        let (stream, _) = open(&self.url, &self.authorities, reach).await?;
+        self.exchange(stream, &request, most).await
+    }
+
+    /// A connection from before that is still open.
+    async fn kept(&self) -> Option<Box<dyn Connection>> {
+        loop {
+            let mut idle = self.idle().pop()?;
+            if idle.since.elapsed() >= KEEP_FOR {
+                continue;
+            }
+            // Closed, or something came that nobody asked for: not this one. Nothing to read: good.
+            let mut byte = [0; 1];
+            let look = timeout(Duration::ZERO, idle.stream.read(&mut byte));
+            if look.await.is_err() {
+                return Some(idle.stream);
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        mut stream: Box<dyn Connection>,
+        request: &[u8],
+        most: usize,
+    ) -> Result<(ResponseHead, BytesMut), Failure> {
+        if !write(&mut stream, request).await {
+            return Err(Failure::NoAnswer);
+        }
+        let (mut stream, head, got) = answer(stream).await?;
+        let (body, clean) = read_body(&mut stream, head.body, got, most).await?;
+        let closes = head
+            .header_str("connection")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+        if clean && !closes {
+            let since = Instant::now();
+            let mut idle = self.idle();
+            idle.retain(|i| i.since.elapsed() < KEEP_FOR);
+            if idle.len() < KEEP {
+                idle.push(Idle { stream, since });
+            }
+        }
+        Ok((head, body))
     }
 }
 
@@ -315,44 +398,6 @@ pub(crate) async fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn public_addresses() {
-        for a in [
-            "1.1.1.1",
-            "172.32.0.1",
-            "100.128.0.1",
-            "2606:4700::1",
-            "::ffff:8.8.8.8",
-            "64:ff9b::808:808",
-        ] {
-            assert!(is_public(a.parse().unwrap()), "{a}");
-        }
-        for a in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "0.0.0.0",
-            "100.64.0.1",
-            "224.0.0.1",
-            "255.255.255.255",
-            "192.0.0.1",
-            "198.19.0.1",
-            "::",
-            "::1",
-            "fe80::1",
-            "fd00:ec2::254",
-            "ff02::1",
-            "::ffff:127.0.0.1",
-            "::ffff:10.0.0.1",
-            "64:ff9b::a9fe:a9fe",
-            "2002:7f00:1::",
-        ] {
-            assert!(!is_public(a.parse().unwrap()), "{a}");
-        }
-    }
 
     #[tokio::test]
     async fn a_public_server_cannot_send_us_into_the_private_network() {

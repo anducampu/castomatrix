@@ -9,6 +9,7 @@ mod admission;
 mod api;
 mod audit;
 mod auth_session;
+mod callback;
 mod conn;
 pub mod control;
 mod cors;
@@ -310,6 +311,7 @@ impl Server {
                 lockout: lockout::Lockout::new(&cfg.limits).with_audit(Arc::clone(&audit)),
                 listener_logins: logins::Logins::for_listeners(&cfg.limits),
                 listener_lockout: lockout::Lockout::new(&cfg.limits).with_audit(Arc::clone(&audit)),
+                callbacks: callback::Callbacks::default(),
                 audit,
                 started: std::time::SystemTime::now(),
                 readiness: health::Readiness::default(),
@@ -496,6 +498,9 @@ impl Server {
         for b in bound {
             spawn(&mut loops, &mut running, b);
         }
+        let authorities = Arc::new(authorities);
+        ctx.callbacks.trust(&authorities);
+        ctx.callbacks.apply(&ctx.cfg(), &*env);
         let mut pulls = pull::Pulls::new(authorities, relay_linger);
         pulls.apply(&ctx, &ctx.cfg(), &*env);
         ctx.readiness.set_ready();
@@ -597,6 +602,7 @@ impl Server {
                 ctx.audit.record(record);
             }
             if !mode.dry_run {
+                ctx.callbacks.apply(&ctx.cfg(), &*env);
                 pulls.apply(&ctx, &ctx.cfg(), &*env);
             }
             if let Some(n) = notifier {
@@ -699,7 +705,14 @@ fn logged_out(what: &str, old: &Config, new: &Config, ctx: &Ctx) -> Option<usize
             };
             let tokens = gone(AuthMethod::Token).then(|| here.clients_with_tokens());
             let keys = gone(AuthMethod::Key).then(|| here.keyed().all());
-            return Some(tokens.unwrap_or(0) + keys.unwrap_or(0));
+            let asked = gone(AuthMethod::Callback).then(|| here.asked_now());
+            return Some(tokens.unwrap_or(0) + keys.unwrap_or(0) + asked.unwrap_or(0));
+        }
+        if setting == "callback" {
+            let here = ctx.mounts.get(&m.path)?;
+            let url = |c: &Config| Some(c.mount(&m.path)?.asks()?.url.clone());
+            let other = url(old) != url(new);
+            return other.then(|| here.asked_now());
         }
         if setting == "require_tls" {
             return Some(ctx.mounts.get(&m.path)?.keyed().plain());

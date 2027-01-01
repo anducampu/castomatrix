@@ -1,0 +1,859 @@
+//! Listeners whom a station's own backend decides about (`[mount.callback]`): asking it, and what is
+//! remembered of its answers.
+//!
+//! - A backend that is slow or gone delays only those who want to come in, and not for long. Who
+//!   listens already never waits for it.
+//! - No answer is not a "no": the listener is told to try again, so that no password looks wrong.
+//! - The same question asked by many at once is sent once, and its answer is kept for a while.
+//! - Refusals count towards the lockout, since passwords can be guessed here. The same refused login
+//!   from the same address counts once: an old radio tries it all day. [`PER_ADDRESS`] questions at
+//!   a time, each counted before the next is sent, so that guessing in parallel gains next to nothing.
+//! - What a listener sent is never logged and not kept: only a keyed fingerprint is.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::time::Duration;
+
+use aws_lc_rs::hmac;
+use cmx_core::config::listener_tokens::MountPattern;
+use cmx_core::config::{CallbackConfig, CallbackFail, Config, MountConfig, RelayUrl};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio::time::{Instant, timeout};
+
+use crate::conn::{Ctx, Peer};
+use crate::http_client::{Authorities, Client, Failure};
+use crate::lockout;
+
+/// Questions sent at once to one backend.
+const ASKING: usize = 32;
+/// More that wait for their turn.
+const WAITING: usize = 256;
+/// Questions sent at once for one address.
+const PER_ADDRESS: usize = 4;
+/// More of them that wait.
+const WAITING_PER_ADDRESS: usize = 60;
+/// Answers remembered, and refused logins.
+const MEMORY: usize = 10_000;
+/// How long a "yes" is good if the backend doesn't say.
+const ALLOW_FOR: Duration = Duration::from_secs(30);
+/// The longest it can say.
+const MAX_ALLOW_FOR: Duration = Duration::from_secs(3600);
+/// How long a "no" is good.
+const REFUSE_FOR: Duration = Duration::from_secs(10);
+/// How long a backend that can't be reached is not asked, if everybody gets in meanwhile.
+const DOWN_FOR: Duration = Duration::from_secs(5);
+/// The largest answer.
+const MAX_ANSWER: usize = 16 * 1024;
+/// Longest `sub`, in bytes.
+const MAX_SUB: usize = 128;
+/// Most `mounts` in an answer.
+const MAX_MOUNTS: usize = 100;
+/// The same trouble is logged at most this often.
+const LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// What somebody wants to have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Channel {
+    Audio,
+    /// Titles as they come, or the last one.
+    Metadata,
+    /// Past titles, which are part of the API.
+    History,
+}
+
+impl Channel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Audio => "audio",
+            Self::Metadata | Self::History => "metadata",
+        }
+    }
+}
+
+/// The login in a request's `Authorization`. Never printed.
+pub(crate) enum Credential {
+    Basic { user: String, password: String },
+    Bearer(String),
+}
+
+/// What the backend is asked. Never printed.
+pub(crate) struct Question {
+    pub(crate) channel: Channel,
+    pub(crate) credential: Option<Credential>,
+    /// Of the address, as sent, but for `session`.
+    pub(crate) query: Option<String>,
+    pub(crate) user_agent: Option<String>,
+    /// The listener's session ID.
+    pub(crate) session: Option<Box<str>>,
+}
+
+impl Question {
+    /// Whether the listener showed anything that can be right or wrong.
+    fn has_login(&self) -> bool {
+        self.credential.is_some() || self.query.is_some()
+    }
+
+    fn json(&self, mount: &str, peer: Peer) -> String {
+        let credential = self.credential.as_ref().map(|c| match c {
+            Credential::Basic { user, password } => {
+                json!({"type": "basic", "user": user, "password": password})
+            }
+            Credential::Bearer(token) => json!({"type": "bearer", "token": token}),
+        });
+        json!({
+            "version": 1,
+            "mount": mount,
+            "channel": self.channel.as_str(),
+            "session": self.session,
+            "ip": peer.address(),
+            "user_agent": self.user_agent,
+            "credential": credential,
+            "query": self.query,
+        })
+        .to_string()
+    }
+}
+
+/// Whom the backend lets in.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Allowed {
+    sub: Option<Box<str>>,
+    /// Other mounts an operator may move them to.
+    mounts: Vec<MountPattern>,
+}
+
+/// What an answer says.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Yes(Allowed, Duration),
+    No,
+}
+
+/// Any JSON is taken at first, so that the log can name what is wrong. A field that is there twice is
+/// an error, and `null` is the same as missing.
+#[derive(Deserialize)]
+struct Fields {
+    allow: Option<Value>,
+    sub: Option<Value>,
+    mounts: Option<Value>,
+    cache_seconds: Option<Value>,
+    session_ttl: Option<Value>,
+    max_streams: Option<Value>,
+    tier: Option<Value>,
+}
+
+/// Reads an answer. The error says what is wrong with it.
+pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Verdict, String> {
+    if status != 200 {
+        return Err(format!("status {status}"));
+    }
+    // Also where it isn't looked at.
+    let body = std::str::from_utf8(body).map_err(|_| "no UTF-8".to_owned())?;
+    let f: Fields =
+        serde_json::from_str(body).map_err(|_| "no JSON object, or a field twice".to_owned())?;
+    match f.allow {
+        Some(Value::Bool(true)) => {}
+        // Whatever else it says.
+        Some(Value::Bool(false)) => return Ok(Verdict::No),
+        _ => return Err("\"allow\" is not true or false".to_owned()),
+    }
+    for (field, name) in [
+        (&f.session_ttl, "session_ttl"),
+        (&f.max_streams, "max_streams"),
+        (&f.tier, "tier"),
+    ] {
+        // A limit that nobody keeps would be a hole.
+        if field.is_some() {
+            return Err(format!("this version can't enforce \"{name}\""));
+        }
+    }
+    let wrong = |name: &str| format!("\"{name}\" can't be used");
+    let sub = match f.sub {
+        None => None,
+        Some(Value::String(s))
+            if (1..=MAX_SUB).contains(&s.len()) && !s.chars().any(char::is_control) =>
+        {
+            Some(s.into())
+        }
+        Some(_) => return Err(wrong("sub")),
+    };
+    let mounts = match f.mounts {
+        None => Vec::new(),
+        Some(v) => serde_json::from_value::<Vec<MountPattern>>(v)
+            .ok()
+            .filter(|m| m.len() <= MAX_MOUNTS)
+            .ok_or_else(|| wrong("mounts"))?,
+    };
+    let keep = match f.cache_seconds {
+        None => ALLOW_FOR,
+        Some(v) => Duration::from_secs(v.as_u64().ok_or_else(|| wrong("cache_seconds"))?),
+    };
+    Ok(Verdict::Yes(
+        Allowed { sub, mounts },
+        keep.min(MAX_ALLOW_FOR),
+    ))
+}
+
+/// How many clients of one mount the backend let in.
+#[derive(Debug)]
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(clients: &Arc<AtomicUsize>) -> Self {
+        clients.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(clients))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A client whom the backend let in, counted for as long as it is there.
+#[derive(Debug)]
+pub(crate) struct Consent {
+    allowed: Arc<Allowed>,
+    /// Who said so.
+    url: Arc<RelayUrl>,
+    /// The mount it was asked about.
+    mount: Arc<str>,
+    /// The session ID that the backend knows.
+    session: Option<Box<str>>,
+    counted: Counted,
+}
+
+impl Consent {
+    /// What the platform calls them.
+    pub(crate) fn sub(&self) -> Option<&str> {
+        self.allowed.sub.as_deref()
+    }
+
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// Whether it may have what `mount` sends: now, or after something changed.
+    pub(crate) fn may_hear(&self, mount: &str, config: &MountConfig) -> bool {
+        config.asks().is_some_and(|c| c.url == *self.url)
+            && (*self.mount == *mount || self.allowed.mounts.iter().any(|m| m.contains(mount)))
+    }
+
+    /// The same client on a mount with these `clients`; `None`: it is there already.
+    pub(crate) fn on(&self, clients: &Arc<AtomicUsize>) -> Option<Self> {
+        (!Arc::ptr_eq(&self.counted.0, clients)).then(|| Self {
+            allowed: Arc::clone(&self.allowed),
+            url: Arc::clone(&self.url),
+            mount: Arc::clone(&self.mount),
+            session: self.session.clone(),
+            counted: Counted::new(clients),
+        })
+    }
+}
+
+/// What became of a question.
+#[derive(Debug, Clone)]
+pub(crate) enum Outcome {
+    Allowed(Arc<Allowed>),
+    Refused,
+    /// The backend doesn't answer, or not in a way that can be read.
+    NoAnswer,
+    /// It was not asked: too many wait.
+    Busy,
+    LockedOut(Duration),
+}
+
+/// For `/metrics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Count {
+    Allowed,
+    Refused,
+    Failed,
+    Remembered,
+    Busy,
+}
+
+impl Count {
+    pub(crate) const ALL: [(Self, &str); 5] = [
+        (Self::Allowed, "allowed"),
+        (Self::Refused, "refused"),
+        (Self::Failed, "failed"),
+        (Self::Remembered, "remembered"),
+        (Self::Busy, "busy"),
+    ];
+}
+
+/// A keyed fingerprint of a question.
+type Print = [u8; 32];
+
+/// Something for each fingerprint, for some time: the oldest goes first when it is full.
+struct Memory<T> {
+    map: HashMap<Print, (T, Instant)>,
+    order: VecDeque<(Print, Instant)>,
+}
+
+impl<T: Clone> Memory<T> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, print: &Print, now: Instant) -> Option<T> {
+        let (value, until) = self.map.get(print)?;
+        (*until > now).then(|| value.clone())
+    }
+
+    fn put(&mut self, print: Print, value: T, now: Instant, keep: Duration) {
+        while let Some((oldest, until)) = self.order.front()
+            && (*until <= now || self.order.len() >= MEMORY)
+        {
+            // Unless it was put there again since.
+            if self.map.get(oldest).is_some_and(|(_, u)| u == until) {
+                self.map.remove(oldest);
+            }
+            self.order.pop_front();
+        }
+        if !keep.is_zero() {
+            self.map.insert(print, (value, now + keep));
+            self.order.push_back((print, now + keep));
+        }
+    }
+}
+
+struct State {
+    answers: Memory<Outcome>,
+    /// Refused logins that the lockout has counted.
+    counted: Memory<()>,
+    /// Questions on their way.
+    flights: HashMap<Print, watch::Receiver<Option<Outcome>>>,
+    /// Turns of each address.
+    addresses: HashMap<lockout::Key, Arc<Semaphore>>,
+    down_until: Option<Instant>,
+    /// When trouble was last logged, and how much there was since.
+    logged: Option<Instant>,
+    unsaid: u64,
+}
+
+/// One mount's backend.
+pub(crate) struct Backend {
+    mount: Box<str>,
+    settings: CallbackConfig,
+    url: Arc<RelayUrl>,
+    /// Never logged.
+    secret: Option<String>,
+    client: Client,
+    /// Random, for this backend in this process.
+    key: hmac::Key,
+    places: Semaphore,
+    asking: Semaphore,
+    state: Mutex<State>,
+    counts: [AtomicU64; Count::ALL.len()],
+    micros: AtomicU64,
+}
+
+/// A question on its way: others with the same one wait for its answer.
+struct Flight<'a> {
+    backend: &'a Backend,
+    print: Print,
+    done: watch::Sender<Option<Outcome>>,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.backend.state().flights.remove(&self.print);
+    }
+}
+
+/// An address's turn.
+struct Turn<'a> {
+    backend: &'a Backend,
+    address: lockout::Key,
+    turns: Option<Arc<Semaphore>>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut state = self.backend.state();
+        self.permit = None;
+        self.turns = None;
+        // Only the table has it: nobody waits.
+        if state
+            .addresses
+            .get(&self.address)
+            .is_some_and(|t| Arc::strong_count(t) == 1)
+        {
+            state.addresses.remove(&self.address);
+        }
+    }
+}
+
+enum Trouble {
+    Failure(Failure),
+    Answer(String),
+}
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failure(e) => e.fmt(f),
+            Self::Answer(why) => write!(f, "it can't be understood: {why}"),
+        }
+    }
+}
+
+impl Backend {
+    fn new(
+        mount: &str,
+        settings: &CallbackConfig,
+        secret: Option<String>,
+        authorities: Arc<Authorities>,
+    ) -> Option<Self> {
+        let mut key = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut key).ok()?;
+        Some(Self {
+            mount: mount.into(),
+            settings: settings.clone(),
+            url: Arc::new(settings.url.clone()),
+            secret,
+            client: Client::new(settings.url.clone(), authorities),
+            key: hmac::Key::new(hmac::HMAC_SHA256, &key),
+            places: Semaphore::new(ASKING + WAITING),
+            asking: Semaphore::new(ASKING),
+            state: Mutex::new(State {
+                answers: Memory::new(),
+                counted: Memory::new(),
+                flights: HashMap::new(),
+                addresses: HashMap::new(),
+                down_until: None,
+                logged: None,
+                unsaid: 0,
+            }),
+            counts: Default::default(),
+            micros: AtomicU64::new(0),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn count(&self, what: Count) {
+        self.counts[what as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn counted(&self, what: Count) -> u64 {
+        self.counts[what as usize].load(Ordering::Relaxed)
+    }
+
+    /// Time spent asking, in seconds.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn seconds(&self) -> f64 {
+        self.micros.load(Ordering::Relaxed) as f64 / 1e6
+    }
+
+    /// Questions on their way or waiting.
+    pub(crate) fn waiting(&self) -> usize {
+        (ASKING + WAITING).saturating_sub(self.places.available_permits())
+    }
+
+    /// `channel`: answers may differ; for the lockout it is the same login.
+    fn print(&self, q: &Question, peer: Peer, channel: bool) -> Print {
+        let mut h = hmac::Context::with_key(&self.key);
+        let mut part = |bytes: &[u8]| {
+            h.update(&(bytes.len() as u64).to_be_bytes());
+            h.update(bytes);
+        };
+        part(if channel { q.channel.as_str() } else { "" }.as_bytes());
+        part(
+            peer.address()
+                .map(|a| a.to_string())
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        match &q.credential {
+            None => part(b"none"),
+            Some(Credential::Basic { user, password }) => {
+                part(b"basic");
+                part(user.as_bytes());
+                part(password.as_bytes());
+            }
+            Some(Credential::Bearer(token)) => {
+                part(b"bearer");
+                part(token.as_bytes());
+            }
+        }
+        part(q.query.as_deref().unwrap_or_default().as_bytes());
+        let mut print = [0; 32];
+        print.copy_from_slice(h.sign().as_ref());
+        print
+    }
+
+    /// Lets a client in whom the backend allows, or who can't be asked about if the settings say so.
+    pub(crate) fn consent(
+        &self,
+        allowed: Arc<Allowed>,
+        q: Question,
+        mount: &Arc<str>,
+        clients: &Arc<AtomicUsize>,
+    ) -> Consent {
+        Consent {
+            allowed,
+            url: Arc::clone(&self.url),
+            mount: Arc::clone(mount),
+            session: q.session,
+            counted: Counted::new(clients),
+        }
+    }
+
+    /// Whether who can't be asked about gets in.
+    pub(crate) fn fails_open(&self) -> bool {
+        self.settings.callback_fail == CallbackFail::Allow
+    }
+
+    /// Asks about a client, unless the answer is known.
+    pub(crate) async fn decide(&self, ctx: &Ctx, q: &Question, peer: Peer) -> Outcome {
+        let outcome = self.find_out(ctx, q, peer).await;
+        // Here, so that an answer counts that somebody else waited for, or nobody any more.
+        if matches!(outcome, Outcome::Refused) && q.has_login() {
+            self.count_refusal(ctx, q, peer);
+        }
+        outcome
+    }
+
+    fn count_refusal(&self, ctx: &Ctx, q: &Question, peer: Peer) {
+        let print = self.print(q, peer, false);
+        let now = Instant::now();
+        let mut state = self.state();
+        if state.counted.get(&print, now).is_some() {
+            return;
+        }
+        let window = ctx.cfg().limits.auth_failure_window.as_std();
+        let window = window.max(Duration::from_secs(1));
+        state.counted.put(print, (), now, window);
+        drop(state);
+        ctx.listener_lockout.failed(peer);
+    }
+
+    async fn find_out(&self, ctx: &Ctx, q: &Question, peer: Peer) -> Outcome {
+        let print = self.print(q, peer, true);
+        let now = Instant::now();
+        let limit = self.settings.timeout.as_std();
+        let known = {
+            let state = self.state();
+            let down = self.fails_open() && state.down_until.is_some_and(|t| t > now);
+            let answer = state.answers.get(&print, now);
+            answer.or(down.then_some(Outcome::NoAnswer))
+        };
+        if let Some(known) = known {
+            self.count(Count::Remembered);
+            return known;
+        }
+        let Ok(_place) = self.places.try_acquire() else {
+            self.count(Count::Busy);
+            return Outcome::Busy;
+        };
+        let (flight, other) = {
+            let mut state = self.state();
+            match state.flights.get(&print) {
+                Some(other) => (None, Some(other.clone())),
+                None => {
+                    let (done, waiting) = watch::channel(None);
+                    state.flights.insert(print, waiting);
+                    let backend = self;
+                    (
+                        Some(Flight {
+                            backend,
+                            print,
+                            done,
+                        }),
+                        None,
+                    )
+                }
+            }
+        };
+        if let Some(mut other) = other {
+            // Its turn may come late.
+            let answer = timeout(limit * 2, other.wait_for(Option::is_some)).await;
+            let answer = answer.ok().and_then(Result::ok).and_then(|a| a.clone());
+            self.count(if answer.is_some() {
+                Count::Remembered
+            } else {
+                Count::Busy
+            });
+            return answer.unwrap_or(Outcome::Busy);
+        }
+        let turn = timeout(limit, self.turn(peer)).await.ok().flatten();
+        let Some((turn, permit)) = turn else {
+            self.count(Count::Busy);
+            return Outcome::Busy;
+        };
+        // While it waited, others from there may have guessed.
+        if let Err(left) = ctx.listener_lockout.check(peer) {
+            return Outcome::LockedOut(left);
+        }
+        let outcome = self.ask(q, peer, print, limit).await;
+        drop(permit);
+        // Before the next from this address gets its turn.
+        if matches!(outcome, Outcome::Refused) && q.has_login() {
+            self.count_refusal(ctx, q, peer);
+        }
+        drop(turn);
+        if let Some(flight) = flight {
+            flight.done.send_replace(Some(outcome.clone()));
+        }
+        outcome
+    }
+
+    async fn turn(&self, peer: Peer) -> Option<(Turn<'_>, SemaphorePermit<'_>)> {
+        let address = lockout::Key::of(peer);
+        let mut turn = {
+            let mut state = self.state();
+            let turns = state
+                .addresses
+                .entry(address)
+                .or_insert_with(|| Arc::new(Semaphore::new(PER_ADDRESS)));
+            // Each has two: its own, and one in its permit or its wait for one.
+            if Arc::strong_count(turns) > 2 * (PER_ADDRESS + WAITING_PER_ADDRESS) {
+                return None;
+            }
+            Turn {
+                backend: self,
+                address,
+                turns: Some(Arc::clone(turns)),
+                permit: None,
+            }
+        };
+        let turns = turn.turns.clone()?;
+        turn.permit = turns.acquire_owned().await.ok();
+        let asking = self.asking.acquire().await.ok()?;
+        Some((turn, asking))
+    }
+
+    async fn ask(&self, q: &Question, peer: Peer, print: Print, limit: Duration) -> Outcome {
+        let body = q.json(&self.mount, peer);
+        let mut headers = "Content-Type: application/json\r\n".to_owned();
+        if let Some(secret) = &self.secret {
+            headers += &format!("Authorization: Bearer {secret}\r\n");
+        }
+        let started = Instant::now();
+        let answer = self.client.post(&headers, body.as_bytes(), MAX_ANSWER);
+        let answer = match timeout(limit, answer).await {
+            Ok(Ok((head, body))) => read_answer(head.status, &body).map_err(Trouble::Answer),
+            Ok(Err(e)) => Err(Trouble::Failure(e)),
+            Err(_) => Err(Trouble::Failure(Failure::Timeout)),
+        };
+        let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.micros.fetch_add(took, Ordering::Relaxed);
+        let now = Instant::now();
+        let (outcome, keep) = match answer {
+            Ok(Verdict::Yes(allowed, keep)) => (Outcome::Allowed(Arc::new(allowed)), keep),
+            Ok(Verdict::No) => (Outcome::Refused, REFUSE_FOR),
+            Err(why) => {
+                self.count(Count::Failed);
+                self.in_trouble(&why, now);
+                return Outcome::NoAnswer;
+            }
+        };
+        self.count(if matches!(outcome, Outcome::Refused) {
+            Count::Refused
+        } else {
+            Count::Allowed
+        });
+        let mut state = self.state();
+        state.answers.put(print, outcome.clone(), now, keep);
+        state.down_until = None;
+        outcome
+    }
+
+    fn in_trouble(&self, why: &Trouble, now: Instant) {
+        let mut state = self.state();
+        // Not after an answer that one listener's login may have caused.
+        if matches!(why, Trouble::Failure(_)) {
+            state.down_until = Some(now + DOWN_FOR);
+        }
+        state.unsaid += 1;
+        if state.logged.is_none_or(|t| now - t >= LOG_EVERY) {
+            state.logged = Some(now);
+            let times = std::mem::take(&mut state.unsaid);
+            drop(state);
+            let listeners = if self.fails_open() {
+                "let in"
+            } else {
+                "told to try again"
+            };
+            tracing::warn!(
+                mount = %self.mount, url = %self.url, error = %why, times,
+                "no answer about a listener from the callback; listeners are {listeners}"
+            );
+        }
+    }
+}
+
+/// The backends of all mounts.
+#[derive(Default)]
+pub(crate) struct Callbacks {
+    backends: RwLock<HashMap<String, Arc<Backend>>>,
+    authorities: OnceLock<Arc<Authorities>>,
+}
+
+impl std::fmt::Debug for Callbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Callbacks(..)")
+    }
+}
+
+impl Callbacks {
+    /// What `https://` backends are checked against. Before the first [`Self::apply`].
+    pub(crate) fn trust(&self, authorities: &Arc<Authorities>) {
+        let _ = self.authorities.set(Arc::clone(authorities));
+    }
+
+    /// Takes over the settings in `cfg`, at the start and on a reload. A backend whose settings are the
+    /// same keeps what it knows. `env` looks up secrets.
+    pub(crate) fn apply(&self, cfg: &Config, env: &dyn Fn(&str) -> Option<String>) {
+        let Some(authorities) = self.authorities.get() else {
+            return;
+        };
+        let mut backends = self.write();
+        let mut before = std::mem::take(&mut *backends);
+        for m in &cfg.mounts {
+            let Some(settings) = m.asks() else { continue };
+            let secret = settings.secret_env.as_deref().and_then(env);
+            // It becomes a header.
+            let secret =
+                secret.filter(|s| !s.is_empty() && s.bytes().all(|b| (b' '..=b'~').contains(&b)));
+            let same = before
+                .remove(&m.path)
+                .filter(|b| b.settings == *settings && b.secret == secret);
+            let backend = same.or_else(|| {
+                let new = Backend::new(&m.path, settings, secret, Arc::clone(authorities));
+                new.map(Arc::new)
+            });
+            if let Some(backend) = backend {
+                backends.insert(m.path.clone(), backend);
+            }
+        }
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Arc<Backend>>> {
+        self.backends
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn of(&self, mount: &str) -> Option<Arc<Backend>> {
+        let backends = self.backends.read();
+        let backends = backends.unwrap_or_else(PoisonError::into_inner);
+        backends.get(mount).cloned()
+    }
+
+    /// Each mount's, in the order of their paths.
+    pub(crate) fn sorted(&self) -> Vec<(String, Arc<Backend>)> {
+        let backends = self.backends.read();
+        let backends = backends.unwrap_or_else(PoisonError::into_inner);
+        let mut all: Vec<_> = backends
+            .iter()
+            .map(|(m, b)| (m.clone(), Arc::clone(b)))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(body: &str) -> Result<Verdict, String> {
+        read_answer(200, body.as_bytes())
+    }
+
+    fn keep(body: &str) -> u64 {
+        match read(body) {
+            Ok(Verdict::Yes(_, keep)) => keep.as_secs(),
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn answers() {
+        let all = r#"{"allow":true,"sub":"u1","mounts":["/a","/b/*"],"cache_seconds":5,"new":[1]}"#;
+        let allowed = Allowed {
+            sub: Some("u1".into()),
+            mounts: vec!["/a".parse().unwrap(), "/b/*".parse().unwrap()],
+        };
+        assert_eq!(read(all), Ok(Verdict::Yes(allowed, Duration::from_secs(5))));
+        assert_eq!(keep(r#"{"allow":true}"#), 30);
+        assert_eq!(
+            keep(r#"{"allow":true,"cache_seconds":null,"sub":null}"#),
+            30
+        );
+        assert_eq!(
+            keep(r#"{"allow":true,"cache_seconds":99999999999999}"#),
+            3600
+        );
+        // A no is a no, whatever else is wrong.
+        assert_eq!(read(r#"{"allow":false,"tier":1,"sub":1}"#), Ok(Verdict::No));
+        let long = format!(r#"{{"allow":true,"sub":"{}"}}"#, "x".repeat(129));
+        for bad in [
+            "",
+            "{}",
+            "null",
+            "[]",
+            "true",
+            r#"{"allow":1}"#,
+            r#"{"allow":null}"#,
+            r#"{"allow":true"#,
+            r#"{"allow":true}x"#,
+            r#"{"allow":false,"allow":true}"#,
+            r#"{"allow":true,"sub":""}"#,
+            r#"{"allow":true,"sub":"a\nb"}"#,
+            &long,
+            r#"{"allow":true,"mounts":"/a"}"#,
+            r#"{"allow":true,"mounts":["a"]}"#,
+            r#"{"allow":true,"cache_seconds":-1}"#,
+            r#"{"allow":true,"cache_seconds":1.5}"#,
+            r#"{"allow":true,"tier":"gold"}"#,
+            r#"{"allow":true,"max_streams":2}"#,
+            r#"{"allow":true,"session_ttl":60}"#,
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        assert!(read_answer(200, b"{\"allow\":true,\"new\":\"\xFF\"}").is_err());
+        for status in [204, 301, 401, 403, 500] {
+            assert!(read_answer(status, all.as_bytes()).is_err(), "{status}");
+        }
+    }
+
+    #[test]
+    fn the_memory_is_bounded_and_forgets() {
+        let print = |n: usize| {
+            let mut p = [0; 32];
+            p[..8].copy_from_slice(&n.to_be_bytes());
+            p
+        };
+        let (mut m, now) = (Memory::new(), Instant::now());
+        let (second, hour) = (Duration::from_secs(1), Duration::from_secs(3600));
+        m.put(print(0), 0, now, Duration::ZERO);
+        assert_eq!(m.get(&print(0), now), None);
+        // Put there again, it stays when its first place in the queue is over.
+        m.put(print(1), 1, now, second);
+        m.put(print(1), 2, now, hour);
+        m.put(print(2), 2, now + second, hour);
+        assert_eq!(m.get(&print(1), now + second), Some(2));
+        for n in 3..3 * MEMORY {
+            m.put(print(n), n, now, hour);
+        }
+        assert!(m.map.len() <= MEMORY && m.order.len() <= MEMORY);
+        assert_eq!(m.get(&print(3), now), None, "the oldest goes first");
+        assert_eq!(m.get(&print(3 * MEMORY - 1), now), Some(3 * MEMORY - 1));
+        assert_eq!(m.get(&print(3 * MEMORY - 1), now + hour), None);
+    }
+}

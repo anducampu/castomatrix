@@ -131,6 +131,8 @@ pub(crate) struct MountRuntime {
     push_clients: AtomicUsize,
     /// Of both, those with a listen key.
     keyed: Arc<crate::keyed::Clients>,
+    /// Of both, those whom the backend let in.
+    asked: Arc<AtomicUsize>,
     /// Counters for `/metrics`.
     metrics: crate::metrics::MountMetrics,
     /// Current metadata; `None` until the first update. Sent only under `meta_log`'s lock.
@@ -668,6 +670,7 @@ impl MountRuntime {
             listener_peak: AtomicUsize::new(0),
             push_clients: AtomicUsize::new(0),
             keyed: Arc::default(),
+            asked: Arc::default(),
             metrics: crate::metrics::MountMetrics::default(),
             meta: watch::Sender::new(None),
             meta_log: Mutex::new(MetaLog {
@@ -797,11 +800,22 @@ impl MountRuntime {
         &self.keyed
     }
 
+    /// How many are here whom the backend let in.
+    pub(crate) fn asked(&self) -> &Arc<AtomicUsize> {
+        &self.asked
+    }
+
+    /// Their number.
+    pub(crate) fn asked_now(&self) -> usize {
+        self.asked.load(Ordering::Acquire)
+    }
+
     /// Listeners and metadata clients who came with a token.
     pub(crate) fn clients_with_tokens(&self) -> usize {
         let config = self.config();
         let named: usize = config.users().map(|(name, _)| self.clients_of(name)).sum();
-        (self.listeners() + self.push_clients()).saturating_sub(named + self.keyed.all())
+        (self.listeners() + self.push_clients())
+            .saturating_sub(named + self.keyed.all() + self.asked_now())
     }
 
     /// Listeners and metadata clients logged in as `name`.
@@ -814,12 +828,14 @@ impl MountRuntime {
     /// Whether a client that logged in as `user` may have what this mount sends, here or after a
     /// reload: the user it is here. `Some(None)`: nobody has to log in.
     pub(crate) fn admits(&self, user: Option<&Arc<User>>) -> Option<Option<Arc<User>>> {
-        let moved = |key: &crate::keyed::Keyed| key.on(&self.keyed).map(|k| Arc::new(User::Key(k)));
+        // Counted here from now on, if it comes from another mount.
+        let moved = |user: &User| match user {
+            User::Key(key) => key.on(&self.keyed).map(|k| Arc::new(User::Key(k))),
+            User::Asked(c) => c.on(&self.asked).map(|c| Arc::new(User::Asked(c))),
+            User::Named(_) | User::Token(_) => None,
+        };
         if !self.config().is_private() {
-            let counted_here = user.and_then(|u| match &**u {
-                User::Key(key) => moved(key),
-                User::Named(_) | User::Token(_) => None,
-            });
+            let counted_here = user.and_then(|u| moved(u));
             return Some(counted_here.or_else(|| user.cloned()));
         }
         let passwords = self.passwords.read();
@@ -834,7 +850,10 @@ impl MountRuntime {
                 .map(|_| Some(Arc::clone(user))),
             User::Key(key) => key
                 .may_hear(&self.path, &self.config())
-                .then(|| Some(moved(key).unwrap_or_else(|| Arc::clone(user)))),
+                .then(|| Some(moved(user).unwrap_or_else(|| Arc::clone(user)))),
+            User::Asked(consent) => consent
+                .may_hear(&self.path, &self.config())
+                .then(|| Some(moved(user).unwrap_or_else(|| Arc::clone(user)))),
         }
     }
 

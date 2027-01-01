@@ -2,10 +2,11 @@
 //! answer.
 
 use bytes::BytesMut;
+use cmx_core::config::net::is_public;
 use cmx_core::config::{RelayConfig, RelayUrl};
 use cmx_icy::response::ResponseHead;
 
-use crate::http_client::{self, Authorities, Connection, Reach, answer, head, is_public, open};
+use crate::http_client::{self, Authorities, Connection, Reach, answer, head, open};
 use crate::metrics::RelayFailure;
 use crate::session::{End, write};
 
@@ -148,7 +149,7 @@ async fn request(
     authorization: Option<&str>,
 ) -> Result<(Box<dyn Connection>, ResponseHead, BytesMut), Failure> {
     let login = authorization.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
-    let request = head("GET", url, &format!("Icy-MetaData: 1\r\n{login}"));
+    let request = head("GET", url, &format!("Icy-MetaData: 1\r\n{login}"), false);
     if !write(&mut stream, request.as_bytes()).await {
         return Err(http_client::Failure::NoAnswer.into());
     }

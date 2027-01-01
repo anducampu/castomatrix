@@ -440,6 +440,7 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     let of = |l: &crate::logins::Logins| l.busy.load(Ordering::Relaxed);
     let n = of(&ctx.logins) + of(&ctx.listener_logins);
     let _ = writeln!(out, "castomatrix_logins_refused_busy_total {n}");
+    callbacks(&mut out, ctx);
     header(
         &mut out,
         "castomatrix_audit_lines_total",
@@ -538,6 +539,41 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         .map_or(0, |d| d.as_secs());
     let _ = writeln!(out, "castomatrix_start_time_seconds {start}");
     out
+}
+
+/// Questions to the backends of private mounts.
+fn callbacks(out: &mut String, ctx: &Ctx) {
+    let backends = ctx.callbacks.sorted();
+    if backends.is_empty() {
+        return;
+    }
+    let name = "castomatrix_callback_answers_total";
+    let help = "Listeners that a mount's callback decided about. failed: it gave no usable answer; remembered: the answer was known; busy: too many were waiting.";
+    header(out, name, "counter", help);
+    for (mount, backend) in &backends {
+        for (what, result) in crate::callback::Count::ALL {
+            let n = backend.counted(what);
+            let mount = label(mount);
+            let _ = writeln!(out, "{name}{{mount=\"{mount}\",result=\"{result}\"}} {n}");
+        }
+    }
+    let name = "castomatrix_callback_seconds_total";
+    header(out, name, "counter", "Time the callback took to answer.");
+    for (mount, backend) in &backends {
+        let (mount, s) = (label(mount), backend.seconds());
+        let _ = writeln!(out, "{name}{{mount=\"{mount}\"}} {s}");
+    }
+    let name = "castomatrix_callback_waiting";
+    header(
+        out,
+        name,
+        "gauge",
+        "Listeners waiting for an answer of the callback.",
+    );
+    for (mount, backend) in &backends {
+        let (mount, n) = (label(mount), backend.waiting());
+        let _ = writeln!(out, "{name}{{mount=\"{mount}\"}} {n}");
+    }
 }
 
 #[cfg(test)]

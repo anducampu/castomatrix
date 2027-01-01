@@ -22,6 +22,8 @@ use tokio::sync::oneshot;
 const SOURCE_PW: &str = "src-secret-4711";
 const ADMIN_PW: &str = "adm-secret-4712";
 const META_PW: &str = "meta-secret-4713";
+/// What a private mount's backend is shown.
+const CALLBACK_SECRET: &str = "cb-secret-4719";
 /// Wrong guesses are secrets too: they may be a real password for something else.
 const WRONG_PW: &str = "wrong-secret-4714";
 /// Query values shaped like v0.2 listener tokens and signatures.
@@ -112,6 +114,31 @@ async fn credentials_never_reach_the_log() {
             }
         });
     }
+    // A mount's backend: lets one in, refuses one, and can't be understood once.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    relays += &format!(
+        "[[mount]]\npath = \"/cb\"\naccess = \"private\"\nauth = [\"callback\"]\n\
+         [mount.callback]\nurl = \"http://127.0.0.1:{port}/a?key={KEY}\"\nsecret_env = \"CALLBACK\"\n"
+    );
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut b = vec![0u8; 8192];
+            let n = s.read(&mut b).await.unwrap_or(0);
+            let question = String::from_utf8_lossy(&b[..n]).into_owned();
+            assert!(question.contains(CALLBACK_SECRET));
+            let answer = if question.contains("bearer") {
+                format!("no JSON, but {TOKEN}")
+            } else {
+                format!("{{\"allow\":{},\"sub\":\"u7\"}}", question.contains(SIG))
+            };
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+                answer.len()
+            );
+            let _ = s.write_all(answer.as_bytes()).await;
+        }
+    });
     // Access tokens: one that works, one that is not allowed here, one that doesn't exist.
     let state = std::env::temp_dir().join(format!("cmx-redaction-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
@@ -198,6 +225,7 @@ metadata_password_env = "META"
     let server = Server::bind_with_env(cfg, |v| match v {
         "PW" => Some(SOURCE_PW.into()),
         "ADMIN" => Some(ADMIN_PW.into()),
+        "CALLBACK" => Some(CALLBACK_SECRET.into()),
         // A hash is not for the log either.
         "META" => Some(cmx_core::password::hash(META_PW).unwrap()),
         _ => None,
@@ -306,6 +334,15 @@ metadata_password_env = "META"
         post(format!("Bearer {META_PW}")),
         get(&format!("{updinfo}&pass={SOURCE_PW}"), ""),
     ];
+    for login in [
+        basic("source", SIG),
+        basic("source", WRONG_PW),
+        format!("Bearer {TOKEN}"),
+    ] {
+        requests.push(format!(
+            "GET /cb/metadata.json?ticket={KEY} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {login}\r\n\r\n"
+        ));
+    }
     for token in &signed {
         for path in ["/p", "/p/metadata", "/p/metadata.json"] {
             let local = "Host: localhost\r\n";
@@ -436,6 +473,9 @@ metadata_password_env = "META"
         "listener came with a listen key",
         "listener refused: listen key",
         "listen key created",
+        "listener let in by the callback",
+        "listener refused by the callback",
+        "no answer about a listener from the callback",
         "listener's cookie is not good",
         "the server answered 401",
         "relay redirected",
@@ -446,6 +486,7 @@ metadata_password_env = "META"
     let mut forms = Vec::new();
     for secret in [
         SOURCE_PW,
+        CALLBACK_SECRET,
         ADMIN_PW,
         META_PW,
         WRONG_PW,

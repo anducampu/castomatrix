@@ -273,6 +273,7 @@ where
                 .map(str::to_owned)
         })
         .filter(|id| crate::sessions::valid_id(id))
+        .or_else(|| user.as_ref()?.session().map(str::to_owned))
         .unwrap_or_else(crate::sessions::new_id);
     // Timed titles hold on the mount the listener asked for: its events carry that mount's
     // clock. Starting on a fallback (another clock), the player gets no start time and shows

@@ -7,6 +7,7 @@
 //! URLs, which are not printed.
 
 pub mod access;
+pub mod callback;
 pub mod listener_tokens;
 pub mod net;
 pub mod relay;
@@ -25,6 +26,7 @@ use thiserror::Error;
 use crate::password::{PREFIX, weakness};
 
 pub use access::{AuthMethod, BasicConfig};
+pub use callback::{CallbackConfig, CallbackFail};
 pub use listener_tokens::{ListenerKey, ListenerTokensConfig};
 pub use net::{
     Cidr, ListenAddress, ListenConfig, NetError, Networks, ProxyProtocol, Role, Tls, TrustedProxy,
@@ -407,6 +409,7 @@ macro_rules! mount_settings {
             auth: Vec<AuthMethod>,
             require_tls: Option<bool>,
             basic: Option<BasicConfig>,
+            callback: Option<CallbackConfig>,
             relay: Option<RelayConfig>,
             latency_profile: Option<LatencyProfile>,
             $( $name: Option<$ty>, )*
@@ -426,6 +429,7 @@ macro_rules! mount_settings {
                     auth: self.auth,
                     require_tls: self.require_tls.unwrap_or(true),
                     basic: self.basic,
+                    callback: self.callback,
                     relay: self.relay,
                     settings: MountSettings {
                         latency_profile: $profile,
@@ -691,6 +695,9 @@ pub struct MountConfig {
     /// The users of a private mount.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basic: Option<BasicConfig>,
+    /// Who decides about the listeners of a private mount, if this server doesn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback: Option<CallbackConfig>,
     /// Pulls the stream from another server while no encoder publishes here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay: Option<RelayConfig>,
@@ -766,6 +773,10 @@ pub enum Warning {
     PrivateWithoutHttps { mount: String },
     /// A private mount takes listen keys over plain HTTP.
     KeysOverHttp { mount: String },
+    /// The secret for a mount's backend is not in the environment: questions go without it.
+    CallbackSecretUnset { mount: String, var: String },
+    /// Everybody gets in while the mount's backend doesn't answer.
+    CallbackFailsOpen { mount: String },
     /// The mount's name ends like an endpoint of the REST API.
     MountLikeEndpoint { mount: String },
     /// Every client may name any address as its own in forwarding headers.
@@ -821,6 +832,15 @@ impl fmt::Display for Warning {
             Self::KeysOverHttp { mount } => write!(
                 f,
                 "mount {mount}: require_tls = false lets listen keys in over plain HTTP, where anybody on the way can read them; give each old radio a key of its own, for this mount only"
+            ),
+            Self::CallbackSecretUnset { mount, var } => write!(
+                f,
+                "mount {mount} callback secret: the environment variable {} is not set; the backend will be asked without it",
+                shown_var(var)
+            ),
+            Self::CallbackFailsOpen { mount } => write!(
+                f,
+                "mount {mount}: callback_fail = \"allow\" lets everybody in while the backend doesn't answer"
             ),
             Self::MountLikeEndpoint { mount } => write!(
                 f,

@@ -1,7 +1,7 @@
 //! Network listener config: `[[listen]]` blocks (spec "Network listeners, HTTP and HTTPS").
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -507,6 +507,36 @@ pub(crate) fn tcp_binds_clash(a: SocketAddr, b: SocketAddr) -> bool {
         && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
+/// True for an address on the internet, not in a private network or on this machine.
+pub fn is_public(address: IpAddr) -> bool {
+    let v4 = |a: Ipv4Addr| {
+        let [first, second, third, _] = a.octets();
+        !(a.is_private()
+            || a.is_loopback()
+            || a.is_link_local()
+            || a.is_multicast()
+            || first == 0
+            || first >= 240
+            || (first == 100 && second & 0xC0 == 64) // carrier-grade NAT
+            || (first == 192 && second == 0 && third == 0)
+            || (first == 198 && second & 0xFE == 18))
+    };
+    let embedded = |high: u16, low: u16| {
+        let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
+        v4(Ipv4Addr::new(a, b, c, d))
+    };
+    match address {
+        IpAddr::V4(a) => v4(a),
+        IpAddr::V6(a) => match a.segments() {
+            // An IPv4 address inside: mapped or compatible, NAT64, 6to4.
+            [0, 0, 0, 0, 0, 0 | 0xFFFF, h, l] if a != Ipv6Addr::LOCALHOST => embedded(h, l),
+            [0x64, 0xFF9B, 0, 0, 0, 0, h, l] | [0x2002, h, l, ..] => embedded(h, l),
+            // Only this block is in use on the internet.
+            [first, ..] => first & 0xE000 == 0x2000,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,5 +770,43 @@ mod tests {
         assert!(net("10.0.0.0/8").covers(&net("10.1.0.0/16")));
         assert!(!net("10.1.0.0/16").covers(&net("10.0.0.0/8")));
         assert!(!net("::/0").covers(&net("10.0.0.0/8")));
+    }
+
+    #[test]
+    fn public_addresses() {
+        for a in [
+            "1.1.1.1",
+            "172.32.0.1",
+            "100.128.0.1",
+            "2606:4700::1",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+        ] {
+            assert!(is_public(a.parse().unwrap()), "{a}");
+        }
+        for a in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.0.1",
+            "198.19.0.1",
+            "::",
+            "::1",
+            "fe80::1",
+            "fd00:ec2::254",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::",
+        ] {
+            assert!(!is_public(a.parse().unwrap()), "{a}");
+        }
     }
 }

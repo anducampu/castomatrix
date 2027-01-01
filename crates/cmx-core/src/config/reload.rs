@@ -178,6 +178,7 @@ fn auth_change(old: &super::MountConfig, new: &super::MountConfig) -> Option<Cha
     let gone: Vec<&str> = [
         (AuthMethod::Token, "a token"),
         (AuthMethod::Key, "a listen key"),
+        (AuthMethod::Callback, "the backend's consent"),
     ]
     .into_iter()
     .filter(|(way, _)| old.takes(*way) && !new.takes(*way))
@@ -192,6 +193,28 @@ fn auth_change(old: &super::MountConfig, new: &super::MountConfig) -> Option<Cha
     Some(Change {
         what: format!("mount {}: auth", new.path),
         detail: format!("{} → {}{more}", names(old), names(new)),
+        applied: true,
+        drops,
+    })
+}
+
+/// Another backend, or other settings for the same one. That there is one at all is a change of `auth`.
+fn callback_change(old: &super::MountConfig, new: &super::MountConfig) -> Option<Change> {
+    let (a, b) = (old.asks()?, new.asks()?);
+    if a == b {
+        return None;
+    }
+    let drops = a.url != b.url;
+    Some(Change {
+        what: format!("mount {}: callback", new.path),
+        detail: if drops {
+            format!(
+                "{} → {} (those whom the first let in are disconnected)",
+                a.url, b.url
+            )
+        } else {
+            "changed (new connections)".to_owned()
+        },
         applied: true,
         drops,
     })
@@ -316,6 +339,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
             m.auth.clear();
             m.require_tls = true;
             m.basic = None;
+            m.callback = None;
             Value::try_from(m).ok()
         };
         if m.relay != n.relay {
@@ -338,6 +362,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
         }
         changes.extend(auth_change(m, n));
         changes.extend(require_tls_change(m, n));
+        changes.extend(callback_change(m, n));
         changes.extend(listener_changes(m, n));
         let (mv, nv) = (without_relay(m), without_relay(n));
         let mut d = Vec::new();

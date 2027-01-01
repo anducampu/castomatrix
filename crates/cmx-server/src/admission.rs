@@ -24,6 +24,7 @@ use cmx_icy::auth::{BasicCredentials, parse_basic};
 use cmx_icy::request::{Method, RequestHead, Version};
 
 use crate::access::Identity;
+use crate::callback::{Channel, Consent, Credential, Outcome, Question};
 use crate::conn::{Ctx, Peer};
 use crate::cors::Cors;
 use crate::keyed::Keyed;
@@ -40,6 +41,8 @@ pub(crate) enum User {
     Token(Grant),
     /// A device with a listen key.
     Key(Keyed),
+    /// Whoever the station's backend let in.
+    Asked(Consent),
 }
 
 impl User {
@@ -49,14 +52,23 @@ impl User {
             Self::Named(u) => Some(&u.name),
             Self::Token(t) => t.subject(),
             Self::Key(k) => k.key().sub.as_deref(),
+            Self::Asked(c) => c.sub(),
         }
     }
 
     /// The ID of the listen key they came with.
     pub(crate) fn listen_key(&self) -> Option<&str> {
         match self {
-            Self::Named(_) | Self::Token(_) => None,
+            Self::Named(_) | Self::Token(_) | Self::Asked(_) => None,
             Self::Key(k) => Some(&k.key().id),
+        }
+    }
+
+    /// The session ID that the backend was told.
+    pub(crate) fn session(&self) -> Option<&str> {
+        match self {
+            Self::Asked(c) => c.session(),
+            _ => None,
         }
     }
 }
@@ -81,7 +93,7 @@ pub(crate) struct Users(HashMap<Box<str>, Arc<User>>);
 fn named(user: &Arc<User>) -> Option<&Named> {
     match &**user {
         User::Named(u) => Some(u),
-        User::Token(_) | User::Key(_) => None,
+        User::Token(_) | User::Key(_) | User::Asked(_) => None,
     }
 }
 
@@ -189,6 +201,8 @@ enum Shown<'a> {
     /// An access token, for the API.
     Api(&'a [u8]),
     Login(BasicCredentials),
+    /// Whatever there is, for the station's backend.
+    Ask(Question),
 }
 
 /// What of a request counts on this mount. Other ways to log in than the mount's are passed over: a
@@ -198,25 +212,38 @@ enum Shown<'a> {
 fn shown<'a>(
     head: &'a RequestHead,
     config: &MountConfig,
-    api_tokens: bool,
+    channel: Channel,
     safe: bool,
 ) -> Option<Shown<'a>> {
+    let api_tokens = channel == Channel::History;
     let token = safe && config.takes(AuthMethod::Token);
     let key = config.takes(AuthMethod::Key);
+    let ask = safe && config.takes(AuthMethod::Callback);
+    let is_key = |sent: &[u8]| sent.starts_with(cmx_auth::listen_key::PREFIX.as_bytes());
+    // Where there is a backend too, it gets what can't be one of ours.
+    let is_token = |sent: &[u8]| !ask || sent.iter().filter(|b| **b == b'.').count() == 2;
     // In the address first: it was made for this request.
-    if token && let Some(sent) = in_query(head, "token") {
+    if token
+        && let Some(sent) = in_query(head, "token")
+        && is_token(&sent)
+    {
         return Some(Shown::Token(Cow::Owned(sent)));
     }
-    if key && let Some(sent) = in_query(head, "key") {
+    if key
+        && let Some(sent) = in_query(head, "key")
+        && (!ask || is_key(&sent))
+    {
         return Some(Shown::Key(Cow::Owned(sent)));
     }
-    let is_key = |sent: &[u8]| sent.starts_with(cmx_auth::listen_key::PREFIX.as_bytes());
     if let Some(bearer) = crate::api::bearer(head) {
         if is_key(bearer) {
             return key.then_some(Shown::Key(Cow::Borrowed(bearer)));
         }
         if !safe {
             return None;
+        }
+        if ask && !(token && is_token(bearer)) && !is_ours(bearer) {
+            return question(head, channel).map(Shown::Ask);
         }
         return if token && !bearer.starts_with(cmx_auth::PREFIX.as_bytes()) {
             Some(Shown::Token(Cow::Borrowed(bearer)))
@@ -235,7 +262,63 @@ fn shown<'a>(
         }
     }
     let cookie = crate::auth_session::token(head).filter(|_| token);
-    cookie.map(Shown::Cookie)
+    let question = ask.then(|| question(head, channel)).flatten();
+    match (question, cookie) {
+        // The browser sends the cookie by itself; the rest was made for this request.
+        (Some(q), Some(cookie)) if q.credential.is_none() && q.query.is_none() => {
+            Some(Shown::Cookie(cookie))
+        }
+        (Some(q), _) => Some(Shown::Ask(q)),
+        (None, cookie) => cookie.map(Shown::Cookie),
+    }
+}
+
+/// A token or key that this server made.
+fn is_ours(sent: &[u8]) -> bool {
+    [cmx_auth::PREFIX, cmx_auth::listen_key::PREFIX]
+        .iter()
+        .any(|p| sent.starts_with(p.as_bytes()))
+}
+
+/// What the backend is asked. `None`: the request has one of our own tokens or keys, which are nobody
+/// else's business.
+fn question(head: &RequestHead, channel: Channel) -> Option<Question> {
+    // Old players send Latin-1.
+    let text = |bytes: &[u8]| match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().map(|b| char::from(*b)).collect(),
+    };
+    let basic = head.header("authorization").and_then(parse_basic);
+    let credential = match (crate::api::bearer(head), basic) {
+        (Some(token), _) if is_ours(token) => return None,
+        (_, Some(sent)) if is_ours(&sent.password) => return None,
+        (Some(token), _) => Some(Credential::Bearer(text(token))),
+        (None, Some(sent)) => Some(Credential::Basic {
+            user: text(&sent.user),
+            password: text(&sent.password),
+        }),
+        (None, None) => None,
+    };
+    let query = head.query.as_deref().unwrap_or_default();
+    let pairs = cmx_icy::query::parse(query);
+    if pairs.iter().any(|(_, v)| is_ours(v)) {
+        return None;
+    }
+    let session = cmx_icy::query::get(&pairs, "session")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .filter(|id| crate::sessions::valid_id(id))
+        .map_or_else(crate::sessions::new_id, str::to_owned);
+    let others = query
+        .split('&')
+        .filter(|p| !p.is_empty() && *p != "session" && !p.starts_with("session="));
+    let others = others.collect::<Vec<_>>().join("&");
+    Some(Question {
+        channel,
+        credential,
+        query: Some(others).filter(|q| !q.is_empty()),
+        user_agent: head.header("user-agent").map(text),
+        session: (channel == Channel::Audio).then(|| session.into()),
+    })
 }
 
 /// A parameter of the address, unless it is empty.
@@ -245,14 +328,14 @@ fn in_query(head: &RequestHead, name: &str) -> Option<Vec<u8>> {
     Some(found.1).filter(|v| !v.is_empty())
 }
 
-/// Decides about a request for `mount`. `api_tokens`: one that may look at the mounts will do as well
-/// (the history is part of the API). `safe`: it came over HTTPS, or from this machine.
+/// Decides about a request for `mount`. For the history, which is part of the API, an access token that may
+/// look at the mounts will do as well. `safe`: it came over HTTPS, or from this machine.
 pub(crate) async fn admit(
     ctx: &Ctx,
     mount: Arc<MountRuntime>,
     head: &RequestHead,
     peer: Peer,
-    api_tokens: bool,
+    channel: Channel,
     safe: bool,
 ) -> Result<Admitted, Denied> {
     let config = mount.config();
@@ -264,7 +347,7 @@ pub(crate) async fn admit(
         return Err(Denied::Readable);
     }
     // Every browser starts without a login: that is no guess.
-    let Some(shown) = shown(head, &config, api_tokens, safe) else {
+    let Some(shown) = shown(head, &config, channel, safe) else {
         let other = head.header("authorization").is_some() || in_query(head, "token").is_some();
         return Err(if other && !safe {
             Denied::Readable
@@ -281,6 +364,7 @@ pub(crate) async fn admit(
         Shown::Cookie(token) => return by_token(ctx, mount, token, peer, true),
         Shown::Key(key) => return crate::keyed::admit(ctx, mount, &key, peer, !safe),
         Shown::Api(token) => return by_api_token(ctx, mount, token, peer),
+        Shown::Ask(question) => return by_asking(ctx, mount, question, peer).await,
     };
     let user = std::str::from_utf8(&sent.user)
         .ok()
@@ -335,6 +419,38 @@ fn by_token(
         }
         Err(why) => Err(refused_token(ctx, Some(&mount.path), peer, why)),
     }
+}
+
+/// Asks the station's backend.
+async fn by_asking(
+    ctx: &Ctx,
+    mount: Arc<MountRuntime>,
+    question: Question,
+    peer: Peer,
+) -> Result<Admitted, Denied> {
+    // A reload is going on.
+    let backend = ctx.callbacks.of(&mount.path).ok_or(Denied::Busy)?;
+    let allowed = match backend.decide(ctx, &question, peer).await {
+        Outcome::Allowed(allowed) => allowed,
+        Outcome::NoAnswer if backend.fails_open() => Arc::default(),
+        Outcome::NoAnswer | Outcome::Busy => return Err(Denied::Busy),
+        Outcome::LockedOut(left) => return Err(Denied::LockedOut(left)),
+        Outcome::Refused => {
+            tracing::debug!(mount = %mount.path, %peer, "listener refused by the callback");
+            ctx.audit
+                .refused(peer, Some(&mount.path), "refused_by_callback", None);
+            ctx.metrics.auth_failed(AuthKind::Listener);
+            return Err(Denied::Login);
+        }
+    };
+    let consent = backend.consent(allowed, question, &mount.path, mount.asked());
+    // The settings may have changed meanwhile.
+    if !consent.may_hear(&mount.path, &mount.config()) {
+        return Err(Denied::Busy);
+    }
+    tracing::debug!(mount = %mount.path, user = consent.sub(), %peer, "listener let in by the callback");
+    let user = Some(Arc::new(User::Asked(consent)));
+    Ok(Admitted { mount, user })
 }
 
 /// Counts a token that was refused.
@@ -407,11 +523,13 @@ impl Denied {
         safe: bool,
     ) -> Vec<u8> {
         let key = config.takes(AuthMethod::Key);
+        let browser = crate::transport::is_browser(head);
+        // A web page with a ticket in the address needs another ticket, not a question for a password.
+        let asks = safe && config.takes(AuthMethod::Callback) && !(browser && head.query.is_some());
         // `Basic` makes a browser ask for a name and a password, so only where there are some, and
         // not where anybody could read them. Other players wait for it before they send a login
         // from the address, which can be a listen key.
-        let basic =
-            safe && config.takes(AuthMethod::Basic) || key && !crate::transport::is_browser(head);
+        let basic = safe && config.takes(AuthMethod::Basic) || key && !browser || asks;
         let bearer = safe && config.takes(AuthMethod::Token) || key;
         let ways = [(basic, BASIC), (bearer, BEARER)]
             .into_iter()

@@ -57,10 +57,10 @@ struct Pull {
 
 impl Pulls {
     /// `linger`: [`LINGER`], less in tests.
-    pub(crate) fn new(authorities: Authorities, linger: Duration) -> Self {
+    pub(crate) fn new(authorities: Arc<Authorities>, linger: Duration) -> Self {
         Self {
             linger,
-            authorities: Arc::new(authorities),
+            authorities,
             running: HashMap::new(),
             tasks: JoinSet::new(),
         }

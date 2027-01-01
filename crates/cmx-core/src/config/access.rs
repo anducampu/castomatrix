@@ -25,6 +25,8 @@ pub enum AuthMethod {
     Token,
     /// A permanent key for one device, in the state file.
     Key,
+    /// The station's own backend decides (`[mount.callback]`).
+    Callback,
 }
 
 impl AuthMethod {
@@ -34,6 +36,7 @@ impl AuthMethod {
             Self::Basic => "basic",
             Self::Token => "token",
             Self::Key => "key",
+            Self::Callback => "callback",
         }
     }
 }
@@ -109,7 +112,12 @@ impl Config {
             (!m.takes(AuthMethod::Key) || other.takes(AuthMethod::Key))
                 && (m.require_tls || !other.require_tls)
         };
-        !other.is_private() || m.is_private() && users() && tokens() && keys()
+        // Nobody is asked again, so it has to be the same one.
+        let callback = || {
+            m.asks()
+                .is_none_or(|c| other.asks().is_some_and(|o| o.url == c.url))
+        };
+        !other.is_private() || m.is_private() && users() && tokens() && keys() && callback()
     }
 
     pub(super) fn validate_access(&self) -> Result<(), ConfigError> {
@@ -131,15 +139,15 @@ impl Config {
     fn access_problem(&self, m: &MountConfig) -> Option<String> {
         if !m.is_private() {
             // Somebody took it for protected.
-            if !m.auth.is_empty() || m.basic.is_some() || !m.require_tls {
+            if !m.auth.is_empty() || m.basic.is_some() || m.callback.is_some() || !m.require_tls {
                 return Some(
-                    "auth, require_tls and [mount.basic] protect nothing without access = \"private\"".into(),
+                    "auth, require_tls, [mount.basic] and [mount.callback] protect nothing without access = \"private\"".into(),
                 );
             }
         } else {
             if m.auth.is_empty() {
                 return Some(
-                    "access = \"private\" needs a way to log in: auth = [\"basic\"] and [mount.basic.users], auth = [\"token\"] and [listener_tokens], or auth = [\"key\"] (castomatrix listen-key)"
+                    "access = \"private\" needs a way to log in: auth = [\"basic\"] and [mount.basic.users], auth = [\"token\"] and [listener_tokens], auth = [\"key\"] (castomatrix listen-key), or auth = [\"callback\"] and [mount.callback]"
                         .into(),
                 );
             }
@@ -148,6 +156,9 @@ impl Config {
                     "require_tls = false is for listen keys: without \"key\" in auth nobody could come over plain HTTP"
                         .into(),
                 );
+            }
+            if let Some(problem) = m.callback_problem() {
+                return Some(problem);
             }
             if m.basic.is_some() && !m.takes(AuthMethod::Basic) {
                 return Some("[mount.basic.users] can't log in without \"basic\" in auth".into());
@@ -195,7 +206,7 @@ impl Config {
             if !self.all_may_hear(m, next) {
                 return Some(if m.is_private() {
                     format!(
-                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls)",
+                        "it falls back to {}, which is private and not open to all its listeners (that needs the same user names with the same secrets; for tokens, \"token\" in its auth and every key that may open the first; for listen keys, \"key\" in its auth and the same require_tls; for a callback, the same url)",
                         next.path
                     )
                 } else {

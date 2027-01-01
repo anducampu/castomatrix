@@ -1,0 +1,774 @@
+//! Private mounts whose listeners a station's own backend decides about, over real sockets, with a
+//! backend that can also be slow, wrong or gone.
+
+// Test-only crate: helpers may panic (clippy's allow-unwrap-in-tests covers only #[test] fns).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cmx_core::config::reload::Change;
+use cmx_core::config::{Config, ListenAddress};
+use cmx_server::{Mounts, ReloadRequest, Server};
+use rustls::pki_types::CertificateDer;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{sleep, timeout};
+
+/// `source:a-long-source-password`
+const SOURCE: &str = "Authorization: Basic c291cmNlOmEtbG9uZy1zb3VyY2UtcGFzc3dvcmQ=\r\n";
+/// `admin:a-long-source-password`
+const ADMIN: &str = "Authorization: Basic YWRtaW46YS1sb25nLXNvdXJjZS1wYXNzd29yZA==\r\n";
+const BROWSER: &str = "User-Agent: Mozilla/5.0 (X11)\r\nAccept-Language: ro\r\n";
+
+enum Reply {
+    Json(Value),
+    Raw(Vec<u8>),
+    /// So many milliseconds late.
+    Late(u64, Value),
+    /// A byte every 50 ms.
+    Drip(Value),
+    Hang,
+    Close,
+}
+
+fn raw(status: &str, more: &str, body: &str) -> Reply {
+    let len = body.len();
+    Reply::Raw(
+        format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\n{more}\r\n{body}").into_bytes(),
+    )
+}
+
+/// A request as it came: the head, and the body.
+type Asked = Arc<Mutex<Vec<(String, Value)>>>;
+
+#[derive(Clone)]
+struct Backend {
+    port: u16,
+    asked: Asked,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Backend {
+    async fn start(reply: impl Fn(&Value) -> Reply + Send + Sync + 'static) -> Self {
+        Self::with_tls(None, reply).await
+    }
+
+    async fn with_tls(
+        tls: Option<Arc<rustls::ServerConfig>>,
+        reply: impl Fn(&Value) -> Reply + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = Self {
+            port: listener.local_addr().unwrap().port(),
+            asked: Arc::default(),
+            connections: Arc::default(),
+        };
+        let (b, reply) = (backend.clone(), Arc::new(reply));
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                b.connections.fetch_add(1, Ordering::SeqCst);
+                let (b, reply, tls) = (b.clone(), Arc::clone(&reply), tls.clone());
+                tokio::spawn(async move {
+                    match tls {
+                        None => b.serve(s, &*reply).await,
+                        Some(c) => {
+                            if let Ok(s) = tokio_rustls::TlsAcceptor::from(c).accept(s).await {
+                                b.serve(s, &*reply).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        backend
+    }
+
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut s: S,
+        reply: &(impl Fn(&Value) -> Reply + ?Sized),
+    ) {
+        loop {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                match s.read_u8().await {
+                    Ok(b) => head.push(b),
+                    Err(_) => return,
+                }
+            }
+            let head = String::from_utf8(head).unwrap();
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "));
+            let mut body = vec![0; length.unwrap().parse().unwrap()];
+            s.read_exact(&mut body).await.unwrap();
+            let question: Value = serde_json::from_slice(&body).unwrap();
+            self.asked.lock().unwrap().push((head, question.clone()));
+            let ok = |v: &Value| match raw("200 OK", "", &v.to_string()) {
+                Reply::Raw(b) => b,
+                _ => unreachable!(),
+            };
+            let bytes = match reply(&question) {
+                Reply::Json(v) => ok(&v),
+                Reply::Raw(b) => b,
+                Reply::Late(ms, v) => {
+                    sleep(Duration::from_millis(ms)).await;
+                    ok(&v)
+                }
+                Reply::Drip(v) => {
+                    for b in ok(&v) {
+                        if s.write_all(&[b]).await.is_err() {
+                            return;
+                        }
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                    continue;
+                }
+                Reply::Hang => {
+                    let _ = s.read_u8().await;
+                    return;
+                }
+                Reply::Close => return,
+            };
+            if s.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn questions(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    fn last(&self) -> (String, Value) {
+        self.asked.lock().unwrap().last().unwrap().clone()
+    }
+
+    fn mount(&self, path: &str, more: &str) -> String {
+        format!(
+            "[[mount]]\npath = \"{path}\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"callback\"]\n\
+             [mount.callback]\nurl = \"http://127.0.0.1:{}/ask?site=1\"\nsecret_env = \"SECRET\"\n{more}\n",
+            self.port
+        )
+    }
+}
+
+struct Srv {
+    addr: SocketAddr,
+    mounts: Arc<Mounts>,
+    config: String,
+    reload: mpsc::Sender<ReloadRequest>,
+    _stop: oneshot::Sender<()>,
+}
+
+struct Answer {
+    head: String,
+    stream: TcpStream,
+}
+
+impl Answer {
+    fn status(&self) -> u16 {
+        self.head.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    async fn body(mut self) -> String {
+        let mut body = Vec::new();
+        let read = self.stream.read_to_end(&mut body);
+        timeout(Duration::from_secs(5), read)
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    async fn ends(&mut self) -> bool {
+        let mut buf = vec![0; 64 * 1024];
+        let end = async { while !matches!(self.stream.read(&mut buf).await, Ok(0) | Err(_)) {} };
+        timeout(Duration::from_secs(1), end).await.is_ok()
+    }
+}
+
+async fn start(limits: &str, mounts: &str) -> Srv {
+    trusting(limits, mounts, None).await
+}
+
+async fn trusting(limits: &str, mounts: &str, root: Option<CertificateDer<'static>>) -> Srv {
+    let config = format!(
+        r#"
+[server]
+admin_password_env = "PW"
+trusted_proxies = ["127.0.0.9"]
+[limits]
+{limits}
+[[listen]]
+address = "127.0.0.1:0"
+roles = ["listeners", "sources", "admin", "api", "metrics"]
+{mounts}"#
+    );
+    let server = Server::bind_with_env(Config::parse(&config).unwrap(), |v| match v {
+        "PW" => Some("a-long-source-password".into()),
+        "SECRET" => Some("the-backends-secret".into()),
+        _ => None,
+    })
+    .await
+    .unwrap();
+    let server = match root {
+        Some(root) => server.trust_for_relays(root),
+        None => server,
+    };
+    let ListenAddress::Tcp(addr) = server.local_addresses()[0] else {
+        panic!("tcp expected");
+    };
+    let mounts = server.mounts();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (reload, reloads) = mpsc::channel(1);
+    tokio::spawn(server.run_with_reload(
+        async move {
+            let _ = stopped.await;
+        },
+        reloads,
+    ));
+    Srv {
+        addr,
+        mounts,
+        config,
+        reload,
+        _stop: stop,
+    }
+}
+
+async fn send(addr: SocketAddr, from: &str, request: &str) -> Answer {
+    let s = TcpSocket::new_v4().unwrap();
+    s.bind(format!("{from}:0").parse().unwrap()).unwrap();
+    let mut stream = s.connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let byte = timeout(Duration::from_secs(20), stream.read_u8()).await;
+        head.push(byte.expect("an answer within 20 s").unwrap());
+    }
+    Answer {
+        head: String::from_utf8(head).unwrap(),
+        stream,
+    }
+}
+
+/// Over HTTPS, from the client 203.0.`client`.
+async fn get(addr: SocketAddr, client: &str, path: &str, more: &str) -> Answer {
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: radio.test\r\nX-Forwarded-For: 203.0.{client}\r\nX-Forwarded-Proto: https\r\n{more}\r\n"
+    );
+    send(addr, "127.0.0.9", &request).await
+}
+
+impl Srv {
+    async fn get(&self, client: u8, path: &str, more: &str) -> Answer {
+        get(self.addr, &format!("113.{client}"), path, more).await
+    }
+
+    async fn source(&self, mount: &str) {
+        let put =
+            format!("PUT {mount} HTTP/1.1\r\nHost: x\r\n{SOURCE}Content-Type: audio/mpeg\r\n\r\n");
+        let mut s = send(self.addr, "127.0.0.1", &put).await;
+        assert_eq!(s.status(), 200);
+        tokio::spawn(async move {
+            let mut frame = vec![0xFF, 0xFB, 0x90, 0x00];
+            frame.resize(417, 0x55);
+            while s.stream.write_all(&frame).await.is_ok() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let title = cmx_meta::Metadata {
+            title: Some("Secret Song".into()),
+            ..cmx_meta::Metadata::default()
+        };
+        self.mounts.update_metadata(mount, title).unwrap();
+        for _ in 0..500 {
+            let st = self.mounts.stats(mount).unwrap();
+            if st.source_connected && st.ring.media_time > Duration::from_millis(300) {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{mount} is not live");
+    }
+
+    async fn reload(&self, config: &str) -> Vec<Change> {
+        let (reply, answer) = oneshot::channel();
+        let config = Config::parse(config).unwrap();
+        let request = ReloadRequest { config, reply };
+        self.reload.send(request).await.unwrap();
+        answer.await.unwrap().unwrap()
+    }
+
+    async fn metrics(&self) -> String {
+        let request = "GET /metrics HTTP/1.1\r\n\r\n";
+        send(self.addr, "127.0.0.1", request).await.body().await
+    }
+}
+
+fn login(user: &str, password: &str) -> String {
+    let text = cmx_icy::auth::basic(user, password);
+    format!("Authorization: {text}\r\n")
+}
+
+/// Without what differs between two answers to the same thing.
+fn same(answer: &str) -> String {
+    let lines = answer.lines().filter(|l| !l.starts_with("Date:"));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn yes(_: &Value) -> Reply {
+    Reply::Json(json!({"allow": true}))
+}
+
+#[tokio::test]
+async fn the_backend_is_told_what_the_listener_shows() {
+    let backend = Backend::start(|q| {
+        let allow = q["credential"]["password"] == "pass wörd" || q["query"] == "ticket=a%26b&x";
+        Reply::Json(json!({"allow": allow, "sub": "u123", "cache_seconds": 0}))
+    })
+    .await;
+    let srv = start("", &backend.mount("/p", "")).await;
+    srv.source("/p").await;
+
+    let more = format!("User-Agent: Radio/1\r\n{}", login("ana", "pass wörd"));
+    let ana = srv.get(7, "/p?session=abcdefghijklmnop", &more).await;
+    assert_eq!(ana.status(), 200, "{}", ana.head);
+    let (head, question) = backend.last();
+    assert!(head.starts_with("POST /ask?site=1 HTTP/1.1\r\n"), "{head}");
+    assert!(
+        head.contains("\r\nAuthorization: Bearer the-backends-secret\r\n"),
+        "{head}"
+    );
+    assert_eq!(
+        question,
+        json!({"version": 1, "mount": "/p", "channel": "audio", "session": "abcdefghijklmnop",
+            "ip": "203.0.113.7", "user_agent": "Radio/1", "query": null,
+            "credential": {"type": "basic", "user": "ana", "password": "pass wörd"}})
+    );
+    // The listener's session is the one that the backend knows, and the list has its `sub`.
+    let ticket = srv.get(8, "/p?ticket=a%26b&x", "").await;
+    assert_eq!(ticket.status(), 200);
+    let (_, question) = backend.last();
+    assert_eq!(question["credential"], Value::Null);
+    let session = question["session"].as_str().unwrap();
+    assert!(
+        ticket
+            .head
+            .contains(&format!("Castomatrix-Session: {session}\r\n")),
+        "{}",
+        ticket.head
+    );
+    let list =
+        format!("GET /admin/listclients?mount=/p HTTP/1.1\r\nHost: localhost\r\n{ADMIN}\r\n");
+    let list = send(srv.addr, "127.0.0.1", &list).await;
+    assert_eq!(list.status(), 200);
+
+    // Each time other clients: a refusal is remembered.
+    for (i, (path, channel)) in [
+        ("/p/metadata", "metadata"),
+        ("/p/metadata.json", "metadata"),
+        ("/api/v1/mounts/p/history", "metadata"),
+        ("/p", "audio"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let client = 20 + 10 * u8::try_from(i).unwrap();
+        let a = srv.get(client, path, &login("ana", "pass wörd")).await;
+        assert_eq!(a.status(), 200, "{path}");
+        let (_, question) = backend.last();
+        assert_eq!(question["channel"], channel, "{path}");
+        assert_eq!(question["session"].is_null(), channel == "metadata");
+        // One refusal, whatever was wrong.
+        let none = srv.get(client + 1, path, "").await;
+        assert_eq!(none.status(), 401, "{path}");
+        assert_eq!(backend.last().1["credential"], Value::Null);
+        let none = same(&none.head) + &none.body().await;
+        for wrong in [login("ana", "x"), "Authorization: Bearer abc\r\n".into()] {
+            let a = srv.get(client + 2, path, &wrong).await;
+            assert_eq!(same(&a.head) + &a.body().await, none, "{path} {wrong}");
+        }
+        assert_eq!(
+            backend.last().1["credential"],
+            json!({"type": "bearer", "token": "abc"})
+        );
+    }
+    // A browser asks for a password, but not if the page brought a ticket.
+    let asks = |a: &Answer| a.head.contains("\r\nWWW-Authenticate: Basic ");
+    assert!(asks(&srv.get(12, "/p", BROWSER).await));
+    assert!(!asks(&srv.get(12, "/p?ticket=old", BROWSER).await));
+    // Nobody reads a login on the way: over plain HTTP nobody is asked.
+    let before = backend.questions();
+    let plain = format!(
+        "GET /p HTTP/1.1\r\nHost: radio.test\r\nX-Forwarded-For: 203.0.113.13\r\nX-Forwarded-Proto: http\r\n{}\r\n",
+        login("ana", "pass wörd")
+    );
+    assert_eq!(send(srv.addr, "127.0.0.9", &plain).await.status(), 403);
+    assert_eq!(backend.questions(), before);
+}
+
+#[tokio::test]
+async fn our_own_tokens_and_keys_are_not_shown_to_it() {
+    let backend = Backend::start(yes).await;
+    let mount = backend.mount("/p", "");
+    let both = mount
+        .replace("/p\"", "/both\"")
+        .replace("[\"callback\"]", "[\"key\", \"callback\"]");
+    let srv = start("", &(mount + &both)).await;
+    srv.source("/p").await;
+    let (key, token) = (
+        format!("cmxk_7KQ2M9XA_{}", "A".repeat(32)),
+        format!("cmxt_7KQ2M9XA_{}", "A".repeat(32)),
+    );
+    for mount in ["/p", "/both"] {
+        for secret in [&key, &token] {
+            for (path, more) in [
+                (format!("{mount}?key={secret}"), String::new()),
+                (format!("{mount}?a=1&b={secret}"), String::new()),
+                (mount.into(), format!("Authorization: Bearer {secret}\r\n")),
+                (mount.into(), login("x", secret)),
+            ] {
+                let a = srv.get(1, &path, &more).await;
+                // 503: there is no state file to look a key up in.
+                assert!(matches!(a.status(), 401 | 503), "{path} {more}");
+            }
+        }
+    }
+    assert_eq!(backend.questions(), 0);
+    assert_eq!(srv.get(1, "/p", "").await.status(), 200);
+    // A key of the station's own is for its backend.
+    srv.source("/both").await;
+    assert_eq!(srv.get(1, "/both?key=abc", "").await.status(), 200);
+    assert_eq!(backend.last().1["query"], "key=abc");
+}
+
+#[tokio::test]
+async fn answers_are_remembered_for_each_login_and_address() {
+    let backend = Backend::start(|q| {
+        let seconds = if q["query"] == "never" { 0 } else { 1 };
+        let allow = q["query"] != "no";
+        Reply::Late(200, json!({"allow": allow, "cache_seconds": seconds}))
+    })
+    .await;
+    let srv = start("auth_max_failures = 0", &backend.mount("/p", "")).await;
+    srv.source("/p").await;
+    // Twenty at once: one question.
+    let all: Vec<_> = (0..20)
+        .map(|_| {
+            let addr = srv.addr;
+            tokio::spawn(async move { get(addr, "113.1", "/p?a", "").await.status() })
+        })
+        .collect();
+    for a in all {
+        assert_eq!(a.await.unwrap(), 200);
+    }
+    assert_eq!(backend.questions(), 1);
+    srv.get(1, "/p?a", "").await;
+    assert_eq!(backend.questions(), 1);
+    // Somebody else, something else, another channel.
+    srv.get(2, "/p?a", "").await;
+    srv.get(1, "/p?b", "").await;
+    srv.get(1, "/p/metadata.json?a", "").await;
+    srv.get(1, "/p?a", &login("a", "")).await;
+    assert_eq!(backend.questions(), 5);
+    sleep(Duration::from_millis(1100)).await;
+    srv.get(1, "/p?a", "").await;
+    assert_eq!(backend.questions(), 6);
+    for _ in 0..2 {
+        assert_eq!(srv.get(1, "/p?never", "").await.status(), 200);
+    }
+    assert_eq!(backend.questions(), 8);
+    for _ in 0..3 {
+        assert_eq!(srv.get(1, "/p?no", "").await.status(), 401);
+    }
+    assert_eq!(backend.questions(), 9);
+    // One after the other, over one connection; it may have been closed while waiting above.
+    assert!(backend.connections.load(Ordering::SeqCst) <= 3);
+    let metrics = srv.metrics().await;
+    for line in [
+        "castomatrix_callback_answers_total{mount=\"/p\",result=\"allowed\"} 8",
+        "castomatrix_callback_answers_total{mount=\"/p\",result=\"refused\"} 1",
+        "castomatrix_callback_answers_total{mount=\"/p\",result=\"remembered\"} 22",
+        "castomatrix_callback_waiting{mount=\"/p\"} 0",
+    ] {
+        assert!(metrics.contains(line), "{line}\n{metrics}");
+    }
+}
+
+/// What a backend can do wrong, by the query of the question.
+fn trouble(q: &Value) -> Reply {
+    let good = json!({"allow": true});
+    match q["query"].as_str().unwrap_or_default() {
+        "500" => raw("500 Oops", "", &good.to_string()),
+        "404" => raw("404 Not Found", "", "{\"allow\":false}"),
+        "moved" => raw("302 Found", "Location: /other\r\n", ""),
+        "html" => raw("200 OK", "", "<html>"),
+        "empty" => raw("200 OK", "", ""),
+        "list" => raw("200 OK", "", "[true]"),
+        "twice" => raw("200 OK", "", "{\"allow\":true,\"allow\":true}"),
+        "text" => Reply::Json(json!({"allow": "yes"})),
+        "sub" => Reply::Json(json!({"allow": true, "sub": 7})),
+        "limit" => Reply::Json(json!({"allow": true, "max_streams": 1})),
+        "ttl" => Reply::Json(json!({"allow": true, "session_ttl": 60})),
+        "big" => Reply::Json(json!({"allow": true, "x": "y".repeat(20_000)})),
+        "cut" => Reply::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{\"allow\":true}".into()),
+        "noise" => Reply::Raw(vec![0xFF; 100]),
+        "drip" => Reply::Drip(good),
+        "hang" => Reply::Hang,
+        "close" => Reply::Close,
+        "chunked" => Reply::Raw(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"all\r\n9\r\now\":true}\r\n0\r\n\r\n"
+                .into(),
+        ),
+        "no" => Reply::Json(json!({"allow": false, "sub": 7, "max_streams": 1})),
+        _ => Reply::Json(good),
+    }
+}
+
+const WRONG: [&str; 17] = [
+    "500", "404", "moved", "html", "empty", "list", "twice", "text", "sub", "limit", "ttl", "big",
+    "cut", "noise", "drip", "hang", "close",
+];
+
+#[tokio::test]
+async fn no_answer_is_not_a_no() {
+    let backend = Backend::start(trouble).await;
+    let fast = "timeout = \"500ms\"";
+    let mounts = backend.mount("/p", fast)
+        + &backend.mount("/open", &format!("{fast}\ncallback_fail = \"allow\""));
+    let gone = backend
+        .mount("/gone", fast)
+        .replace(&format!(":{}/", backend.port), ":1/");
+    let srv = start("auth_max_failures = 3", &(mounts + &gone)).await;
+    srv.source("/p").await;
+    srv.source("/open").await;
+    let busy = srv.get(1, "/gone?a", "").await;
+    assert_eq!(busy.status(), 503);
+    assert!(busy.head.contains("\r\nRetry-After: "), "{}", busy.head);
+    let busy = same(&busy.head) + &busy.body().await;
+    for wrong in WRONG {
+        let started = Instant::now();
+        let a = srv.get(1, &format!("/p?{wrong}"), "").await;
+        assert!(started.elapsed() < Duration::from_millis(1500), "{wrong}");
+        assert_eq!(same(&a.head) + &a.body().await, busy, "{wrong}");
+    }
+    // None of that counts as a wrong login, nor is it remembered.
+    for good in ["fine", "chunked"] {
+        assert_eq!(srv.get(1, &format!("/p?{good}"), "").await.status(), 200);
+    }
+    assert_eq!(srv.get(1, "/p?no", "").await.status(), 401);
+
+    for wrong in ["500", "html", "ttl"] {
+        let a = srv.get(1, &format!("/open?{wrong}"), "").await;
+        assert_eq!(a.status(), 200, "{wrong}");
+    }
+    assert_eq!(srv.get(1, "/open?no", "").await.status(), 401);
+    assert_eq!(srv.get(1, "/open?hang", "").await.status(), 200);
+    // For a while nobody has to wait for a backend that is gone.
+    let (started, before) = (Instant::now(), backend.questions());
+    assert_eq!(srv.get(1, "/open?fine", "").await.status(), 200);
+    assert!(started.elapsed() < Duration::from_millis(300));
+    assert_eq!(backend.questions(), before);
+}
+
+#[tokio::test]
+async fn guesses_are_counted_and_old_radios_are_not() {
+    let backend = Backend::start(|q| {
+        let allow = q["credential"]["password"] == "right";
+        Reply::Late(100, json!({"allow": allow}))
+    })
+    .await;
+    let srv = start("auth_max_failures = 5", &backend.mount("/p", "")).await;
+    srv.source("/p").await;
+    // The same wrong login, longer than it is remembered, on every channel; and none at all.
+    for i in 0..12 {
+        let path = ["/p", "/p/metadata.json", "/p/metadata"][i % 3];
+        assert_eq!(srv.get(1, path, &login("ana", "old")).await.status(), 401);
+        assert_eq!(srv.get(1, path, "").await.status(), 401);
+    }
+    assert_eq!(srv.get(1, "/p", &login("ana", "right")).await.status(), 200);
+    // Sixty guesses at once: hardly more of them are tried than one by one.
+    let before = backend.questions();
+    let guesses: Vec<_> = (0..60)
+        .map(|i| {
+            let (addr, guess) = (srv.addr, login("ana", &format!("guess-{i}")));
+            tokio::spawn(async move { get(addr, "113.2", "/p", &guess).await.status() })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for g in guesses {
+        answers.push(g.await.unwrap());
+    }
+    let tried = backend.questions() - before;
+    assert!((5..=8).contains(&tried), "{tried}");
+    assert!(
+        answers.iter().all(|a| matches!(a, 401 | 429)),
+        "{answers:?}"
+    );
+    let right = login("ana", "right");
+    assert_eq!(srv.get(2, "/p", &right).await.status(), 429);
+    assert_eq!(srv.get(3, "/p", &right).await.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backend_that_hangs_disturbs_nobody_who_listens() {
+    let backend = Backend::start(|q| match q["query"].as_str() {
+        Some("in") => Reply::Json(json!({"allow": true})),
+        _ => Reply::Hang,
+    })
+    .await;
+    let srv = start("", &backend.mount("/p", "timeout = \"1s\"")).await;
+    srv.source("/p").await;
+    let mut player = srv.get(1, "/p?in", "").await;
+    assert_eq!(player.status(), 200);
+    let listening = tokio::spawn(async move {
+        let (mut longest, mut last) = (Duration::ZERO, Instant::now());
+        let (mut buf, until) = (vec![0; 64 * 1024], Instant::now() + Duration::from_secs(4));
+        while Instant::now() < until {
+            assert!(player.stream.read(&mut buf).await.unwrap() > 0);
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+        }
+        longest
+    });
+    let started = Instant::now();
+    let crowd: Vec<_> = (0..400)
+        .map(|i| {
+            let addr = srv.addr;
+            let client = format!("{}.{}", 1 + i / 200, 1 + i % 200);
+            tokio::spawn(async move { get(addr, &client, "/p?out", "").await.status() })
+        })
+        .collect();
+    for c in crowd {
+        assert_eq!(c.await.unwrap(), 503);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "each waits 2 s at most"
+    );
+    let longest = listening.await.unwrap();
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
+}
+
+#[tokio::test]
+async fn a_reload_ends_those_whom_another_backend_let_in() {
+    let (one, two) = (Backend::start(yes).await, Backend::start(yes).await);
+    let srv = start("", &one.mount("/p", "")).await;
+    srv.source("/p").await;
+    let (mut sound, mut titles) = (
+        srv.get(1, "/p", "").await,
+        srv.get(2, "/p/metadata", "").await,
+    );
+    let change = |all: &[Change], what: &str| {
+        let c = all.iter().find(|c| c.what == format!("mount /p: {what}"));
+        c.map(|c| (c.drops, c.detail.clone())).unwrap()
+    };
+    let other = format!("{}\ntimeout = \"1s\"", srv.config);
+    let (drops, _) = change(&srv.reload(&other).await, "callback");
+    assert!(!drops);
+    assert!(!sound.ends().await && !titles.ends().await);
+
+    let moved = other.replace(&format!(":{}/", one.port), &format!(":{}/", two.port));
+    let (drops, detail) = change(&srv.reload(&moved).await, "callback");
+    assert!(drops && !detail.contains("site=1"), "{detail}");
+    assert!(sound.ends().await && titles.ends().await);
+    assert_eq!(srv.get(1, "/p", "").await.status(), 200);
+    assert_eq!(two.questions(), 1);
+
+    let mut sound = srv.get(1, "/p", "").await;
+    let key = moved.replace("[\"callback\"]", "[\"key\"]");
+    let key = key.split("[mount.callback]").next().unwrap();
+    let (drops, detail) = change(&srv.reload(key).await, "auth");
+    assert!(drops, "{detail}");
+    assert!(sound.ends().await);
+}
+
+#[tokio::test]
+async fn an_operator_moves_those_whose_answer_named_the_mount() {
+    let backend = Backend::start(|q| {
+        let mounts = if q["query"] == "two" {
+            json!(["/b", "/c/*"])
+        } else {
+            json!([])
+        };
+        Reply::Json(json!({"allow": true, "mounts": mounts}))
+    })
+    .await;
+    let srv = start("", &(backend.mount("/a", "") + &backend.mount("/b", ""))).await;
+    srv.source("/a").await;
+    srv.source("/b").await;
+    let _one = srv.get(1, "/a?one", "").await;
+    let _two = srv.get(2, "/a?two", "").await;
+    let request = format!(
+        "GET /admin/moveclients?mount=/a&destination=/b HTTP/1.1\r\nHost: localhost\r\n{ADMIN}\r\n"
+    );
+    assert_eq!(send(srv.addr, "127.0.0.1", &request).await.status(), 200);
+    let listeners = || ["/a", "/b"].map(|m| srv.mounts.stats(m).unwrap().listeners);
+    for _ in 0..30 {
+        if listeners() == [1, 1] {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(listeners(), [1, 1]);
+}
+
+#[tokio::test]
+async fn passwords_go_only_to_a_backend_that_proves_its_name() {
+    let params = |name: &str| rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+    let mut ca = params("ca.test");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let root = ca.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+    let mut old = params("localhost");
+    old.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    old.not_after = rcgen::date_time_ymd(2021, 1, 1);
+    let mut mounts = String::new();
+    let mut backends = Vec::new();
+    for (path, params) in [
+        ("/good", params("localhost")),
+        ("/other", params("other.test")),
+        ("/old", old),
+    ] {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            key.serialize_der().try_into().unwrap(),
+        )
+        .unwrap();
+        let b = Backend::with_tls(Some(Arc::new(tls)), yes).await;
+        let url = format!("http://127.0.0.1:{}", b.port);
+        let https = format!("https://localhost:{}", b.port);
+        mounts += &b.mount(path, "").replace(&url, &https);
+        backends.push(b);
+    }
+    let srv = trusting("", &mounts, Some(root.der().clone())).await;
+    srv.source("/good").await;
+    for (i, (path, status)) in [("/good", 200), ("/other", 503), ("/old", 503)]
+        .into_iter()
+        .enumerate()
+    {
+        let a = srv.get(1, path, &login("ana", "secret")).await;
+        assert_eq!(a.status(), status, "{path}");
+        assert_eq!(backends[i].questions(), usize::from(status == 200));
+    }
+    srv.get(2, "/good", "").await;
+    assert_eq!(backends[0].connections.load(Ordering::SeqCst), 1, "kept");
+}
