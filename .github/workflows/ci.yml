@@ -127,6 +127,23 @@ jobs:
           RUSTFLAGS: --cfg fuzzing -D warnings
       - run: scripts/fuzz.sh ${{ github.event_name == 'schedule' && 300 || 60 }}
 
+  # The examples for signing listener links (examples/signing), against a real server. Node, Python, PHP and Go
+  # are the ones of GitHub's machines; the libraries are pinned.
+  examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked -p cmx-cli
+      - run: scripts/check-examples.py
+        env:
+          CMX_REQUIRE_EXAMPLES: "1"
+
   deny:
     runs-on: ubuntu-latest
     steps:
