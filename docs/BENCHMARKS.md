@@ -97,6 +97,22 @@ That took 15 to 16% of one core in those seconds, the sound for everybody includ
 most, and the last sound came at most 66 ms after the request. It cost 2.4 ms of CPU time each, as everybody on the mount looks again. Who stayed had no pause longer than 139 ms (123 ms before). Each user
 who is remembered takes about 0.5 KiB of memory. A real disk adds the time that it takes to write.
 
+## Session records and listening hours
+
+2027-01-02, loopback, 5,000 listeners of a public mount, each with an address of its own (28 threads, MP3 at 128 kbit/s). Half of them are cut at the same moment. One run each way.
+
+| | Off | Hours, songs and records on |
+| --- | --- | --- |
+| Memory for each listener | 1,061 B | 1,087 B |
+| CPU while all listen, of one core | 32% | 33% |
+| CPU in the 3 s after the cut, of one core | 18% | 19% |
+| Longest pause of who stayed | 126 ms | 127 ms |
+| Records, of 5,000 | – | 5,000 |
+
+The differences in CPU time and pauses are within what two runs differ by anyway.
+
+**Reading** a full directory (941 MB, 2.9 million records, in the page cache): the last 100 in 0.02 s, all of a user who isn't there in 2 s.
+
 ## Endurance
 
 Every release runs for at least 24 hours on a 1 vCPU server with about 235 listeners. Some of them come and go; the source flaps, titles change,

@@ -433,7 +433,13 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
   - **A `jti`** is refused for as long as such a token can be good.
   - **Remembered** in the state file for the longest life a token can have (7 days), 100,000 at most. Stations on one server share these, and the 100,000 listen keys, in equal parts: a station is the mounts of a valid `keys` token, and its part counts the revocations it made and every listen key for its own mounts only. If the file can't be used, signed tokens still work (they need no state) and revocations from before the restart are unknown.
   - **Scope:** a `keys` token revokes on its own mounts only: two stations on one server can both have a user "17".
-- **Accounting.** Every session produces a record when it ends: session ID, `sub`, mount, start, end, bytes, client type, country, and the IP, either hashed or in full as the operator configures. Records go to a log, a signed webhook or the API. Aggregate tuning hours and per-song listener counts (metadata events × overlapping sessions) are computed for royalty reports. Icecast's `listener_remove` callback is sent for compatibility.
+- **Accounting.** With `[sessions] enabled = true` every connection produces a record when it ends: an ID of its own, session ID, `sub`, how they logged in, listen key, mount, start, length, bytes, player, why it ended, and the IP, hashed (the default), in full, as its network or not at all. Country: later.
+  - Records are lines in files of their own (`<state_dir>/sessions/`, a file per day, [`schema/session-v1.json`](schema/session-v1.json)), for `keep_days` and up to `max_size`; not in the state file, which would grow to gigabytes. `GET /api/v1/sessions` and `castomatrix sessions list` read them; signed webhooks come later.
+  - The hash is an HMAC with a random key that changes every day (UTC); the old one is deleted.
+  - Nobody waits for the disk: a bounded queue, and what is lost is counted. After 60 records a minute those of one address on one mount are only counted.
+  - Hours listened (by mount and hour) and the listeners of each song are added up as people listen, not from the records: they are right also if those are off or lost. They are in `stats.redb`, a file of its own: nothing that is wrong with it can stop tokens and listen keys. `GET /api/v1/stats/hours` and `/stats/songs`, `castomatrix hours` and `songs`.
+  - A mount's hours are those of who asked for it, also on its fallback; its songs are what they heard. Nothing in hours and songs is about a person, so they are on by default.
+  - Icecast's `listener_remove` callback is sent for compatibility.
 
 ### Security rules
 
@@ -585,7 +591,7 @@ Easy scale-out to very large audiences is a headline feature, not an afterthough
 | Auth backend (`callback`) | Called by each edge with caching. The docs warn that it needs a backend that scales with connection rate, and recommend tokens instead for large audiences |
 | Concurrent-stream limits | Edges report session start and stop to the origin's session registry over the control channel. With `kick_oldest` (the default) enforcement is eventually consistent within about 1 s: the origin tells the edge holding the oldest session to close it. `reject_new` makes the edge ask the origin before admitting, which adds one round-trip at connect time |
 | Revocation and kicks | Broadcast by the origin to every edge, applied within 1 s |
-| Session accounting | Each edge batches its session records to the origin (or straight to the configured sink), at least once, deduplicated by session ID |
+| Session accounting | Each edge batches its session records to the origin (or straight to the configured sink), at least once, deduplicated by the record's own ID (a session ID is used again). Hours and songs are added up, peaks are not |
 | Stats | Edges push per-mount counters every second. `status-json.xsl`, the API and the dashboard show cluster-wide totals by default (`?scope=node` for one node). Prometheus scrapes each node, labelled with `node` |
 | Config reload | Applied at the origin and pushed to edges as a versioned config. Each edge applies only what changed, without dropping listeners |
 | TLS certificates | ACME runs on the origin; certificates are distributed to edges over the control channel. Edges can also use their own files or certificates from a load balancer |
@@ -678,6 +684,7 @@ Everything an operator does in the UI is also possible through the API and confi
   - `/listen-keys` makes, lists, changes and revokes listen keys, for `admin` and for `keys` tokens. Keys are shown once, when they are made.
   - `/sessions/revoke` ends all streams of a user, for the same two.
   - `GET /audit` answers from the audit log, the newest first, with filters and pages.
+  - `/stats/hours`, `/stats/songs` and `/sessions`: see "Accounting". Records only for `operator` (its own mounts) and `admin`.
   - How to use it: [`API.md`](API.md).
 - **Metrics:** Prometheus at `/metrics`, covering listeners per mount and rendition, relays, egress bytes, source bitrate and drops, buffer lag, slow-client skips, TLS handshakes, certificate expiry and auth failures. A Grafana dashboard ships in the repo.
 - **Logs:** structured JSON via `tracing`, with access logs in combined format optional for existing log tooling. OpenTelemetry tracing is optional.
@@ -732,7 +739,7 @@ Castomatrix is written in Rust. It has no garbage-collection pauses, has compile
 | Password hashing | `argon2` | MIT / Apache-2.0 |
 | Listener tokens (JWT, EdDSA/ES256 only) | `jsonwebtoken` | MIT |
 | HMAC and SHA-2 (webhook signatures, key hashes) | `hmac`, `sha2` | MIT / Apache-2.0 |
-| Embedded state (keys, revocations, sessions; v0.3) | `redb` | MIT / Apache-2.0 |
+| Embedded state (keys, revocations, listening hours; v0.3) | `redb` | MIT / Apache-2.0 |
 | Rate limiting | own code (`cmx-server`, `gate.rs`): open connections and rate in one entry per address, in a table that open connections bound | |
 | Metrics, logs | `metrics` + Prometheus exporter, `tracing` | MIT |
 | Admin UI | TypeScript SPA embedded in the binary | MIT |

@@ -16,8 +16,8 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 
 | Role | May |
 | --- | --- |
-| `viewer` | see the server and its mounts |
-| `operator` | that, and on its mounts: see the source and the listeners, end them, set titles |
+| `viewer` | see the server and its mounts, listening hours and songs |
+| `operator` | that, and on its mounts: see the source, the listeners and the records of those who left, end them, set titles |
 | `keys` | on its mounts: manage the listen keys, and end all streams of a user. Nothing else |
 | `admin` | everything, on every mount: also certificates, tokens and reloads |
 
@@ -54,6 +54,9 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | `GET`, `POST /listen-keys` | lists and makes [listen keys](#listen-keys) | `keys` or `admin` |
 | `GET`, `PATCH`, `DELETE /listen-keys/{id}` | shows, changes or renews, and revokes one | `keys` or `admin` |
 | `POST /sessions/revoke` | ends [all streams of a user](#ending-all-streams-of-a-user), a signed token or a listen key | `keys` or `admin` |
+| `GET /stats/hours` | [how long people listened](#listening-hours-and-songs), by hour, day or month | `viewer` |
+| `GET /stats/songs` | the songs, and how many heard them | `viewer` |
+| `GET /sessions` | [who listened](#session-records) to what, and for how long | `operator` |
 | `POST /reload` | reads the config file again | `admin` |
 
 Mounts and settings are made in the config file only. The API shows them, and reloads the file.
@@ -113,7 +116,7 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listeners/00c1…
 - **One ID, several connections:** a client may use its ID more than once. `connections` says how often on this mount, and `DELETE` ends all of them, on
   every mount that your token is for. The answer names those mounts.
 - **Addresses are personal data.** Only `operator` and `admin` see them, and the server's log has who asked for a list, not what
-  was in it. Nothing is kept: the list is of those connected now.
+  was in it. The list is of those connected now. Those who left are only kept with [session records](#session-records).
 - **`user`** is who logged in, on a private mount: the user name, or the `sub` of a signed token or a listen key. `listen_key` is the ID of that key.
 - **`preview`** is `true` for somebody without a login, who has to go when the preview is over (`docs/DEPLOY.md`, section 2).
 - **Player names** are what players say about themselves, cut to 128 characters. The server keeps up to 4,096 different ones; the
@@ -174,6 +177,53 @@ On the server: `sudo castomatrix sessions revoke --sub u123`, with `--listen-key
 
 `DELETE /mounts/{mount}/source` disconnects whoever is on air. Most encoders connect again by themselves within seconds. To keep one out,
 revoke its token, which also ends it. A relay can't be ended (`409 is_relay`): take it out of the config file.
+
+## Listening hours and songs
+
+```console
+$ curl -H "$AUTH" "https://stream.example.com/api/v1/stats/hours?by=day&mount=/live&since=2027-01-04"
+{"by":"day","since":"2027-01-04T00:00:00.000Z","until":"2027-01-04T21:40:17.000Z","periods":[
+  {"start":"2027-01-04T00:00:00Z","mount":"/live","listened_ms":15057000000,"starts":9310,"short":3190,"peak":402,"bytes":240912000000}]}
+$ curl -H "$AUTH" "https://stream.example.com/api/v1/stats/songs?mount=/live&limit=1"
+{"songs":[
+  {"start":"2027-01-04T21:36:58.000Z","end":"2027-01-04T21:40:17.000Z","mount":"/live","display_title":"Ana - First","artist":"Ana","title":"First",
+   "album":null,"isrc":"ROX012700001","listeners":431,"listened_ms":80134000}],
+ "next":"1799098618000_/live"}
+```
+
+How the numbers are counted:
+
+- **`listened_ms`** is the time of all listeners together: two people for an hour are two hours. It counts from the first sound sent to the end of the connection, as the server sees it. A player that vanishes
+  without a word is noticed some seconds later.
+- **`starts`** are connections, not people: who connects again counts again. `short` is how many of them ended within a minute.
+- **`peak`** is the most at once. For a day or month it is that of the highest hour.
+- **The mount** is the one that was asked for, also while its fallback is heard. A song is the one that was heard: the fallback's, then.
+- **Hours, days and months** are those of UTC. `by` is `day` if you don't say. Without `since` you get the last 30 days. Times without a listener are not there.
+- **A song** begins when its title reaches the server; listeners hear it some seconds later, and its time is exact to a second. `listeners` is how many heard some of it: who connects again within the song counts twice. The same title twice in a row is one song, a corrected title stays
+  the same one. `isrc` is the tag `ISRC`, if you send it with the title. Ads and jingles are songs too, if they have a title.
+- **Several servers:** hours, starts, bytes and listeners can be added up. Peaks can't.
+- **It is no finished royalty report.** Societies ask for different things; compare what yours wants with the list above.
+
+`mount`, `since` and `until` narrow both down. Songs come in pages as in the audit log, the newest first. More than 50,000 rows of hours are refused with `too_many`.
+
+## Session records
+
+Only if the station switched them on (`[sessions] enabled = true`, [DEPLOY.md](DEPLOY.md#listening-hours-songs-and-session-records)).
+
+```console
+$ curl -H "$AUTH" "https://stream.example.com/api/v1/sessions?sub=u123&since=2027-01-04&limit=1"
+{"enabled":true,"sessions":[
+  {"v":1,"at":"2027-01-04T11:12:40.020Z","event":"session_ended","id":"991a5b3c69b5ccd0aa73513e1fb56ea3","session":"9d7d1669694790af2183eed2fffb8021",
+   "mount":"/premium","start":"2027-01-04T10:00:38.020Z","duration_ms":4322000,"bytes":69152000,"sub":"u123","login":"token","player":"VLC/3.0.20",
+   "address_hash":"c76e9378b5972c3b","https":true,"preview":false,"reason":"closed"}],
+ "next":"2027-01-04_88120","unreadable":0}
+```
+
+- **One for each connection and mount,** when it ends. On a fallback it goes on under the mount that was asked for. Moved by an operator, or after a preview, a new one begins (`moved`).
+- **Pages** and times as in the audit log; `mount` and `sub` narrow it down. A token for some mounts sees only theirs. A `keys` token sees none.
+- **Every field and reason** is in [`schema/session-v1.json`](schema/session-v1.json). There will be more, so ignore those you don't know.
+- **Count by `id`,** not by `session`: a player can choose its session ID and use it again.
+- **For your own billing,** ask with `since` from time to time, and leave out the IDs that you have already.
 
 ## Audit log
 

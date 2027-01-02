@@ -218,6 +218,53 @@ TIME (UTC)           EVENT                MOUNT  BY                       ADDRES
   `castomatrix_audit_lost_total`. If the server is killed or the power fails, what was being counted is lost: up to a minute of refused logins and an hour of token uses. The other lines are on the disk almost at once.
 - **It is no proof:** whoever is root here can change the files. If you need that, let a log collector send the lines to another machine as they come.
 
+### Listening hours, songs and session records
+
+How many hours did people listen last month, and who heard which song? The server adds that up by itself:
+
+```console
+$ sudo castomatrix hours --since 2027-01-01 --mount /live
+FROM (UTC)  MOUNT  HOURS    STARTS  UNDER 1 MIN  PEAK  BYTES
+2027-01-01  /live  4182.50  9310    3190         402   240912000000
+$ sudo castomatrix songs --since 1h --mount /live
+FROM (UTC)           UNTIL     MOUNT  LISTENERS  HOURS  TITLE
+2027-01-04 19:58:02  20:01:02  /live  431        20.31  Ana - First
+```
+
+`--by hour` or `month`, `--until`, `--csv` for a spreadsheet and `--json` for programs. [API.md](API.md#listening-hours-and-songs) says exactly how each number is counted, and how
+to get them over the network.
+
+- **Nothing in them is about a person,** so they are on wherever there is a `state_dir`. `[statistics] enabled = false` turns them off.
+- **Where:** in `/var/lib/castomatrix/stats.redb`, written once a minute and when the server stops. If it is killed or the power fails, up to a minute is lost.
+- **How long:** hours 2 years, songs 90 days (`hours_keep_days`, `songs_keep_days`).
+- **Backup:** `castomatrix token backup` doesn't have them. Stop the server and copy the file; or keep the CSV.
+- **A file that can't be used** stops nothing: the journal says so, `castomatrix_statistics_failures_total` counts, the hours wait in memory, and a reload tries the file again.
+
+**Session records** are a line for each listener who left: who, which mount, from when to when, which player, why it ended. They are for stations with paying users, and **off until you want them**:
+
+```toml
+[sessions]
+enabled = true
+keep_days = 30
+max_size = "1GB"
+addresses = "hashed"
+```
+
+```console
+$ sudo castomatrix sessions list --since 7d --sub u123
+ENDED (UTC)          MOUNT     LISTENED  USER  ADDRESS           PLAYER      ENDED BY
+2027-01-04 11:12:40  /premium  1h 12m    u123  c76e9378b5972c3b  VLC/3.0.20  closed
+```
+
+- **This is personal data** in the EU and elsewhere: who listened to what, and when. Before you switch it on, know what you need it for, say in your privacy notice what you keep and for how long, and keep it no longer than you need it.
+- **Addresses** are hashed by default. The hash is the same for one address on one day (an IPv6 household is one address), so you can see whether two records are of the same listener. Its key is another one every day (UTC) and the old one is deleted, so nobody can find out the
+  address later. `"short"` writes only the network, `"full"` all of it, `"off"` nothing. What is already written stays as it is.
+- **What is not in it:** passwords, tokens, the text of listen keys, and the names of users with a password in the config: those only as `password`. `sub`, your platform's ID of a user, is in it.
+- **When somebody wants to be forgotten:** records are deleted by their age only. Or stop the server and take that user's lines out of the files.
+- **Where:** `/var/lib/castomatrix/sessions/2027-01-04.jsonl`, one file per day in UTC, one JSON object per line ([format](schema/session-v1.json)), only for the service's own user. A record takes about 350 bytes: 1 GB is some 2.9 million. The oldest go first.
+- **Nobody waits for the disk.** Lines that can't be written are lost, the next one says how many (`records_lost`), and so does `castomatrix_session_records_lost_total`. The listening hours are right all the same: they don't come from the records.
+- **Against floods:** after 60 records in a minute the others of one address on one mount are only counted, in one line (`sessions_counted`). Listeners of a mobile network can share an address; they still count in the hours.
+
 ### Who may take over a mount
 
 By default a mount takes one source, and the next one is refused until the first leaves. With `takeover` a new source
@@ -688,7 +735,7 @@ no login: everybody in that network gets in.
   start of shutdown) on every listener. Use them for load balancers and probes.
 - **Prometheus:** `/metrics` on a `[[listen]]` block with `roles = ["metrics"]`, ideally bound to
   `127.0.0.1` (the example config does this). It covers listeners, egress, distance from live,
-  slow-client skips, source state, relays, bytes received per mount, refused connections, auth failures, TLS handshakes and when each certificate expires.
+  slow-client skips, the time listened, source state, relays, bytes received per mount, refused connections, auth failures, TLS handshakes and when each certificate expires.
 - **Status:** `/status-json.xsl` in Icecast's JSON shape for existing dashboards, plus the status
   page at `/`.
 - **Logs:** to the journal (`journalctl -u castomatrix`). `--log-format json` gives one JSON object
