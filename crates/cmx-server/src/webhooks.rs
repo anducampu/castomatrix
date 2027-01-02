@@ -3,18 +3,21 @@
 //!
 //! - Nothing waits for a website: what happens goes into a queue of limited length, and a task of its own sends
 //!   it. Over the limit the oldest go, and the next request says how many.
-//! - One request at a time for each [`Lane`]. What happens meanwhile goes together into the next one.
+//! - One request at a time for each [`Lane`]: one for listeners, one for everything else.
+//!   What happens meanwhile goes together into the next one.
 //! - At least once, in order: a request is repeated until it is answered, with the same event IDs.
 //! - Neither the secret nor the query of an address is ever logged.
 
 mod signature;
+mod stays;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
-use cmx_audit::time;
+use cmx_audit::{Session, time};
 use cmx_core::config::{Config, WebhookConfig, WebhookEvent};
 use serde_json::json;
 use tokio::sync::{Notify, watch};
@@ -23,9 +26,12 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::http_client::{Authorities, Client, Failure};
 use crate::mounts::{LiveInfo, MetaState};
+use stays::{Counted, Flood, Verdict};
 
 /// Titles and mounts going on and off air that wait, for one webhook.
 const TITLES: usize = 1000;
+/// Listeners who came or left, at least. There is room for all of them leaving at once.
+const STAYS: usize = 20_000;
 /// Events in one request, and bytes.
 const BATCH: usize = 500;
 const MAX_BODY: usize = 1024 * 1024;
@@ -52,23 +58,25 @@ enum What {
     Title(Arc<str>, Arc<MetaState>),
     OnAir(Arc<str>, Arc<LiveInfo>),
     OffAir(Arc<str>),
+    Started(Box<Session>),
+    Ended(Box<Session>),
+    Counted(Counted),
 }
 
 impl What {
-    fn kind(&self) -> WebhookEvent {
+    fn name(&self) -> &'static str {
         match self {
-            Self::Title(..) => WebhookEvent::Metadata,
-            Self::OnAir(..) => WebhookEvent::OnAir,
-            Self::OffAir(_) => WebhookEvent::OffAir,
+            Self::Title(..) => "metadata",
+            Self::OnAir(..) => "on_air",
+            Self::OffAir(_) => "off_air",
+            Self::Started(_) => "session_started",
+            Self::Ended(_) => "session_ended",
+            Self::Counted(_) => "sessions_counted",
         }
     }
 
-    fn name(&self) -> &'static str {
-        match self.kind() {
-            WebhookEvent::Metadata => "metadata",
-            WebhookEvent::OnAir => "on_air",
-            WebhookEvent::OffAir => "off_air",
-        }
+    fn is_of_listeners(&self) -> bool {
+        matches!(self, Self::Started(_) | Self::Ended(_) | Self::Counted(_))
     }
 
     /// As JSON.
@@ -86,6 +94,12 @@ impl What {
                 data.to_string()
             }
             Self::OffAir(mount) => json!({"mount": **mount}).to_string(),
+            Self::Started(s) => stays::json(s, false),
+            Self::Ended(s) => stays::json(s, true),
+            Self::Counted(c) => {
+                let since = time::format(c.since);
+                json!({"mount": *c.mount, "since": since, "count": c.count}).to_string()
+            }
         }
     }
 }
@@ -141,6 +155,8 @@ struct Lane {
     /// In the request on its way.
     sending: AtomicUsize,
     wake: Notify,
+    /// When trouble was last logged; `None`: the last request was fine.
+    trouble: Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, Default)]
@@ -229,6 +245,13 @@ impl Lane {
         }
     }
 
+    fn fine(&self, webhook: &str) {
+        let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        if trouble.take().is_some() {
+            tracing::info!(webhook, "the webhook takes events again");
+        }
+    }
+
     fn give_up(&self, batch: Batch) {
         let mut queue = self.lock();
         for (name, n) in batch.lost {
@@ -248,10 +271,9 @@ struct Settings {
 pub(crate) struct Hook {
     settings: RwLock<Arc<Settings>>,
     titles: Lane,
+    stays: Lane,
     pub(crate) sent: AtomicU64,
     pub(crate) lost: AtomicU64,
-    /// When trouble was last logged; `None`: the last request was fine.
-    trouble: Mutex<Option<Instant>>,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -262,11 +284,17 @@ impl Hook {
 
     /// Events that wait, also those in a request on its way.
     pub(crate) fn waiting(&self) -> usize {
-        self.titles.waiting()
+        self.titles.waiting() + self.stays.waiting()
     }
 
-    fn push(&self, event: &Arc<Event>) {
-        let gone = self.titles.push(Arc::clone(event), TITLES);
+    /// `stays`: how many events of listeners may wait.
+    fn push(&self, event: &Arc<Event>, stays: usize) {
+        let (lane, most) = if event.what.is_of_listeners() {
+            (&self.stays, stays)
+        } else {
+            (&self.titles, TITLES)
+        };
+        let gone = lane.push(Arc::clone(event), most);
         if gone > 0 {
             self.lost.fetch_add(gone, Ordering::Relaxed);
         }
@@ -288,7 +316,7 @@ impl Hook {
             let (error, after) = match attempt(&settings, &batch.body, pace.limit()).await {
                 Ok(()) => {
                     self.sent.fetch_add(batch.events as u64, Ordering::Relaxed);
-                    self.fine(&settings.config.name);
+                    lane.fine(&settings.config.name);
                     return;
                 }
                 Err(Refusal::Trouble(e, after)) => (e, after),
@@ -299,7 +327,7 @@ impl Hook {
             };
             failed += 1;
             let wait = next_try(failed, unwanted, batch.since.elapsed(), after);
-            self.say(&settings, &error, batch.events, wait.is_none());
+            self.say(lane, &settings, &error, batch.events, wait.is_none());
             let Some(wait) = wait else {
                 self.lost.fetch_add(batch.events as u64, Ordering::Relaxed);
                 lane.give_up(batch);
@@ -309,16 +337,9 @@ impl Hook {
         }
     }
 
-    fn fine(&self, webhook: &str) {
-        let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
-        if trouble.take().is_some() {
-            tracing::info!(webhook, "the webhook takes events again");
-        }
-    }
-
-    fn say(&self, settings: &Settings, error: &str, events: usize, lost: bool) {
+    fn say(&self, lane: &Lane, settings: &Settings, error: &str, events: usize, lost: bool) {
         let now = Instant::now();
-        let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut trouble = lane.trouble.lock().unwrap_or_else(PoisonError::into_inner);
         if !lost && trouble.is_some_and(|t| now - t < LOG_EVERY) {
             return;
         }
@@ -409,12 +430,51 @@ impl Pace {
     }
 }
 
+const OF_LISTENERS: &[WebhookEvent] = &[WebhookEvent::SessionStarted, WebhookEvent::SessionEnded];
+
+/// A stay that webhooks are told of. In an allocation of its own: most listeners have none.
+pub(crate) struct Told(Box<Telling>);
+
+struct Telling {
+    id: String,
+    webhooks: Arc<Webhooks>,
+}
+
+impl Told {
+    /// Of the stay, in all events and in its record.
+    pub(crate) fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    pub(crate) fn started(&self, session: Session) {
+        let mount = session.mount.clone();
+        let what = || What::Started(Box::new(session));
+        let kinds = &[WebhookEvent::SessionStarted];
+        self.0.webhooks.tell(&mount, kinds, what);
+    }
+
+    pub(crate) fn ended(&self, session: &Session) {
+        let what = || What::Ended(Box::new(session.clone()));
+        let kinds = &[WebhookEvent::SessionEnded];
+        self.0.webhooks.tell(&session.mount, kinds, what);
+    }
+}
+
+impl std::fmt::Debug for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Told({})", self.id())
+    }
+}
+
 /// All webhooks.
 pub(crate) struct Webhooks {
     hooks: RwLock<Vec<Arc<Hook>>>,
     authorities: OnceLock<Arc<Authorities>>,
     faster: AtomicU32,
     stopping: watch::Sender<bool>,
+    /// Events of listeners that may wait, for each.
+    most_stays: AtomicUsize,
+    flood: Flood,
 }
 
 impl Default for Webhooks {
@@ -424,6 +484,8 @@ impl Default for Webhooks {
             authorities: OnceLock::new(),
             faster: AtomicU32::new(1),
             stopping: watch::Sender::new(false),
+            most_stays: AtomicUsize::new(STAYS),
+            flood: Flood::default(),
         }
     }
 }
@@ -451,6 +513,8 @@ impl Webhooks {
         let Some(authorities) = self.authorities.get() else {
             return;
         };
+        let stays = STAYS.max(cfg.limits.max_listeners.saturating_add(1000));
+        self.most_stays.store(stays, Ordering::Relaxed);
         let mut hooks = self.hooks.write().unwrap_or_else(PoisonError::into_inner);
         let mut before = std::mem::take(&mut *hooks);
         for config in &cfg.webhooks {
@@ -493,27 +557,29 @@ impl Webhooks {
         let hook = Arc::new(Hook {
             settings: RwLock::new(settings),
             titles: Lane::default(),
+            stays: Lane::default(),
             sent: AtomicU64::new(0),
             lost: AtomicU64::new(0),
-            trouble: Mutex::default(),
             tasks: Mutex::default(),
         });
         let pace = Pace {
             faster: self.faster.load(Ordering::Relaxed),
             stopping: self.stopping.subscribe(),
         };
-        let h = Arc::clone(&hook);
-        let task = tokio::spawn(async move {
-            let name = h.settings().config.name.clone();
-            loop {
-                let batch = h.titles.next(&name).await;
-                h.deliver(&h.titles, batch, &pace).await;
-                h.titles.sending.store(0, Ordering::Release);
-            }
+        let lanes: [fn(&Hook) -> &Lane; 2] = [|h| &h.titles, |h| &h.stays];
+        let tasks = lanes.map(|lane| {
+            let (h, pace) = (Arc::clone(&hook), pace.clone());
+            let send = async move {
+                let (name, lane) = (h.settings().config.name.clone(), lane(&h));
+                loop {
+                    let batch = lane.next(&name).await;
+                    h.deliver(lane, batch, &pace).await;
+                    lane.sending.store(0, Ordering::Release);
+                }
+            };
+            tokio::spawn(send).abort_handle()
         });
-        let mut tasks = hook.tasks.lock().unwrap_or_else(PoisonError::into_inner);
-        tasks.push(task.abort_handle());
-        drop(tasks);
+        *hook.tasks.lock().unwrap_or_else(PoisonError::into_inner) = tasks.into();
         hook
     }
 
@@ -524,23 +590,25 @@ impl Webhooks {
         hooks.iter().map(named).collect()
     }
 
-    /// `what` is only made if anybody wants to know.
-    fn tell(&self, mount: &str, kind: WebhookEvent, what: impl FnOnce() -> What) {
+    fn wants(hook: &Hook, mount: &str, kinds: &[WebhookEvent]) -> bool {
+        let c = &hook.settings().config;
+        kinds.iter().any(|k| c.events.contains(k)) && c.mounts.iter().any(|m| m.contains(mount))
+    }
+
+    /// `what` is only made if anybody wants to know of one of `kinds`.
+    fn tell(&self, mount: &str, kinds: &[WebhookEvent], what: impl FnOnce() -> What) {
         let hooks = self.hooks.read().unwrap_or_else(PoisonError::into_inner);
-        let mut wanted = hooks.iter().filter(|h| {
-            let c = &h.settings().config;
-            c.events.contains(&kind) && c.mounts.iter().any(|m| m.contains(mount))
-        });
+        let mut wanted = hooks.iter().filter(|h| Self::wants(h, mount, kinds));
         let Some(first) = wanted.next() else { return };
         let event = Arc::new(Event::new(what()));
         for hook in std::iter::once(first).chain(wanted) {
-            hook.push(&event);
+            hook.push(&event, self.most_stays.load(Ordering::Relaxed));
         }
     }
 
     /// A new title, or the end of one.
     pub(crate) fn title(&self, mount: &Arc<str>, state: &Arc<MetaState>) {
-        self.tell(mount, WebhookEvent::Metadata, || {
+        self.tell(mount, &[WebhookEvent::Metadata], || {
             What::Title(Arc::clone(mount), Arc::clone(state))
         });
     }
@@ -553,18 +621,59 @@ impl Webhooks {
         now: Option<&Arc<LiveInfo>>,
     ) {
         match (before, now) {
-            (None, Some(live)) => self.tell(mount, WebhookEvent::OnAir, || {
+            (None, Some(live)) => self.tell(mount, &[WebhookEvent::OnAir], || {
                 What::OnAir(Arc::clone(mount), Arc::clone(live))
             }),
-            (Some(_), None) => self.tell(mount, WebhookEvent::OffAir, || {
+            (Some(_), None) => self.tell(mount, &[WebhookEvent::OffAir], || {
                 What::OffAir(Arc::clone(mount))
             }),
             _ => {}
         }
     }
 
+    /// A listener from `ip` began to listen to `mount`. `None`: nobody is told of it, also not when they leave.
+    pub(crate) fn began(self: &Arc<Self>, mount: &Arc<str>, ip: Option<IpAddr>) -> Option<Told> {
+        {
+            let hooks = self.hooks.read().unwrap_or_else(PoisonError::into_inner);
+            if !hooks.iter().any(|h| Self::wants(h, mount, OF_LISTENERS)) {
+                return None;
+            }
+        }
+        self.tell_counted(self.minute());
+        match self.flood.look(ip, mount) {
+            Verdict::Tell => {
+                return Some(Told(Box::new(Telling {
+                    id: crate::sessions::new_id(),
+                    webhooks: Arc::clone(self),
+                })));
+            }
+            Verdict::Count => {}
+            Verdict::CountFirst => {
+                let (all, minute) = (Arc::clone(self), self.minute());
+                tokio::spawn(async move {
+                    sleep(minute).await;
+                    all.tell_counted(minute);
+                });
+            }
+        }
+        None
+    }
+
+    fn minute(&self) -> Duration {
+        stays::MINUTE / self.faster.load(Ordering::Relaxed)
+    }
+
+    /// Says how many stays were only counted, if `minute` is over.
+    fn tell_counted(&self, minute: Duration) {
+        for counted in self.flood.over(minute) {
+            let mount = Arc::clone(&counted.mount);
+            self.tell(&mount, OF_LISTENERS, || What::Counted(counted));
+        }
+    }
+
     /// The server stops: sends what waits, for `limit` at most.
     pub(crate) async fn settle(&self, limit: Duration) {
+        self.tell_counted(Duration::ZERO);
         self.stopping.send_replace(true);
         let hooks = self.all();
         let waiting = || hooks.iter().map(|(_, h)| h.waiting()).sum::<usize>();

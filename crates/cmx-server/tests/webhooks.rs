@@ -203,7 +203,7 @@ fn config(hooks: &str) -> Config {
         .map(|m| format!("[[mount]]\npath = \"{m}\"\nsource_password_env = \"PW\"\n"))
         .collect();
     Config::parse(&format!(
-        "[[listen]]\naddress = \"127.0.0.1:0\"\nroles = [\"listeners\", \"sources\", \"metrics\"]\n{mounts}{hooks}"
+        "[[listen]]\naddress = \"127.0.0.1:0\"\ntrusted_proxies = [\"127.0.0.1\"]\nroles = [\"listeners\", \"sources\", \"metrics\", \"admin\"]\n{mounts}{hooks}"
     ))
     .unwrap()
 }
@@ -213,6 +213,8 @@ async fn start(hooks: &str, faster: u32) -> Srv {
     let server = Server::bind_with_env(config(hooks), |v| match v {
         "PW" => Some("a-long-source-password".into()),
         "HOOK" => Some(SECRET.into()),
+        "ADMIN" => Some("a-long-admin-password".into()),
+        "ANA" => Some("ana-long-password".into()),
         _ => None,
     })
     .await
@@ -291,9 +293,28 @@ impl Srv {
             .collect()
     }
 
-    async fn metrics(&self) -> String {
+    /// Asks for `target` and hears a little.
+    async fn listener(&self, target: &str, more: &str) -> TcpStream {
         let mut s = TcpStream::connect(self.addr).await.unwrap();
-        s.write_all(b"GET /metrics HTTP/1.0\r\n\r\n").await.unwrap();
+        let get = format!("GET {target} HTTP/1.0\r\nUser-Agent: Player \"1\"\r\n{more}\r\n");
+        s.write_all(get.as_bytes()).await.unwrap();
+        let mut some = Vec::new();
+        while some.len() < 600 {
+            let n = timeout(WAIT, s.read_buf(&mut some)).await.unwrap().unwrap();
+            assert!(n > 0, "{target}: {}", String::from_utf8_lossy(&some));
+        }
+        assert!(String::from_utf8_lossy(&some).contains(" 200 OK"));
+        s
+    }
+
+    async fn metrics(&self) -> String {
+        self.get("/metrics", "").await
+    }
+
+    async fn get(&self, target: &str, more: &str) -> String {
+        let mut s = TcpStream::connect(self.addr).await.unwrap();
+        let get = format!("GET {target} HTTP/1.0\r\n{more}\r\n");
+        s.write_all(get.as_bytes()).await.unwrap();
         let mut all = String::new();
         s.read_to_string(&mut all).await.unwrap();
         all
@@ -542,4 +563,151 @@ async fn start_at(site: &Website) -> Srv {
     srv.title("/live", "Lost");
     site.asked(1).await;
     srv
+}
+
+/// A listener behind a proxy that speaks HTTPS.
+const PROXY: &str = "X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n";
+const STAYS: &str = "events = [\"session_started\", \"session_ended\"]\nmounts = [\"/*\"]";
+
+fn all_events(site: &Website) -> Vec<Value> {
+    let taken = site.requests().into_iter().filter(|r| r.taken);
+    taken.flat_map(|r| r.events()).collect()
+}
+
+#[tokio::test]
+async fn listeners_who_come_and_leave_are_told() {
+    let dir = std::env::temp_dir().join(format!("cmx-webhooks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let pair = cmx_auth::listener::PrivateKey::generate(
+        cmx_core::config::listener_tokens::Algorithm::EdDsa,
+    )
+    .unwrap();
+    let more = format!(
+        "{STAYS}\n[server]\nstate_dir = {dir:?}\nadmin_password_env = \"ADMIN\"\n[sessions]\nenabled = true\n\
+         [[mount]]\npath = \"/private\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"token\", \"basic\"]\n\
+         [mount.basic.users]\nana = \"ANA\"\n[listener_tokens]\naudience = \"radio.test\"\n\
+         [[listener_tokens.key]]\nid = \"k1\"\nalgorithm = \"EdDSA\"\npublic_key = \"{}\"",
+        pair.public()
+    );
+    let site = Website::start().await;
+    let srv = start(&site.hook(&more), 1).await;
+    let _live = srv.source("/live").await;
+    let _other = srv.source("/other").await;
+    let _private = srv.source("/private").await;
+
+    let claims = json!({"aud": "radio.test", "exp": cmx_auth::unix_now() + 600, "sub": "u123",
+        "jti": "t-1", "mounts": ["/private"]});
+    let token = pair.sign("k1", &claims).unwrap();
+    let a = srv
+        .listener(&format!("/private?token={token}&session=abcdefgh"), PROXY)
+        .await;
+    site.until("one came", |t| t.len() == 1).await;
+    drop(a);
+    site.until("they left", |t| t.len() == 2).await;
+    // ana:ana-long-password
+    let ana = format!("{PROXY}Authorization: Basic YW5hOmFuYS1sb25nLXBhc3N3b3Jk\r\n");
+    let b = srv.listener("/private", &ana).await;
+    site.until("ana came", |t| t.len() == 3).await;
+    drop(b);
+    site.until("ana left", |t| t.len() == 4).await;
+    // Nobody listens who only asks.
+    srv.get("/status-json.xsl", "").await;
+
+    let c = srv.listener("/live", "").await;
+    site.until("one more came", |t| t.len() == 5).await;
+    // admin:a-long-admin-password
+    let admin = "Authorization: Basic YWRtaW46YS1sb25nLWFkbWluLXBhc3N3b3Jk\r\n";
+    let moved = srv
+        .get("/admin/moveclients?mount=/live&destination=/other", admin)
+        .await;
+    assert!(moved.contains(" 200 OK"), "{moved}");
+    let told = site.until("moved", |t| t.len() == 7).await;
+    srv.stop().await;
+    drop(c);
+    assert_eq!(
+        told[4..],
+        [
+            "session_started /live -",
+            "session_ended /live -",
+            "session_started /other -",
+        ]
+    );
+    let events = all_events(&site);
+    assert_eq!(events.len(), 8);
+    for (i, reason) in [
+        (0, "closed"),
+        (2, "closed"),
+        (4, "moved"),
+        (6, "server_stopped"),
+    ] {
+        let (start, end) = (&events[i]["data"], &events[i + 1]["data"]);
+        assert_eq!(events[i + 1]["event"], "session_ended");
+        assert_eq!(start["id"], end["id"], "one stay");
+        assert_ne!(events[i]["id"], events[i + 1]["id"], "two events");
+        assert_eq!(
+            (&end["reason"], &end["preview"]),
+            (&json!(reason), &json!(false))
+        );
+        // The server may stop before there is sound on the other mount.
+        let least = if i == 6 { 0 } else { 400 };
+        assert!(end["bytes"].as_u64().unwrap() >= least, "{end}");
+        assert!(end["duration_ms"].is_u64());
+        for only_at_the_end in ["reason", "bytes", "duration_ms", "start"] {
+            assert!(start.get(only_at_the_end).is_none(), "{start}");
+        }
+    }
+    let first = &events[0]["data"];
+    let about = json!({"id": first["id"], "session": "abcdefgh", "mount": "/private",
+        "sub": "u123", "login": "token", "player": "Player \"1\"", "https": true,
+        "preview": false});
+    assert_eq!(*first, about);
+    assert_eq!(events[2]["data"]["login"], "password");
+    for r in site.requests() {
+        for secret in ["ana", "127.0.0.1", "203.0.113", "address", &token] {
+            assert!(!r.body.contains(secret), "{secret}: {}", r.body);
+        }
+    }
+
+    // The records are about the same stays, with the same IDs.
+    let mut records = String::new();
+    for f in std::fs::read_dir(dir.join("sessions")).unwrap() {
+        let path = f.unwrap().path();
+        if path.extension().is_some_and(|e| e == "jsonl") {
+            records += &std::fs::read_to_string(path).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(records.lines().count(), 4);
+    for (i, line) in records.lines().enumerate() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        for (name, value) in events[2 * i + 1]["data"].as_object().unwrap() {
+            assert_eq!(&record[name], value, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn who_connects_again_and_again_is_counted() {
+    let site = Website::start().await;
+    // A minute is six seconds.
+    let srv = start(&site.hook(STAYS), 10).await;
+    let _live = srv.source("/live").await;
+    for _ in 0..70 {
+        drop(srv.listener("/live", "").await);
+    }
+    let told = site
+        .until("the count", |t| {
+            t.iter().any(|t| t.starts_with("sessions_counted")) && t.len() >= 121
+        })
+        .await;
+    let of = |event: &str| told.iter().filter(|t| t.starts_with(event)).count();
+    let counted: u64 = all_events(&site)
+        .iter()
+        .filter(|e| e["event"] == "sessions_counted")
+        .map(|e| e["data"]["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(of("session_started") as u64 + counted, 70);
+    assert_eq!(of("session_started"), of("session_ended"));
+    assert!(counted > 0);
 }

@@ -26,6 +26,10 @@ pub enum WebhookEvent {
     OnAir,
     /// It stopped.
     OffAir,
+    /// Somebody began to listen.
+    SessionStarted,
+    /// They left.
+    SessionEnded,
 }
 
 /// `[[webhook]]`: an address that is told what happens.

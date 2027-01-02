@@ -448,6 +448,7 @@ where
         user,
         peer,
         end: Some(End::ClientClosed),
+        told: None,
     };
     for path in nudge {
         ctx.mounts.nudge_chain(&path);
@@ -502,6 +503,7 @@ where
     let name = stay.user.as_ref().and_then(|u| u.name());
     tracing::debug!(mount = %path, playing = %playing_mount.path, %peer, user = name, "listener connected");
     stay.end = None;
+    stay.began(ctx.mounts.webhooks(), path);
     Ok(Playing {
         stream,
         ctx,
@@ -953,7 +955,7 @@ fn relocate<S>(l: &mut Playing<S>) -> Result<bool, End> {
         return Ok(false);
     }
     tracing::debug!(from = %l.mount.path, to = %to.path, peer = %l.stay.peer, "listener moved by an operator");
-    l.stay.moved(was);
+    l.stay.moved(was, l.ctx.mounts.webhooks(), &to.path);
     settle(l, to);
     Ok(true)
 }
@@ -973,7 +975,7 @@ fn after_preview<S>(l: &mut Playing<S>) -> Result<(), End> {
     let played = &l.mount.metrics().denied_played[Why::Login as usize];
     played.fetch_add(1, Ordering::Relaxed);
     tracing::debug!(from = %l.mount.path, to = %to.path, peer = %l.stay.peer, "preview over, listener moved");
-    l.stay.moved(was);
+    l.stay.moved(was, l.ctx.mounts.webhooks(), &to.path);
     settle(l, to);
     Ok(())
 }

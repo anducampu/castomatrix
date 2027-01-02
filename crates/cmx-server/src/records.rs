@@ -31,6 +31,7 @@ use crate::conn::Peer;
 use crate::listen::End;
 use crate::lockout::Key;
 use crate::sessions::{SessionGuard, Sessions};
+use crate::webhooks::{Told, Webhooks};
 
 /// Records waiting for the disk, at least. There is room for all listeners leaving at once.
 const QUEUE: usize = 20_000;
@@ -65,15 +66,28 @@ pub(crate) struct Stay {
     pub(crate) preview: bool,
     /// Why it ended, once it has.
     pub(crate) end: Option<End>,
+    /// Webhooks know of it.
+    pub(crate) told: Option<Told>,
 }
 
 impl Stay {
+    /// It plays. Whoever wants to know is told.
+    pub(crate) fn began(&mut self, webhooks: &Arc<Webhooks>, mount: &Arc<str>) {
+        self.told = webhooks.began(mount, self.peer.address());
+        if let Some(told) = &self.told {
+            told.started(self.so_far(""));
+        }
+    }
+
     /// What is known about it so far. `None`: nobody wants to know.
     pub(crate) fn record(&self, reason: &'static str) -> Option<Ended> {
-        let records = self.session.records();
-        if !records.is_on() {
-            return None;
-        }
+        (self.told.is_some() || self.session.records().is_on()).then(|| Ended {
+            address: self.peer.address(),
+            session: self.so_far(reason),
+        })
+    }
+
+    fn so_far(&self, reason: &'static str) -> Session {
         let about = self.session.about();
         let user = self.user.as_deref();
         let login = user.and_then(|u| match u {
@@ -85,34 +99,42 @@ impl Stay {
         });
         // The name of one with a password is not the platform's.
         let sub = user.filter(|_| login != Some(Login::Password));
-        Some(Ended {
-            address: self.peer.address(),
-            session: Session {
-                at: time::now(),
-                id: crate::sessions::new_id(),
-                session: about.id,
-                mount: about.mount.to_string(),
-                duration_ms: about.stayed,
-                bytes: self.sent,
-                sub: sub.and_then(|u| u.name()).map(str::to_owned),
-                login,
-                listen_key: user.and_then(|u| u.listen_key()).map(str::to_owned),
-                player: about.player,
-                address: None,
-                address_hash: None,
-                https: about.https,
-                preview: self.preview,
-                reason,
-            },
-        })
+        let id = self.told.as_ref().map(|t| t.id().to_owned());
+        Session {
+            at: time::now(),
+            id: id.unwrap_or_else(crate::sessions::new_id),
+            session: about.id,
+            mount: about.mount.to_string(),
+            duration_ms: about.stayed,
+            bytes: self.sent,
+            sub: sub.and_then(|u| u.name()).map(str::to_owned),
+            login,
+            listen_key: user.and_then(|u| u.listen_key()).map(str::to_owned),
+            player: about.player,
+            address: None,
+            address_hash: None,
+            https: about.https,
+            preview: self.preview,
+            reason,
+        }
     }
 
-    /// It is on another mount now. `was`: its [`Self::record`] on the old one.
-    pub(crate) fn moved(&mut self, was: Option<Ended>) {
+    /// It is on the mount `to` now. `was`: its [`Self::record`] on the old one.
+    pub(crate) fn moved(&mut self, was: Option<Ended>, webhooks: &Arc<Webhooks>, to: &Arc<str>) {
         self.sent = 0;
         self.preview = false;
-        if let Some(was) = was {
-            self.session.records().push(was);
+        self.over(was);
+        self.began(webhooks, to);
+    }
+
+    fn over(&self, record: Option<Ended>) {
+        let Some(record) = record else { return };
+        if let Some(told) = &self.told {
+            told.ended(&record.session);
+        }
+        let records = self.session.records();
+        if records.is_on() {
+            records.push(record);
         }
     }
 }
@@ -127,9 +149,7 @@ impl Drop for Stay {
             Some(end) => end.word(),
             None => "failed",
         };
-        if let Some(record) = self.record(reason) {
-            self.session.records().push(record);
-        }
+        self.over(self.record(reason));
     }
 }
 
