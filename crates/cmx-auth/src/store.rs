@@ -9,12 +9,13 @@ use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use thiserror::Error;
 
 use crate::listen_key::ListenKey;
+use crate::revoked::Revocation;
 use crate::token::{Token, record_1_to_2};
 
 /// The file's name inside the state directory.
@@ -24,6 +25,7 @@ type Table = TableDefinition<'static, &'static str, &'static [u8]>;
 const META: Table = TableDefinition::new("meta");
 const TOKENS: Table = TableDefinition::new("tokens");
 const LISTEN_KEYS: Table = TableDefinition::new("listen_keys");
+const REVOKED: Table = TableDefinition::new("revoked");
 /// In [`META`]: the schema version, as decimal text.
 const SCHEMA: &str = "schema";
 
@@ -34,7 +36,12 @@ const CACHE: usize = 1024 * 1024;
 type Upgrade = fn(&WriteTransaction) -> Result<(), StoreError>;
 
 /// The first one leads from version 1 to 2. The current version is one more than there are.
-const UPGRADES: &[Upgrade] = &[add_priorities, add_listen_keys, add_stream_limits];
+const UPGRADES: &[Upgrade] = &[
+    add_priorities,
+    add_listen_keys,
+    add_stream_limits,
+    add_revocations,
+];
 
 /// Version 2: tokens have a priority.
 fn add_priorities(tx: &WriteTransaction) -> Result<(), StoreError> {
@@ -79,6 +86,12 @@ fn add_stream_limits(tx: &WriteTransaction) -> Result<(), StoreError> {
         "listen key",
         crate::listen_key::record_1_to_2,
     )
+}
+
+/// Version 5: users and signed tokens that were revoked.
+fn add_revocations(tx: &WriteTransaction) -> Result<(), StoreError> {
+    tx.open_table(REVOKED).map_err(failed)?;
+    Ok(())
 }
 
 /// Why the state file can't be used. The text never quotes what is in it.
@@ -195,6 +208,33 @@ impl Store {
         keys: impl Iterator<Item = &'a ListenKey>,
     ) -> Result<(), StoreError> {
         self.put_again(LISTEN_KEYS, keys.map(|k| (k.id.as_str(), k.to_record())))
+    }
+
+    /// The users and signed tokens that were revoked. One that can't be read is an error: somebody might
+    /// get in again.
+    pub(crate) fn revocations(&self) -> Result<Vec<Revocation>, StoreError> {
+        self.read(REVOKED, "revocation", Revocation::from_record)
+    }
+
+    /// Adds these and removes the others, in one step. It is on disk when this returns.
+    pub(crate) fn put_revocations(
+        &self,
+        new: &[Arc<Revocation>],
+        gone: &[Arc<Revocation>],
+    ) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let mut table = tx.open_table(REVOKED).map_err(failed)?;
+            for r in gone {
+                table.remove(r.key().as_str()).map_err(failed)?;
+            }
+            for r in new {
+                let record = r.to_record().map_err(failed)?;
+                table
+                    .insert(r.key().as_str(), record.as_slice())
+                    .map_err(failed)?;
+            }
+            Ok(())
+        })
     }
 
     fn read<T>(

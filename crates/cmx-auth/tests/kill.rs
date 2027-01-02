@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use cmx_auth::revoked::Whom;
 use cmx_auth::{NewToken, Role, Store, Tokens};
 
 fn new() -> NewToken {
@@ -23,7 +24,8 @@ fn new() -> NewToken {
     }
 }
 
-/// The process that gets killed: makes tokens, revokes every third, and says so when it is done.
+/// The process that gets killed: makes tokens, revokes every third and a signed one, and says so when it is
+/// done.
 #[test]
 #[ignore = "started by the other test"]
 fn child() {
@@ -43,6 +45,9 @@ fn child() {
             say('?', &t.id);
             tokens.revoke(&t.id).unwrap();
             say('-', &t.id);
+            let whom = Whom::Token(t.id.as_str().into());
+            tokens.revoke_signed(None, whom, 1).unwrap();
+            say('!', &t.id);
         }
     }
 }
@@ -118,10 +123,12 @@ fn upgrades(set: u64) -> usize {
 fn rounds(set: u64) -> usize {
     let dir = std::env::temp_dir().join(format!("cmx-auth-kill-{}-{set}", std::process::id()));
     let mut answered = 0;
+    let mut revoked = 0;
     for round in 0..50 {
         // A new file now and then, so that its making is hit too.
         if round % 10 == 0 {
             let _ = std::fs::remove_dir_all(&dir);
+            revoked = 0;
         }
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "child", "--nocapture"])
@@ -142,6 +149,7 @@ fn rounds(set: u64) -> usize {
         let mut said = HashMap::new();
         for line in first.into_iter().chain(lines.map(Result::unwrap)) {
             match line.split_at_checked(1) {
+                Some(("!", _)) => revoked += 1,
                 Some((what @ ("+" | "?" | "-"), id)) => {
                     said.insert(id.to_owned(), what.to_owned());
                 }
@@ -157,6 +165,9 @@ fn rounds(set: u64) -> usize {
                 _ => {}
             }
         }
+        let there = tokens.revoked().len();
+        assert!(there >= revoked, "{set}/{round}: {there} of {revoked}");
+        revoked = there;
         answered += said.len();
     }
     let _ = std::fs::remove_dir_all(&dir);

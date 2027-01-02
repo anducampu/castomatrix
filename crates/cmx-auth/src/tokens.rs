@@ -1,6 +1,7 @@
 //! The tokens and listen keys the server knows. Logins look only here, never on the disk.
 
 mod keys;
+mod revoking;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -11,6 +12,7 @@ use thiserror::Error;
 pub use keys::Position;
 
 use crate::listen_key::{ListenKeyError, MAX_KEYS};
+use crate::revoked::{MAX_REVOKED, Revoked};
 use crate::store::{Store, StoreError};
 use crate::token::{NewToken, Permission, Presented, Secret, Token, TokenError, check_priority};
 
@@ -46,6 +48,10 @@ pub enum ChangeError {
     /// Or it is for mounts that the one who asked may not manage.
     #[error("no listen key has this ID")]
     NoSuchKey,
+    #[error("a sub or jti has 1 to 128 bytes and no control characters")]
+    BadId,
+    #[error("{MAX_REVOKED} revocations are remembered already, each for a week")]
+    TooManyRevoked,
     #[error("the state file: {0}")]
     Store(#[from] StoreError),
     /// It is refused from now on, but the file still has it.
@@ -66,6 +72,7 @@ pub struct Tokens {
     /// Revoked, but the file couldn't be written.
     not_removed: Mutex<Vec<String>>,
     keys: keys::Known,
+    revoked: Arc<Revoked>,
     /// One change at a time, so that the file and the memory agree.
     changing: Mutex<()>,
 }
@@ -73,13 +80,21 @@ pub struct Tokens {
 impl Tokens {
     /// Reads everything from `store`.
     pub fn load(store: Store) -> Result<Self, StoreError> {
+        Self::load_with(store, Arc::default())
+    }
+
+    /// [`Self::load`]; who was revoked goes into `revoked`, an empty list that others look at too.
+    pub fn load_with(store: Store, revoked: Arc<Revoked>) -> Result<Self, StoreError> {
         let known = store
             .tokens()?
             .into_iter()
             .map(|t| (t.id.clone(), Arc::new(t)))
             .collect();
+        let keys = keys::Known::load(&store)?;
+        revoked.load(store.revocations()?);
         Ok(Self {
-            keys: keys::Known::load(&store)?,
+            keys,
+            revoked,
             store,
             known: RwLock::new(known),
             not_removed: Mutex::default(),
@@ -242,12 +257,15 @@ impl Tokens {
     /// The bytes of a state file with everything as it is now, also when each token was last used
     /// if the disk takes that. Waits for the disk.
     ///
-    /// Fails if the file still has a token that was revoked: it would work again in the copy.
+    /// Fails if the file doesn't have all that was revoked: it would work again in the copy.
     pub fn backup(&self) -> Result<Vec<u8>, StoreError> {
         let _one = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(e) = self.save_use_now() {
             let left = self.not_removed.lock();
-            if !left.unwrap_or_else(PoisonError::into_inner).is_empty() || self.keys.has_left() {
+            if !left.unwrap_or_else(PoisonError::into_inner).is_empty()
+                || self.keys.has_left()
+                || !self.revoked.unsaved().is_empty()
+            {
                 return Err(e);
             }
             tracing::warn!(error = %e, "backup: when tokens were last used may be missing");
@@ -273,6 +291,7 @@ impl Tokens {
             left.pop();
         }
         drop(left);
+        self.save_revoked()?;
         self.keys.save(&self.store)?;
         let used: Vec<_> = self
             .list()
@@ -300,6 +319,7 @@ impl Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::revoked::{Mark, Whom};
     use crate::store::tests::{Dir, full_store};
     use crate::token::Role;
 
@@ -412,13 +432,19 @@ mod tests {
             Err(ChangeError::Store(_))
         ));
         assert_eq!(b.priority(), 50, "what was not saved does not count");
+        let user = |sub: &str| Whom::Sub(sub.into());
+        let e = tokens.revoke_signed(None, user("u1"), 5).unwrap_err();
+        assert!(matches!(e, ChangeError::RevokedInMemoryOnly(_)), "{e}");
+        assert!(tokens.revoked().ends("u1", "/live", Mark::default()));
 
         // Room again: no restart needed, and the revocation reaches the file by itself.
         full.set(false);
         tokens.backup().unwrap();
         let (c, _) = tokens.create(new("c"), 1).unwrap();
         drop(tokens);
-        let left = Tokens::load(Store::open(&dir.0).unwrap()).unwrap().list();
+        let left = Tokens::load(Store::open(&dir.0).unwrap()).unwrap();
+        assert_eq!(left.revoked().len(), 1);
+        let left = left.list();
         let mut ids: Vec<_> = left.iter().map(|t| t.id.as_str()).collect();
         let mut expected = [b.id.as_str(), c.id.as_str()];
         ids.sort_unstable();

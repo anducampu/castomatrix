@@ -240,7 +240,8 @@ impl Server {
         let cfg = self.ctx.cfg();
         let (state, socket) = (&cfg.server.state_dir, &cfg.server.control_socket);
         if defaults || state.is_some() {
-            self.ctx.access.open(state.as_deref());
+            let keys = self.ctx.mounts.keys();
+            self.ctx.access.open(state.as_deref(), keys.revoked());
             let dir = state.as_deref().unwrap_or(Path::new(access::STATE_DIR));
             self.ctx.audit.open(dir, state.is_some());
         }
@@ -892,7 +893,11 @@ async fn apply_reload(
 
     if ctx.access.is_unusable() {
         let (ctx, cfg) = (Arc::clone(ctx), Arc::clone(&ctx.cfg()));
-        let open = move || ctx.access.open(cfg.server.state_dir.as_deref());
+        let keys = ctx.mounts.keys();
+        let open = move || {
+            ctx.access
+                .open(cfg.server.state_dir.as_deref(), keys.revoked());
+        };
         let _ = tokio::task::spawn_blocking(open).await;
     }
     ctx.access.warn_about_keys(&cfg);

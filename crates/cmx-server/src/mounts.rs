@@ -857,7 +857,7 @@ impl MountRuntime {
             User::Token(grant) => passwords
                 .tokens
                 .as_ref()
-                .filter(|keys| keys.still_opens(grant, &self.path))
+                .filter(|keys| keys.still_opens(grant, &self.path, cmx_auth::unix_now()))
                 .map(|_| Some(Arc::clone(user))),
             User::Key(key) => key
                 .may_hear(&self.path, &self.config())

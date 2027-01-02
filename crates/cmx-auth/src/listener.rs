@@ -27,6 +27,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::revoked::{Mark, Revoked, Signed};
 use crate::tier::{Client, InTier, Tiers};
 
 /// Longest token, in bytes.
@@ -110,6 +111,8 @@ pub struct Keys {
     max_ttl: u64,
     by_id: HashMap<Box<str>, Arc<Key>>,
     tiers: Tiers,
+    /// The same after a reload.
+    revoked: Arc<Revoked>,
 }
 
 impl Keys {
@@ -120,9 +123,11 @@ impl Keys {
         old: Option<&Self>,
     ) -> Result<Self, DamagedKey> {
         let tiers = Tiers::load(tiers, old.map(|o| &o.tiers));
+        let revoked = old.map(|o| Arc::clone(&o.revoked)).unwrap_or_default();
         let Some(config) = config else {
             return Ok(Self {
                 tiers,
+                revoked,
                 ..Self::default()
             });
         };
@@ -139,12 +144,28 @@ impl Keys {
             max_ttl: config.max_ttl.as_std().as_secs(),
             by_id,
             tiers,
+            revoked,
         })
     }
 
     /// The tiers of the same config.
     pub fn tiers(&self) -> &Tiers {
         &self.tiers
+    }
+
+    /// Users and tokens whose streams were ended.
+    pub fn revoked(&self) -> &Arc<Revoked> {
+        &self.revoked
+    }
+
+    fn is_revoked(&self, grant: &Grant, mount: &str, now: u64) -> bool {
+        let signed = Signed {
+            sub: grant.subject(),
+            jti: grant.id(),
+            issued: grant.issued,
+            mark: grant.mark,
+        };
+        self.revoked.refuses(signed, mount, now, self.max_ttl)
     }
 
     fn same(&self, key: &Key) -> Option<&Arc<Key>> {
@@ -161,7 +182,11 @@ impl Keys {
     ) -> Result<Grant, Refused> {
         let grant = self.check(token, client, now)?;
         if grant.key.may_open(mount) && self.names(&grant, mount) {
-            return Ok(grant);
+            return if self.is_revoked(&grant, mount, now) {
+                Err(Refused::Revoked)
+            } else {
+                Ok(grant)
+            };
         }
         let unknown = grant.tier.as_ref().is_some_and(|t| !t.is_known());
         Err(if unknown {
@@ -171,14 +196,16 @@ impl Keys {
         })
     }
 
-    /// Checks a token, whatever mounts it is for.
+    /// Checks a token, whatever mounts it is for. Not whether it was revoked: that is a matter of the mount.
     pub fn check(&self, token: &[u8], client: Option<IpAddr>, now: u64) -> Result<Grant, Refused> {
         let rules = Rules {
             audience: &self.audience,
             max_ttl: self.max_ttl,
             now,
         };
+        let mark = self.revoked.mark();
         let mut grant = check(token, |id| self.by_id.get(id).cloned(), rules)?;
+        grant.mark = mark;
         if let Some(tier) = &mut grant.tier {
             *tier = self.tiers.join(tier.name());
             if !tier.is_known() && grant.mounts.is_empty() {
@@ -193,9 +220,11 @@ impl Keys {
     }
 
     /// Whether who came with this may have what `mount` sends, here or after a reload. Not whether it
-    /// has expired: that counts when somebody connects.
-    pub fn still_opens(&self, grant: &Grant, mount: &str) -> bool {
-        self.same(&grant.key).is_some_and(|k| k.may_open(mount)) && self.names(grant, mount)
+    /// has expired: that counts when somebody connects. But whether it was revoked.
+    pub fn still_opens(&self, grant: &Grant, mount: &str, now: u64) -> bool {
+        self.same(&grant.key).is_some_and(|k| k.may_open(mount))
+            && self.names(grant, mount)
+            && !self.is_revoked(grant, mount, now)
     }
 
     /// Whether the token says that it is for this mount, itself or through its tier.
@@ -247,10 +276,10 @@ pub enum Refused {
     /// Too late.
     #[error("expired")]
     Expired,
-    /// Too early (`nbf`).
+    /// Too early (`nbf`), or signed in the future (`iat`).
     #[error("not valid yet")]
     NotYet,
-    /// `exp` is further ahead than `max_ttl` allows.
+    /// `exp` is further ahead than `max_ttl` allows, now or when it was signed (`iat`).
     #[error("valid for longer than max_ttl")]
     TooLong,
     /// For another mount, or the key isn't for this one.
@@ -259,6 +288,9 @@ pub enum Refused {
     /// Bound to another address.
     #[error("not for this address")]
     Address,
+    /// The streams of its user, or its own, were ended since.
+    #[error("revoked")]
+    Revoked,
 }
 
 impl Refused {
@@ -282,6 +314,7 @@ impl Refused {
             Self::TooLong => "valid_too_long",
             Self::Mount => "wrong_mount",
             Self::Address => "wrong_address",
+            Self::Revoked => "revoked_token",
         }
     }
 }
@@ -297,6 +330,10 @@ pub struct Grant {
     /// Empty: from anywhere.
     networks: Vec<Cidr>,
     expires: u64,
+    /// `iat`.
+    issued: Option<u64>,
+    /// When its client came.
+    mark: Mark,
     session_ttl: Option<Duration>,
     tier: Option<InTier>,
     max_streams: Option<u32>,
@@ -384,6 +421,7 @@ struct Claims {
     aud: Option<serde_json::Value>,
     exp: Option<serde_json::Value>,
     nbf: Option<serde_json::Value>,
+    iat: Option<serde_json::Value>,
     sub: Option<serde_json::Value>,
     jti: Option<serde_json::Value>,
     mounts: Option<serde_json::Value>,
@@ -490,6 +528,20 @@ pub fn check(
             return Err(Refused::NotYet);
         }
     }
+    let issued = match &claims.iat {
+        None => None,
+        Some(at) => Some(time(at).ok_or(Refused::Claim("iat"))?),
+    };
+    if let Some(at) = issued {
+        // It would look newer than any revocation.
+        if at > rules.now.saturating_add(LEEWAY) {
+            return Err(Refused::NotYet);
+        }
+        // It would be good again long after a revocation is forgotten.
+        if expires.saturating_sub(at) > rules.max_ttl.saturating_add(LEEWAY) {
+            return Err(Refused::TooLong);
+        }
+    }
     let mounts = match claims.mounts {
         None if tier.is_some() => Vec::new(),
         mounts => mounts
@@ -517,6 +569,8 @@ pub fn check(
         mounts,
         networks,
         expires,
+        issued,
+        mark: Mark::default(),
         session_ttl,
         tier: tier.map(|name| Tiers::default().join(&name)),
         max_streams,
@@ -671,6 +725,7 @@ pub fn new_id() -> Result<String, PrivateKeyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::revoked::Whom;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::{Value, json};
 
@@ -749,6 +804,61 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_user_needs_a_new_token() {
+        let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
+        let config = ListenerTokensConfig {
+            audience: "radio.example".into(),
+            max_ttl: cmx_core::config::Duration::from_secs(900),
+            keys: vec![cmx_core::config::ListenerKey {
+                id: "k1".into(),
+                algorithm: pair.public().algorithm(),
+                public_key: pair.public().clone(),
+                mounts: None,
+            }],
+        };
+        let keys = Keys::load(Some(&config), &[], None).unwrap();
+        let token = |iat: Value, jti: &str| {
+            let mut claims = with("iat", iat);
+            claims["jti"] = json!(jti);
+            pair.sign("k1", &claims).unwrap()
+        };
+        let at = |t: &str, now| {
+            let got = keys.admit(t.as_bytes(), "/premium/live", None, now);
+            got.map(|_| ()).err()
+        };
+        let (old, unsaid) = (token(json!(NOW - 9), "t1"), token(Value::Null, "t1"));
+        // Its platform's clock is ahead: it looks newer than the revocation.
+        let ahead = token(json!(NOW + 30), "t1");
+        let here: Vec<_> = [&old, &unsaid, &ahead]
+            .iter()
+            .map(|t| {
+                keys.admit(t.as_bytes(), "/premium/live", None, NOW)
+                    .unwrap()
+            })
+            .collect();
+        let add = |whom| keys.revoked().add(whom, None, NOW).unwrap();
+        add(Whom::Sub("u123".into()));
+        // After a reload too.
+        let next = Keys::load(Some(&config), &[], Some(&keys)).unwrap();
+        for g in &here {
+            assert!(!next.still_opens(g, "/premium/live", NOW), "{g:?}");
+        }
+        for t in [&old, &unsaid, &token(json!(NOW), "t1")] {
+            assert_eq!(at(t, NOW), Some(Refused::Revoked));
+        }
+        assert!(!Refused::Revoked.is_guess());
+        // Without a mount nothing can be said yet.
+        assert!(keys.check(old.as_bytes(), None, NOW).is_ok());
+
+        let new = token(json!(NOW + 1), "t2");
+        let grant = keys.admit(new.as_bytes(), "/premium/live", None, NOW + 1);
+        assert!(next.still_opens(&grant.unwrap(), "/premium/live", NOW + 1));
+        add(Whom::Token("t2".into()));
+        assert_eq!(at(&new, NOW + 1), Some(Refused::Revoked));
+        assert_eq!(at(&token(json!(NOW + 1), "t3"), NOW + 1), None);
+    }
+
+    #[test]
     fn each_claim_is_checked() {
         use Refused::{Audience, Claim, Expired, NotYet, TooLong};
         let pair = PrivateKey::generate(Algorithm::EdDsa).unwrap();
@@ -770,6 +880,11 @@ mod tests {
             ("exp", json!(u64::MAX), TooLong),
             ("nbf", json!(NOW + LEEWAY + 1), NotYet),
             ("nbf", json!("soon"), Claim("nbf")),
+            ("iat", json!("now"), Claim("iat")),
+            ("iat", json!(-1), Claim("iat")),
+            ("iat", json!(NOW + LEEWAY + 1), NotYet),
+            ("iat", json!(NOW - 300 - LEEWAY - 1), TooLong),
+            ("iat", json!(0), TooLong),
             ("mounts", Value::Null, Claim("mounts")),
             ("mounts", json!([]), Claim("mounts")),
             ("mounts", json!(["/a", "*"]), Claim("mounts")),
@@ -809,6 +924,9 @@ mod tests {
             ("exp", json!(NOW + 900 + LEEWAY)),
             ("exp", json!(NOW as f64 + 0.5)),
             ("nbf", json!(NOW + LEEWAY)),
+            ("iat", json!(NOW + LEEWAY)),
+            ("iat", json!(NOW - 300 - LEEWAY)),
+            ("iat", Value::Null),
             ("sub", Value::Null),
             ("tier", Value::Null),
             ("email", json!("nobody reads this")),
@@ -985,17 +1103,17 @@ mod tests {
         let grant = admit(&first, "/a").unwrap();
         assert_eq!(admit(&first, "/c").unwrap_err(), Refused::Mount);
         assert_eq!(first.clients("k1"), 1);
-        assert!(first.still_opens(&grant, "/b") && !first.still_opens(&grant, "/c"));
+        assert!(first.still_opens(&grant, "/b", NOW) && !first.still_opens(&grant, "/c", NOW));
 
         // Less than before: counted on, and only /a is left.
         let less = keys(&pair, Some(&["/a"]), Some(&first));
         assert_eq!((less.clients("k1"), first.clients("k1")), (1, 1));
-        assert!(less.still_opens(&grant, "/a") && !less.still_opens(&grant, "/b"));
+        assert!(less.still_opens(&grant, "/a", NOW) && !less.still_opens(&grant, "/b", NOW));
         let second = admit(&less, "/a").unwrap();
         assert_eq!(admit(&less, "/b").unwrap_err(), Refused::Mount);
         // No limit again, as if nothing had happened.
         let more = keys(&pair, None, Some(&less));
-        assert!(more.still_opens(&grant, "/b"));
+        assert!(more.still_opens(&grant, "/b", NOW));
         assert_eq!(more.clients("k1"), 2);
         drop((grant, second));
         assert_eq!(more.clients("k1"), 0);
@@ -1003,12 +1121,12 @@ mod tests {
         // Another key under the same ID.
         let grant = admit(&more, "/a").unwrap();
         let next = keys(&other, None, Some(&more));
-        assert!(!next.still_opens(&grant, "/a"));
+        assert!(!next.still_opens(&grant, "/a", NOW));
         assert_eq!((next.clients("k1"), more.clients("k1")), (0, 1));
         assert!(
             !Keys::load(None, &[], Some(&more))
                 .unwrap()
-                .still_opens(&grant, "/a")
+                .still_opens(&grant, "/a", NOW)
         );
 
         let bound = pair.sign("k1", &with("ip", json!("192.0.2.7"))).unwrap();
@@ -1078,7 +1196,7 @@ mod tests {
         assert_eq!(here.tier(), Some("gold"));
         let next = keys(None, &["/hq/*"], Some(&all));
         assert_eq!(next.tiers().clients("gold"), 1);
-        assert!(next.still_opens(&here, "/hq/a") && !next.still_opens(&here, "/flac"));
+        assert!(next.still_opens(&here, "/hq/a", NOW) && !next.still_opens(&here, "/flac", NOW));
         drop(here);
         assert_eq!(next.tiers().clients("gold"), 0);
     }

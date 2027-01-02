@@ -3169,6 +3169,7 @@
               "valid_too_long",
               "wrong_mount",
               "wrong_address",
+              "revoked_token",
               "unknown_listen_key",
               "expired_listen_key",
               "refused_by_callback",

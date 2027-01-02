@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use cmx_audit::{Record, TokenRef};
+use cmx_auth::revoked::Revoked;
 use cmx_auth::store::FILE;
 use cmx_auth::{ChangeError, Permission, Presented, Refused, Store, Token, Tokens, unix_now};
 
@@ -56,14 +57,14 @@ impl Access {
             .clone()
     }
 
-    /// Opens the state file, unless it is open. `configured` is `server.state_dir`. Waits for the
-    /// disk.
-    pub(crate) fn open(&self, configured: Option<&Path>) {
+    /// Opens the state file, unless it is open. `configured` is `server.state_dir`; whom it says was revoked
+    /// goes into `revoked`. Waits for the disk.
+    pub(crate) fn open(&self, configured: Option<&Path>, revoked: &Arc<Revoked>) {
         if self.tokens().is_ok() {
             return;
         }
         let dir = configured.unwrap_or(Path::new(STATE_DIR));
-        let state = match Store::open(dir).and_then(Tokens::load) {
+        let state = match Store::open(dir).and_then(|s| Tokens::load_with(s, Arc::clone(revoked))) {
             Ok(tokens) => {
                 tracing::info!(dir = %dir.display(), tokens = tokens.list().len(), "access tokens loaded");
                 State::On(Arc::new(tokens))

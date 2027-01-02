@@ -7,6 +7,7 @@ use redb::backends::FileBackend;
 
 use super::*;
 use crate::listen_key::{self, NewListenKey};
+use crate::revoked::{self, Revoked, Whom};
 use crate::token::{NewToken, Presented, Role};
 
 /// A directory of the test's own, removed at its end.
@@ -289,7 +290,7 @@ fn the_copy_made_before_an_upgrade_can_be_used() {
 /// for this test only.
 #[test]
 fn files_of_every_earlier_version_can_be_opened() {
-    for (version, priority) in [(1, 50), (2, 80), (3, 80), (4, 80)] {
+    for (version, priority) in [(1, 50), (2, 80), (3, 80), (4, 80), (5, 80)] {
         let dir = Dir::new("versions");
         let path = format!("{}/tests/state/v{version}.redb", env!("CARGO_MANIFEST_DIR"));
         std::fs::write(dir.file(), std::fs::read(&path).unwrap()).unwrap();
@@ -310,6 +311,16 @@ fn files_of_every_earlier_version_can_be_opened() {
                 (&["/a/*".to_owned()][..], Some(4_000_000_000))
             );
             assert_eq!(k.max_streams, (version > 3).then_some(2));
+        }
+        let revoked = store.revocations().unwrap();
+        assert_eq!(revoked.len(), if version > 4 { 2 } else { 0 });
+        for r in &revoked {
+            let (whom, until) = (r.whom(), 4_000_000_000 + revoked::keep());
+            let (mount, other) = match whom {
+                Whom::Sub(s) => (&**s == "u1", r.is_for("/b")),
+                Whom::Token(t) => (&**t == "t-1", !r.is_for("/b")),
+            };
+            assert!(mount && other && r.is_for("/a/x") && r.until() == until);
         }
         let [t] = &tokens[..] else {
             panic!("{tokens:?}")
@@ -352,6 +363,15 @@ fn write_a_state_file() {
     let store = Store::open(&dir).unwrap();
     store.insert(&t).unwrap();
     store.put_listen_key(&k).unwrap();
+    let all = Revoked::default();
+    let some = Some(vec!["/a/*".parse().unwrap()]);
+    for (whom, mounts) in [
+        (Whom::Sub("u1".into()), None),
+        (Whom::Token("t-1".into()), some),
+    ] {
+        let (r, _) = all.add(whom, mounts, 4_000_000_000).unwrap();
+        store.put_revocations(&[r], &[]).unwrap();
+    }
     drop(store);
     std::fs::rename(dir.join(FILE), dir.join(format!("v{version}.redb"))).unwrap();
     let text = format!("{}\n{}\n", secret.reveal(), key.reveal());

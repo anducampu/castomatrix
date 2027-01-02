@@ -3,6 +3,7 @@
 //! - [`listen_key`]: permanent keys for listeners' devices. No I/O.
 //! - [`listener`]: signed tokens that open private mounts. No I/O.
 //! - [`token`]: what a token looks like and what it may do. No I/O.
+//! - [`revoked`]: users and signed tokens whose streams were ended. No I/O.
 //! - [`store`]: the state file (`state.redb`), its schema version and upgrades.
 //! - [`Tokens`]: the tokens and listen keys the server knows, checked in memory and changed on disk.
 #![forbid(unsafe_code)]
@@ -10,6 +11,7 @@
 mod copy;
 pub mod listen_key;
 pub mod listener;
+pub mod revoked;
 pub mod store;
 pub mod tier;
 pub mod token;
