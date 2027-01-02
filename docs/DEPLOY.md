@@ -173,6 +173,17 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 - **The command** talks to the running server through `/run/castomatrix/control.sock` (`control_socket`), which answers
   only root and the service's own user. Two servers on one machine each need a `state_dir` and a `control_socket`.
 
+### Several stations on one server
+
+Give each station's website a `keys` token of its own, for its mounts only, such as `/radio-a/*`. It sees and changes nothing of the others.
+
+- **What they share:** one server keeps at most 100,000 listen keys, and remembers 100,000 revocations for a week each. Each station may use an equal part, so that none takes the room of the others: with four stations 25,000 of each. One station alone has
+  everything.
+- **A station** is the mounts of a valid `keys` token. Two tokens for the same mounts count as one station, so you can replace a token at any time.
+- **What counts** is every listen key and revocation for the station's own mounts only, also keys that you made for it, and expired ones until they are revoked. Your own commands and `admin` tokens have only the limit of the whole server.
+- **Used up:** new listen keys get `409 too_many_listen_keys`, new revocations `503 too_many_revoked`. What is there goes on working.
+- **Another station comes:** the parts get smaller. Nothing is deleted, but a station that has more than its part makes no new ones until it is below it. If the server is full already, the new one has to wait for room too.
+
 ### Audit log: who did what
 
 Who was on air on Monday evening, who ended the show, from where was this token used? The server writes that down in files of its own, apart from the
@@ -404,7 +415,7 @@ sudo castomatrix token create --name "Website" --role keys --mount "/premium/*"
 - **A refused key never locks an address out.** A radio with a revoked key tries again all day, and would lock out the whole household. It can't be guessed anyway. The
   reason for a refusal is in the debug log and in the audit log; the radio gets the same `401` as everybody.
 - **Without a usable state file** keys are answered `503`: nobody gets in with one. Logins and signed links go on working.
-- **At most 100,000 keys** on one server. That many take about 50 MB of memory.
+- **At most 100,000 keys** on one server. That many take about 50 MB of memory. Several stations [share them](#several-stations-on-one-server).
 - **A fallback** to another private mount needs `"key"` there too. An operator can move a listener only to a mount that its key names.
 
 **Radios that can't do HTTPS:** `require_tls = false` on the mount lets listen keys in over plain HTTP as well. Logins and signed links are still refused there (but for a backend written for Icecast, below). Anybody on the way

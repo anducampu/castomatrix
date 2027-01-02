@@ -2,6 +2,7 @@
 
 mod keys;
 mod revoking;
+mod share;
 pub use revoking::revokes_on;
 
 use std::collections::HashMap;
@@ -46,6 +47,10 @@ pub enum ChangeError {
     Key(#[from] ListenKeyError),
     #[error("there are {MAX_KEYS} listen keys already: revoke those not needed")]
     TooManyKeys,
+    #[error(
+        "your share of this server's {MAX_KEYS} listen keys is {0}, and it is used up: revoke those not needed"
+    )]
+    KeyShare(usize),
     /// Or it is for mounts that the one who asked may not manage.
     #[error("no listen key has this ID")]
     NoSuchKey,
@@ -53,6 +58,10 @@ pub enum ChangeError {
     BadId,
     #[error("{MAX_REVOKED} revocations are remembered already, each for a week")]
     TooManyRevoked,
+    #[error(
+        "your share of the {MAX_REVOKED} revocations that this server remembers is {0}, and it is used up: each is remembered for a week"
+    )]
+    RevokedShare(usize),
     #[error("the state file: {0}")]
     Store(#[from] StoreError),
     /// It is refused from now on, but the file still has it.

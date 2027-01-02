@@ -144,6 +144,7 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listen-keys/7KQ2M9
 - **`disconnected`** says how many connections ended, sound and titles: all of the key's with `DELETE`, and with `PATCH` those on mounts that it no longer opens.
 - **Pages:** the oldest first, 100 at a time, at most 1000. While `next` isn't `null` there are more: send it as `after`, with the same `sub`.
 - **Only your own.** A `keys` token sees, makes and changes only keys whose mounts are all its own. Any other ID is `404 unknown_listen_key`.
+- **How many:** 100,000 on one server, and [several stations share them](DEPLOY.md#several-stations-on-one-server). Beyond that, `409 too_many_listen_keys`: revoke those not needed.
 - **`sub` and `name`** are kept as you send them: an ID and a device, please, no names or e-mail addresses.
 - **Who made or revoked a key** is in the audit log, with the key's ID.
 
@@ -165,7 +166,7 @@ $ curl -H "$AUTH" -H 'Content-Type: application/json' https://stream.example.com
 - **Users with a password** (`basic`) aren't meant: take them out of the config and reload.
 - **`disconnected`** counts streams, not titles. For a `jti` it is `null`: they end, but aren't counted. A user who isn't there is no error: `0`.
 - **Only on your mounts.** A `keys` token ends and refuses on its own mounts; an `admin` everywhere.
-- **Errors:** `400 invalid_field`; `503 too_many_revoked` if 100,000 are remembered already (each for a week); `500 not_saved` if the disk refused: it holds, but only until the server restarts, so repeat it.
+- **Errors:** `400 invalid_field`; `503 too_many_revoked` if 100,000 are remembered already (each for a week), or your [share](DEPLOY.md#several-stations-on-one-server) of them; `500 not_saved` if the disk refused: it holds, but only until the server restarts, so repeat it.
 
 On the server: `sudo castomatrix sessions revoke --sub u123`, with `--listen-keys` for those too.
 

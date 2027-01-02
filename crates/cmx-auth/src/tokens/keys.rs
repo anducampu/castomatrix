@@ -15,7 +15,7 @@ use crate::listen_key::{
     ListenKey, ListenKeyChange, ListenKeyError, MAX_KEYS, NewListenKey, parse,
 };
 use crate::store::{Store, StoreError};
-use crate::token::{Secret, Token, is_id};
+use crate::token::{Secret, Token, is_id, within};
 
 #[derive(Debug)]
 pub(super) struct Known {
@@ -49,7 +49,17 @@ impl Known {
         known.values().filter(|k| wanted(k)).cloned().collect()
     }
 
-    fn put(&self, key: &Arc<ListenKey>) {
+    /// Whether fewer than `most` are for mounts of `own` only.
+    fn has_room(&self, own: &[MountPattern], most: usize) -> bool {
+        let known = self.by_id.read().unwrap_or_else(PoisonError::into_inner);
+        // Looks at each only if it can matter.
+        known.len() < most || {
+            let used = known.values().filter(|k| within(own, &k.mounts));
+            used.take(most).count() < most
+        }
+    }
+
+    pub(super) fn put(&self, key: &Arc<ListenKey>) {
         let mut known = self.by_id.write().unwrap_or_else(PoisonError::into_inner);
         known.insert(key.id.clone(), Arc::clone(key));
     }
@@ -199,6 +209,11 @@ impl Tokens {
         let _one = self.turn(by, now)?;
         if self.keys.len() >= MAX_KEYS {
             return Err(ChangeError::TooManyKeys);
+        }
+        if let Some(share) = self.share(by, now, MAX_KEYS)
+            && !self.keys.has_room(&share.own, share.most)
+        {
+            return Err(ChangeError::KeyShare(share.most));
         }
         let (key, secret) = loop {
             let made = ListenKey::create(new.clone(), now)?;

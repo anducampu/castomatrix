@@ -57,10 +57,14 @@ pub(super) fn failed(head: &RequestHead, e: &ChangeError) -> Vec<u8> {
         ChangeError::Token(_) | ChangeError::Key(_) | ChangeError::BadId => {
             (400, "Bad Request", "invalid_field")
         }
-        ChangeError::TooManyRevoked => (503, "Service Unavailable", "too_many_revoked"),
+        ChangeError::TooManyRevoked | ChangeError::RevokedShare(_) => {
+            (503, "Service Unavailable", "too_many_revoked")
+        }
         ChangeError::TooMany => (409, "Conflict", "too_many_tokens"),
         ChangeError::NoSuchToken => (404, "Not Found", "unknown_token"),
-        ChangeError::TooManyKeys => (409, "Conflict", "too_many_listen_keys"),
+        ChangeError::TooManyKeys | ChangeError::KeyShare(_) => {
+            (409, "Conflict", "too_many_listen_keys")
+        }
         ChangeError::NoSuchKey => (404, "Not Found", "unknown_listen_key"),
         ChangeError::Store(_) | ChangeError::RevokedInMemoryOnly(_) | ChangeError::Failed => {
             tracing::error!("tokens: {e}");

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cmx_core::config::listener_tokens::MountPattern;
 
 use super::{ChangeError, Tokens};
-use crate::revoked::{Revocation, Revoked, Whom};
+use crate::revoked::{MAX_REVOKED, Revocation, Revoked, Whom};
 use crate::store::StoreError;
 use crate::token::{Role, Token};
 
@@ -27,6 +27,11 @@ impl Tokens {
         let _one = self.turn(by, now)?;
         if !whom.is_valid() {
             return Err(ChangeError::BadId);
+        }
+        if let Some(share) = self.share(by, now, MAX_REVOKED)
+            && !self.revoked.has_room(&whom, &share.own, share.most, now)
+        {
+            return Err(ChangeError::RevokedShare(share.most));
         }
         let mounts = revokes_on(by);
         let (new, gone) = self

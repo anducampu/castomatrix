@@ -16,6 +16,7 @@ use cmx_core::config::listener_tokens::{MAX_TTL, MountPattern};
 use serde::{Deserialize, Serialize};
 
 use crate::listener::{LEEWAY, MAX_ID};
+use crate::token::within;
 
 /// The most that are remembered.
 pub const MAX_REVOKED: usize = 100_000;
@@ -107,7 +108,7 @@ impl Revocation {
         let mounts = match (&self.mounts, &older.mounts) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(own), Some(old)) => old.iter().all(|m| own.iter().any(|o| o.covers(m))),
+            (Some(own), Some(old)) => within(own, old),
         };
         mounts && self.whom == older.whom
     }
@@ -257,6 +258,32 @@ impl Revoked {
         let each = self.read();
         let found = each.get(&whom);
         found.is_some_and(|all| all.iter().any(|r| r.is_for(mount) && is(r)))
+    }
+
+    /// Whether one more, on the mounts `own`, leaves no more than `most` that are for these only. One that
+    /// takes the place of another needs no room.
+    pub(crate) fn has_room(
+        &self,
+        whom: &Whom,
+        own: &[MountPattern],
+        most: usize,
+        now: u64,
+    ) -> bool {
+        // Looks at each only if it can matter. Whoever comes meanwhile reads too, and doesn't wait.
+        if self.len() < most {
+            return true;
+        }
+        let is_own = |r: &Revocation| r.mounts().is_some_and(|m| within(own, m));
+        let each = self.read();
+        if each
+            .get(whom)
+            .is_some_and(|all| all.iter().any(|r| is_own(r)))
+        {
+            return true;
+        }
+        let used = each.values().flatten();
+        let used = used.filter(|r| r.until() > now && is_own(r));
+        used.take(most).count() < most
     }
 
     /// What the state file has.

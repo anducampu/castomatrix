@@ -152,6 +152,11 @@ pub struct NewToken {
     pub priority: Option<u8>,
 }
 
+/// Whether all of `mounts` are among `own`.
+pub(crate) fn within(own: &[MountPattern], mounts: &[MountPattern]) -> bool {
+    own == mounts || mounts.iter().all(|m| own.iter().any(|o| o.covers(m)))
+}
+
 /// Whether a token with this role can have this priority.
 pub(crate) fn check_priority(role: Role, priority: u8) -> Result<(), TokenError> {
     if !role.publishes() {
@@ -315,13 +320,14 @@ impl Token {
     pub fn may_manage(&self, mounts: &[MountPattern]) -> bool {
         match self.role {
             Role::Admin => true,
-            Role::Keys => {
-                let own: Vec<MountPattern> =
-                    self.mounts.iter().filter_map(|m| m.parse().ok()).collect();
-                mounts.iter().all(|m| own.iter().any(|o| o.covers(m)))
-            }
+            Role::Keys => within(&self.own_mounts(), mounts),
             _ => false,
         }
+    }
+
+    /// Its mounts, as a `keys` token names them.
+    pub(crate) fn own_mounts(&self) -> Vec<MountPattern> {
+        self.mounts.iter().filter_map(|m| m.parse().ok()).collect()
     }
 
     /// Which sources one with this token may replace.
