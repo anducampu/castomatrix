@@ -537,8 +537,16 @@ async fn listeners_are_moved_without_a_new_connection() {
     // It is a listener of /b now: its end is theirs.
     b.abort();
     assert!(is_closed(&mut two).await);
-    let all = srv.admin("stats").await;
-    assert_eq!(between(&all, "listeners"), "1");
+    // They see the end a moment before they are off the count.
+    let start = std::time::Instant::now();
+    loop {
+        let all = srv.admin("stats").await;
+        if between(&all, "listeners") == "1" {
+            break;
+        }
+        assert!(start.elapsed() < WAIT, "{all}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
