@@ -242,7 +242,9 @@ mod tests {
             parse_when("2027-01-04"),
             Ok(time::parse("2027-01-04").unwrap())
         );
-        let ago = time::now() - parse_when("2d").unwrap();
+        // It looks at the clock too, so it goes first.
+        let then = parse_when("2d").unwrap();
+        let ago = time::now() - then;
         assert!((2 * time::DAY_MS..2 * time::DAY_MS + 5000).contains(&ago));
         for bad in ["", "yesterday", "2027-02-30", "3y", "-1d"] {
             assert!(parse_when(bad).is_err(), "{bad}");
