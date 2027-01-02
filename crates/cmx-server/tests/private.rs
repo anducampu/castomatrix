@@ -2835,7 +2835,30 @@ async fn records_and_hours_are_there_at_once_for_those_who_may() {
     assert_eq!((sum("starts"), sum("short")), (3, 3));
     assert!(sum("listened_ms") >= 600 && sum("bytes") > 1000, "{hours}");
 
+    // Another station's numbers are none of its business.
+    for (path, list) in [("/stats/hours", "periods"), ("/stats/songs", "songs")] {
+        for (who, own_only) in [(&desk.operator, true), (&desk.viewer, false)] {
+            let (status, answer) = ask_json(&srv, who, path).await;
+            assert_eq!(status, 200, "{answer}");
+            let all = answer[list].as_array().unwrap();
+            assert!(all.iter().any(|p| p["mount"] == "/t"), "{answer}");
+            assert_eq!(all.iter().all(|p| p["mount"] == "/t"), own_only, "{answer}");
+        }
+    }
+
     for (who, path, status, error) in [
+        (
+            &desk.operator,
+            "/stats/hours?mount=/k",
+            404,
+            "unknown_mount",
+        ),
+        (
+            &desk.operator,
+            "/stats/songs?mount=/k",
+            404,
+            "unknown_mount",
+        ),
         (&desk.viewer, "/sessions", 403, "forbidden"),
         (&desk.site, "/sessions", 403, "forbidden"),
         (&desk.site, "/stats/hours", 403, "forbidden"),

@@ -238,10 +238,7 @@ pub(super) async fn list(head: &RequestHead, who: &Who, ctx: &Ctx) -> Vec<u8> {
     {
         return super::unknown_mount(head);
     }
-    wanted.only = who
-        .token()
-        .map(|t| t.mounts.clone())
-        .filter(|m| !m.is_empty());
+    wanted.only = who.only();
     let records = ctx.sessions.records();
     let unavailable = |code, detail| error(head, 503, "Service Unavailable", code, detail);
     let page = match records.read(wanted).await {

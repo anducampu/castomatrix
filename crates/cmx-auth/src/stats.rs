@@ -128,6 +128,8 @@ pub struct SongQuery {
     /// Began before.
     pub until: u64,
     pub mount: Option<String>,
+    /// Only what is on one of these mounts: whoever asks may not see the others.
+    pub only: Option<Vec<String>>,
     /// Go on after this one.
     pub after: Option<Place>,
     pub limit: usize,
@@ -277,8 +279,11 @@ impl Stats {
             for entry in all.rev() {
                 let (key, record) = entry.map_err(damaged)?;
                 let key = key.value();
-                let wanted = |m: &String| key.split_once(' ').is_none_or(|(_, of)| of == m);
-                if !query.mount.as_ref().is_none_or(wanted) {
+                let on = key.split_once(' ').map_or("", |(_, mount)| mount);
+                let own = |all: &Vec<String>| all.iter().any(|m| m == on);
+                if query.mount.as_ref().is_some_and(|m| m != on)
+                    || !query.only.as_ref().is_none_or(own)
+                {
                     continue;
                 }
                 if out.len() >= query.limit {
@@ -465,6 +470,12 @@ mod tests {
             [song(2000, "/a", 3)]
         );
         assert_eq!(one(|q| (q.since, q.until) = (3000, 2000)), []);
+        // Nor that there is more, where the rest is none of theirs.
+        let mut theirs = q(2);
+        theirs.only = Some(vec!["/a".into()]);
+        let (found, next) = s.songs(&theirs).unwrap();
+        assert_eq!((found.len(), next), (2, None));
+        assert!(found.iter().all(|s| s.mount == "/a"));
         assert_eq!(
             one(|q| (q.since, q.after) = (2000, Some((5, "/x".into())))),
             []

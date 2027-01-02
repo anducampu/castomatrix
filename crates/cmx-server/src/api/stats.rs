@@ -11,7 +11,7 @@ use cmx_icy::query;
 use cmx_icy::request::RequestHead;
 
 use super::show::date;
-use super::{error, ok};
+use super::{Who, error, ok, unknown_mount};
 use crate::audit::NotRead;
 use crate::conn::Ctx;
 
@@ -74,17 +74,26 @@ fn start(by: By, ms: u64) -> u64 {
     .div_euclid(1000)
 }
 
+/// Whether `mount` is none of those that the token is for.
+fn is_foreign(mount: Option<&str>, only: Option<&[String]>) -> bool {
+    mount.is_some_and(|m| only.is_some_and(|all| !all.iter().any(|own| own == m)))
+}
+
 /// Adds hours up to rows.
 struct Sum {
     by: By,
     mount: Option<String>,
+    /// What the token is for.
+    only: Option<Vec<String>>,
     rows: BTreeMap<(u64, String), Totals>,
     too_many: bool,
 }
 
 impl Sum {
     fn add(&mut self, h: Hour) {
-        if self.mount.as_ref().is_some_and(|m| *m != h.mount) {
+        if self.mount.as_ref().is_some_and(|m| *m != h.mount)
+            || is_foreign(Some(&h.mount), self.only.as_deref())
+        {
             return;
         }
         let key = (start(self.by, h.start * 1000), h.mount);
@@ -96,14 +105,19 @@ impl Sum {
     }
 }
 
-pub(super) async fn hours(head: &RequestHead, ctx: &Arc<Ctx>) -> Vec<u8> {
+pub(super) async fn hours(head: &RequestHead, who: &Who, ctx: &Arc<Ctx>) -> Vec<u8> {
     let w = match wanted(head, time::now()) {
         Ok(w) => w,
         Err(e) => return error(head, 400, "Bad Request", "invalid_field", e),
     };
+    let only = who.only();
+    if is_foreign(w.mount.as_deref(), only.as_deref()) {
+        return unknown_mount(head);
+    }
     let mut sum = Sum {
         by: w.by,
         mount: w.mount,
+        only,
         rows: BTreeMap::new(),
         too_many: false,
     };
@@ -177,11 +191,15 @@ fn parse_cursor(text: &str) -> Option<Place> {
     Some((start, mount.to_owned()))
 }
 
-pub(super) async fn songs(head: &RequestHead, ctx: &Arc<Ctx>) -> Vec<u8> {
-    let wanted = match wanted_songs(head) {
+pub(super) async fn songs(head: &RequestHead, who: &Who, ctx: &Arc<Ctx>) -> Vec<u8> {
+    let mut wanted = match wanted_songs(head) {
         Ok(wanted) => wanted,
         Err(e) => return error(head, 400, "Bad Request", "invalid_field", e),
     };
+    wanted.only = who.only();
+    if is_foreign(wanted.mount.as_deref(), wanted.only.as_deref()) {
+        return unknown_mount(head);
+    }
     // Later pages are older, so nothing new can be in them.
     let fresh = wanted.after.is_none();
     let read = crate::statistics::read(ctx, fresh, move |stats| stats.songs(&wanted));
@@ -277,6 +295,7 @@ mod tests {
             let mut sum = Sum {
                 by: By::Day,
                 mount: mount.map(Into::into),
+                only: None,
                 rows: BTreeMap::new(),
                 too_many: false,
             };

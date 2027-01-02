@@ -1407,7 +1407,7 @@
         "tags": [
           "listeners"
         ],
-        "description": "Nothing in it is about a person. The numbers of several servers can be added up, but not their peaks.",
+        "description": "Nothing in it is about a person. The numbers of several servers can be added up, but not their peaks. A token for some mounts sees only theirs.",
         "x-role": "viewer",
         "parameters": [
           {
@@ -1469,6 +1469,9 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "429": {
             "$ref": "#/components/responses/TooMany"
           },
@@ -1485,7 +1488,7 @@
         "tags": [
           "listeners"
         ],
-        "description": "A title counts from when it reaches the server; listeners hear it some seconds later. Who connects again within a song counts twice.",
+        "description": "A title counts from when it reaches the server; listeners hear it some seconds later. Who connects again within a song counts twice. A token for some mounts sees only theirs.",
         "x-role": "viewer",
         "parameters": [
           {
@@ -1551,6 +1554,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "429": {
             "$ref": "#/components/responses/TooMany"

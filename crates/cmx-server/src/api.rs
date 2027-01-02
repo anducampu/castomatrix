@@ -68,6 +68,12 @@ impl Who {
         }
     }
 
+    /// The mounts that its token is for; `None`: all.
+    fn only(&self) -> Option<Vec<String>> {
+        let mounts = self.token().map(|t| t.mounts.clone());
+        mounts.filter(|m| !m.is_empty())
+    }
+
     fn token(&self) -> Option<Arc<Token>> {
         match self {
             Self::Local | Self::Password(_) => None,
@@ -383,8 +389,8 @@ where
         }
         (Endpoint::ListenKey(id), ..) => listen_keys::revoke(head, id, who, ctx).await,
         (Endpoint::Sessions, ..) => sessions::list(head, who, ctx).await,
-        (Endpoint::Hours, ..) => stats::hours(head, ctx).await,
-        (Endpoint::Songs, ..) => stats::songs(head, ctx).await,
+        (Endpoint::Hours, ..) => stats::hours(head, who, ctx).await,
+        (Endpoint::Songs, ..) => stats::songs(head, who, ctx).await,
         (Endpoint::Revoke, ..) => sessions::revoke(stream, head, body, who, ctx).await,
         (Endpoint::Reload, ..) => reload::reload(stream, head, body, who, ctx).await,
         // Answered before this, or the endpoint has a mount and `mount` is there.

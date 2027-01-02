@@ -204,7 +204,7 @@ How the numbers are counted:
 - **Several servers:** hours, starts, bytes and listeners can be added up. Peaks can't.
 - **It is no finished royalty report.** Societies ask for different things; compare what yours wants with the list above.
 
-`mount`, `since` and `until` narrow both down. Songs come in pages as in the audit log, the newest first. More than 50,000 rows of hours are refused with `too_many`.
+A token for some mounts sees only theirs. `mount`, `since` and `until` narrow both down. Songs come in pages as in the audit log, the newest first. More than 50,000 rows of hours are refused with `too_many`.
 
 ## Session records
 
