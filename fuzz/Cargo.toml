@@ -230,3 +230,24 @@ path = "fuzz_targets/revoke.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "api_body"
+path = "fuzz_targets/api_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_query"
+path = "fuzz_targets/api_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state"
+path = "fuzz_targets/state.rs"
+test = false
+doc = false
+bench = false

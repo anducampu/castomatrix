@@ -350,6 +350,7 @@ name = "cmx-api"
 version = "0.2.0-alpha.1"
 dependencies = [
  "boon",
+ "cmx-audit",
  "cmx-auth",
  "cmx-core",
  "cmx-icy",

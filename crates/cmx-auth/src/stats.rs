@@ -135,19 +135,37 @@ pub struct SongQuery {
     pub limit: usize,
 }
 
-fn song_key(start: u64, mount: &str) -> String {
+/// When an entry with this name began, and its mount. A name that isn't written like this is damaged: the time
+/// could be any number, and the entry is not where it is looked for.
+fn named(key: &str, digits: usize) -> Option<(u64, &str)> {
+    let (start, mount) = key.split_once(' ')?;
+    let time = start.len() == digits && start.bytes().all(|b| b.is_ascii_digit());
+    Some((start.parse().ok().filter(|_| time)?, mount))
+}
+
+pub(crate) fn song_key(start: u64, mount: &str) -> String {
     format!("{start:015} {mount}")
 }
 
-fn parse_song(key: &str, record: &[u8]) -> Result<Song, StoreError> {
+pub(crate) fn song_record(s: &Song) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&SongRecord {
+        v: 1,
+        end: s.end,
+        listeners: s.listeners,
+        ms: s.ms,
+        title: s.title.clone(),
+    })
+}
+
+pub(crate) fn parse_song(key: &str, record: &[u8]) -> Result<Song, StoreError> {
     let bad = || StoreError::Damaged(format!("song {key:?}"));
-    let (start, mount) = key.split_once(' ').ok_or_else(bad)?;
+    let (start, mount) = named(key, 15).ok_or_else(bad)?;
     let r: SongRecord = serde_json::from_slice(record).map_err(|_| bad())?;
     if r.v != 1 {
         return Err(bad());
     }
     Ok(Song {
-        start: start.parse().map_err(|_| bad())?,
+        start,
         end: r.end,
         mount: mount.to_owned(),
         title: r.title,
@@ -165,19 +183,23 @@ struct Record {
 }
 
 /// Sorted by time, so that a time can be read or deleted without looking at the others.
-fn key(start: u64, mount: &str) -> String {
+pub(crate) fn key(start: u64, mount: &str) -> String {
     format!("{start:012} {mount}")
 }
 
-fn parse(key: &str, record: &[u8]) -> Result<Hour, StoreError> {
+pub(crate) fn record(totals: Totals) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&Record { v: 1, totals })
+}
+
+pub(crate) fn parse(key: &str, record: &[u8]) -> Result<Hour, StoreError> {
     let bad = || StoreError::Damaged(format!("hour {key:?}"));
-    let (start, mount) = key.split_once(' ').ok_or_else(bad)?;
+    let (start, mount) = named(key, 12).ok_or_else(bad)?;
     let r: Record = serde_json::from_slice(record).map_err(|_| bad())?;
     if r.v != 1 {
         return Err(bad());
     }
     Ok(Hour {
-        start: start.parse().map_err(|_| bad())?,
+        start,
         mount: mount.to_owned(),
         totals: r.totals,
     })
@@ -216,7 +238,7 @@ impl Stats {
                 if let Some(old) = table.get(key.as_str()).map_err(failed)? {
                     totals.add(&parse(&key, old.value())?.totals);
                 }
-                let record = serde_json::to_vec(&Record { v: 1, totals }).map_err(failed)?;
+                let record = record(totals).map_err(failed)?;
                 table
                     .insert(key.as_str(), record.as_slice())
                     .map_err(failed)?;
@@ -226,14 +248,7 @@ impl Stats {
                 .map_err(failed)?;
             let mut table = tx.open_table(SONGS).map_err(failed)?;
             for s in &new.songs {
-                let record = SongRecord {
-                    v: 1,
-                    end: s.end,
-                    listeners: s.listeners,
-                    ms: s.ms,
-                    title: s.title.clone(),
-                };
-                let record = serde_json::to_vec(&record).map_err(failed)?;
+                let record = song_record(s).map_err(failed)?;
                 table
                     .insert(song_key(s.start, &s.mount).as_str(), record.as_slice())
                     .map_err(failed)?;
@@ -301,6 +316,28 @@ impl Stats {
 mod tests {
     use super::*;
     use crate::store::tests::Dir;
+
+    /// Found by fuzzing: a damaged name was taken for a time so late that adding it up overflows, and for one
+    /// under which the hour is not found again.
+    #[test]
+    fn names_that_the_server_does_not_write() {
+        let totals = record(Totals::default()).unwrap();
+        assert!(parse("001799056800 /a", &totals).is_ok());
+        for bad in [
+            "0017990568010 /a",
+            "18446744073709551615 /a",
+            "1799056800 /a",
+            "+01799056800 /a",
+            "001799056800",
+        ] {
+            assert!(parse(bad, &totals).is_err(), "{bad}");
+        }
+        let played = song_record(&song(1, "/a", 1)).unwrap();
+        assert!(parse_song("001799056800000 /a", &played).is_ok());
+        for bad in ["18446744073709551615 /a", "1 /a", "+01799056800000 /a"] {
+            assert!(parse_song(bad, &played).is_err(), "{bad}");
+        }
+    }
 
     fn hour(start: u64, mount: &str, n: u64) -> Hour {
         let totals = Totals {

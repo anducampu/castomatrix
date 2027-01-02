@@ -315,6 +315,30 @@ pub struct NewToken {
     pub priority: Option<u8>,
 }
 
+/// Longest time a token or a listen key can be made for: 100 years.
+pub const MAX_EXPIRES_IN: u64 = 36_525 * 24 * 3600;
+
+/// The Unix time `seconds` from `now`, or what is wrong with it.
+fn expires(seconds: u64, now: u64) -> Result<u64, &'static str> {
+    if seconds > MAX_EXPIRES_IN {
+        return Err("expires_in is more than 100 years");
+    }
+    Ok(now.saturating_add(seconds))
+}
+
+impl NewToken {
+    /// The token to make at `now`, or what is wrong with `expires_in`. The rest is not checked yet.
+    pub fn at(self, now: u64) -> Result<cmx_auth::NewToken, &'static str> {
+        Ok(cmx_auth::NewToken {
+            name: self.name,
+            role: self.role,
+            mounts: self.mounts,
+            expires: self.expires_in.map(|s| expires(s, now)).transpose()?,
+            priority: self.priority,
+        })
+    }
+}
+
 /// `PATCH /tokens/{id}` takes this.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -374,6 +398,19 @@ pub struct NewListenKey {
     pub max_streams: Option<u32>,
 }
 
+impl NewListenKey {
+    /// The key to make at `now`, or what is wrong with `expires_in`. The rest is not checked yet.
+    pub fn at(self, now: u64) -> Result<cmx_auth::NewListenKey, &'static str> {
+        Ok(cmx_auth::NewListenKey {
+            name: self.name,
+            sub: self.sub,
+            mounts: self.mounts,
+            expires: self.expires_in.map(|s| expires(s, now)).transpose()?,
+            max_streams: self.max_streams,
+        })
+    }
+}
+
 /// `PATCH /listen-keys/{id}` takes this. What isn't there stays.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -388,6 +425,23 @@ pub struct ListenKeyChange {
     /// `Some(None)`, `null`: no limit.
     #[serde(default, deserialize_with = "given")]
     pub max_streams: Option<Option<u32>>,
+}
+
+impl ListenKeyChange {
+    /// The change to make at `now`, or what is wrong with `expires_in`. The rest is not checked yet.
+    pub fn at(self, now: u64) -> Result<cmx_auth::ListenKeyChange, &'static str> {
+        let expires = match self.expires_in {
+            Some(Some(seconds)) => Some(Some(expires(seconds, now)?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+        Ok(cmx_auth::ListenKeyChange {
+            name: self.name,
+            mounts: self.mounts,
+            expires,
+            max_streams: self.max_streams,
+        })
+    }
 }
 
 /// A field that is there, so that `null` is not the same as none.

@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use bytes::BytesMut;
 use cmx_api::answers::{self, ListenKeyChanged, ListenKeyRevoked, ListenKeys};
+use cmx_api::query;
 use cmx_audit::{Event, Record};
 use cmx_auth::{ChangeError, ListenKey, Position, Tokens, unix_now};
-use cmx_icy::query;
 use cmx_icy::request::RequestHead;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::show::date;
-use super::tokens::{MAX_EXPIRES_IN, failed, no_body, open};
+use super::tokens::{failed, no_body, open};
 use super::{Who, done, error, json, ok, read_json};
 use crate::conn::Ctx;
 use crate::keyed::{cut_off, here};
@@ -44,46 +44,12 @@ fn about(record: &mut Record, k: &ListenKey) {
     record.expires = k.expires.map(|s| s.saturating_mul(1000));
 }
 
-/// What a list should have.
-struct Wanted {
-    sub: Option<String>,
-    after: Option<Position>,
-    limit: usize,
-}
-
-fn wanted(head: &RequestHead) -> Result<Wanted, &'static str> {
-    let mut wanted = Wanted {
-        sub: None,
-        after: None,
-        limit: cmx_api::DEFAULT_PAGE,
-    };
-    for (name, value) in head.query.as_deref().map(query::parse).unwrap_or_default() {
-        let value = String::from_utf8(value).map_err(|_| "the query is not UTF-8")?;
-        match name.as_str() {
-            "sub" => wanted.sub = Some(value),
-            "after" => {
-                let after = value.parse();
-                wanted.after = Some(after.map_err(|()| "after must be the next of an answer")?);
-            }
-            "limit" => {
-                let limit = value.parse().ok();
-                wanted.limit = limit
-                    .filter(|n| (1..=cmx_api::MAX_PAGE).contains(n))
-                    .ok_or("limit must be a number from 1 to 1000")?;
-            }
-            // Ignored, a typing error would list everybody's keys, perhaps to be revoked.
-            _ => return Err("the query may have sub, after and limit"),
-        }
-    }
-    Ok(wanted)
-}
-
 fn invalid(head: &RequestHead, detail: &str) -> Vec<u8> {
     error(head, 400, "Bad Request", "invalid_field", detail)
 }
 
 pub(super) async fn list(head: &RequestHead, who: &Who, ctx: &Ctx) -> Vec<u8> {
-    let wanted = match wanted(head) {
+    let wanted = match query::listen_keys(head.query.as_deref()) {
         Ok(wanted) => wanted,
         Err(e) => return invalid(head, e),
     };
@@ -121,8 +87,6 @@ pub(super) fn show(head: &RequestHead, id: &str, who: &Who, ctx: &Ctx) -> Vec<u8
     }
 }
 
-const TOO_LATE: &str = "expires_in is more than 100 years";
-
 pub(super) async fn create<S>(
     stream: &mut S,
     head: &RequestHead,
@@ -142,16 +106,10 @@ where
         Ok(None) => return no_body(head),
         Err(answer) => return answer,
     };
-    if new.expires_in.is_some_and(|s| s > MAX_EXPIRES_IN) {
-        return invalid(head, TOO_LATE);
-    }
     let now = unix_now();
-    let new = cmx_auth::NewListenKey {
-        name: new.name,
-        sub: new.sub,
-        mounts: new.mounts,
-        expires: new.expires_in.map(|s| now.saturating_add(s)),
-        max_streams: new.max_streams,
+    let new = match new.at(now) {
+        Ok(new) => new,
+        Err(e) => return invalid(head, e),
     };
     let by = who.token();
     let audit = Arc::clone(&ctx.audit);
@@ -198,21 +156,10 @@ where
         Ok(None) => return no_body(head),
         Err(answer) => return answer,
     };
-    if change
-        .expires_in
-        .flatten()
-        .is_some_and(|s| s > MAX_EXPIRES_IN)
-    {
-        return invalid(head, TOO_LATE);
-    }
     let now = unix_now();
-    let change = cmx_auth::ListenKeyChange {
-        name: change.name,
-        mounts: change.mounts,
-        expires: change
-            .expires_in
-            .map(|time| time.map(|s| now.saturating_add(s))),
-        max_streams: change.max_streams,
+    let change = match change.at(now) {
+        Ok(change) => change,
+        Err(e) => return invalid(head, e),
     };
     let id = id.to_owned();
     let by = who.token();

@@ -6,9 +6,9 @@ use std::time::Duration;
 use cmx_api::answers::{
     Listener, ListenerEnded, ListenerMove, Listeners, ListenersMoved, SourceEnded,
 };
+use cmx_api::query::{self, ListenersQuery};
 use cmx_audit::Event;
 use cmx_auth::Permission;
-use cmx_icy::query;
 use cmx_icy::request::RequestHead;
 
 use super::{Who, error, json, ok};
@@ -17,34 +17,14 @@ use crate::mounts::{EndSource, MountRuntime};
 use crate::response::rfc3339_date;
 use crate::sessions::Shown;
 
-/// `?limit=` and `?after=`.
-fn page(head: &RequestHead) -> Result<(usize, Option<String>), &'static str> {
-    let pairs = head.query.as_deref().map(query::parse).unwrap_or_default();
-    let text = |key| match query::get(&pairs, key).map(std::str::from_utf8) {
-        None => Ok(None),
-        Some(Ok(v)) => Ok(Some(v)),
-        Some(Err(_)) => Err("the query is not UTF-8"),
-    };
-    let limit = match text("limit")?.map(str::parse) {
-        None => cmx_api::DEFAULT_PAGE,
-        Some(Ok(n)) if (1..=cmx_api::MAX_PAGE).contains(&n) => n,
-        Some(_) => return Err("limit must be a number from 1 to 1000"),
-    };
-    let after = text("after")?;
-    if after.is_some_and(|id| !crate::sessions::valid_id(id)) {
-        return Err("after must be the ID of a listener");
-    }
-    Ok((limit, after.map(str::to_owned)))
-}
-
 pub(super) async fn list(
     head: &RequestHead,
     m: &Arc<MountRuntime>,
     who: &Who,
     ctx: &Ctx,
 ) -> Vec<u8> {
-    let (limit, after) = match page(head) {
-        Ok(page) => page,
+    let ListenersQuery { after, limit } = match query::listeners(head.query.as_deref()) {
+        Ok(wanted) => wanted,
         Err(e) => return error(head, 400, "Bad Request", "invalid_field", e),
     };
     // Personal data: the log has who asked for it, once per list.

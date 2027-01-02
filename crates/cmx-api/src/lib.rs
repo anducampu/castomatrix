@@ -3,11 +3,13 @@
 //!
 //! - [`Endpoint`]: paths, methods and the [`Need`] of each.
 //! - [`answers`]: the JSON.
+//! - [`query`]: the query strings of the lists.
 //! - [`OPENAPI`]: the description, written by hand and compared with the other two by tests.
 #![forbid(unsafe_code)]
 
 pub mod answers;
 mod endpoint;
+pub mod query;
 
 pub use endpoint::{Endpoint, NO_MOUNT_SUFFIX, Need, mount_url};
 

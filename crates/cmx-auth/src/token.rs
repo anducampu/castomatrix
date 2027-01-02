@@ -157,6 +157,15 @@ pub(crate) fn within(own: &[MountPattern], mounts: &[MountPattern]) -> bool {
     own == mounts || mounts.iter().all(|m| own.iter().any(|o| o.covers(m)))
 }
 
+/// Whether a token with this role has to name mounts, and does. Without any, it would be for all.
+fn check_named(role: Role, mounts: &[String]) -> Result<(), TokenError> {
+    match (role, mounts.is_empty()) {
+        (Role::Source | Role::Metadata | Role::Keys, true) => Err(TokenError::MountsNeeded(role)),
+        (Role::Admin | Role::Viewer, false) => Err(TokenError::MountsRefused(role)),
+        _ => Ok(()),
+    }
+}
+
 /// Whether a token with this role can have this priority.
 pub(crate) fn check_priority(role: Role, priority: u8) -> Result<(), TokenError> {
     if !role.publishes() {
@@ -173,15 +182,7 @@ impl NewToken {
         if !is_name(&self.name) {
             return Err(TokenError::Name);
         }
-        match (self.role, self.mounts.is_empty()) {
-            (Role::Source | Role::Metadata | Role::Keys, true) => {
-                return Err(TokenError::MountsNeeded(self.role));
-            }
-            (Role::Admin | Role::Viewer, false) => {
-                return Err(TokenError::MountsRefused(self.role));
-            }
-            _ => {}
-        }
+        check_named(self.role, &self.mounts)?;
         if self.mounts.len() > MAX_MOUNTS {
             return Err(TokenError::TooManyMounts);
         }
@@ -386,6 +387,7 @@ impl Token {
         if !PRIORITIES.contains(&r.priority) {
             return Err("the priority is damaged");
         }
+        check_named(r.role, &r.mounts).map_err(|_| "the mounts are damaged")?;
         Ok(Self {
             id: id.to_owned(),
             name: r.name,
@@ -755,5 +757,25 @@ mod tests {
         assert!(Token::from_record("nope", &bytes).is_err());
         // An entry of version 1 is not read as one of today, and the other way round.
         assert!(record_1_to_2(&bytes).is_err());
+    }
+
+    /// Found while writing the fuzz target `state`: a source's entry that lost its mounts was for every mount.
+    #[test]
+    fn an_entry_without_its_mounts_is_damaged() {
+        for (role, mounts, other) in [
+            (Role::Source, &["/a"][..], serde_json::json!([])),
+            (Role::Metadata, &["/a"], serde_json::json!([])),
+            (Role::Keys, &["/a"], serde_json::json!([])),
+            (Role::Admin, &[], serde_json::json!(["/a"])),
+            (Role::Viewer, &[], serde_json::json!(["/a"])),
+        ] {
+            let (t, _) = Token::create(new(role, mounts), 1).unwrap();
+            let bytes = t.to_record().unwrap();
+            assert!(Token::from_record(&t.id, &bytes).is_ok());
+            let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            json["mounts"] = other;
+            let bytes = serde_json::to_vec(&json).unwrap();
+            assert!(Token::from_record(&t.id, &bytes).is_err(), "{role}");
+        }
     }
 }

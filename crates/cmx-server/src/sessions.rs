@@ -30,13 +30,7 @@ use crate::streams::{Counted, Full, Streams};
 /// How long a session stays known after its listener disconnects.
 pub(crate) const KEEP: Duration = Duration::from_secs(600);
 
-/// A valid client-chosen session ID: 8–64 characters of `A-Z a-z 0-9 _ -`.
-pub(crate) fn valid_id(id: &str) -> bool {
-    (8..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
+pub(crate) use cmx_api::query::is_session_id as valid_id;
 
 /// A fresh random ID (128 bits, hex). From std's randomly keyed hasher: unpredictable enough
 /// for an ID that grants nothing.

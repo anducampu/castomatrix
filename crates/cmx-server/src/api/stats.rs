@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cmx_api::answers::{By, Hours, Period, Song, Songs};
+use cmx_api::query;
 use cmx_audit::time;
-use cmx_auth::stats::{Hour, Place, SongQuery, Totals};
-use cmx_icy::query;
+use cmx_auth::stats::{Hour, Totals};
 use cmx_icy::request::RequestHead;
 
 use super::show::date;
@@ -17,50 +17,6 @@ use crate::conn::Ctx;
 
 /// Rows in one answer, at most: 30 days by hour of 69 mounts.
 const MAX_ROWS: usize = 50_000;
-/// Without `since`: so many days back.
-const DAYS: u64 = 30;
-pub(super) const WHEN: &str =
-    "since and until must be a day or a time in UTC: 2027-01-04 or 2027-01-04T19:58:02Z";
-
-struct Wanted {
-    /// In milliseconds since 1970.
-    since: u64,
-    until: u64,
-    by: By,
-    mount: Option<String>,
-}
-
-fn wanted(head: &RequestHead, now: u64) -> Result<Wanted, &'static str> {
-    let (mut since, mut until, mut by, mut mount) = (None, None, By::Day, None);
-    for (key, value) in head.query.as_deref().map(query::parse).unwrap_or_default() {
-        let value = std::str::from_utf8(&value).map_err(|_| "the query is not UTF-8")?;
-        match &*key {
-            "since" => since = Some(time::parse(value).ok_or(WHEN)?),
-            "until" => until = Some(time::parse(value).ok_or(WHEN)?),
-            "by" => {
-                by = match value {
-                    "hour" => By::Hour,
-                    "day" => By::Day,
-                    "month" => By::Month,
-                    _ => return Err("by must be hour, day or month"),
-                }
-            }
-            "mount" => mount = Some(value.to_owned()),
-            _ => return Err("the query may have since, until, by and mount"),
-        }
-    }
-    let until = until.unwrap_or(now);
-    Ok(Wanted {
-        since: since.unwrap_or_else(|| {
-            let first = until.saturating_sub(DAYS * time::DAY_MS);
-            first - first % time::DAY_MS
-        }),
-        until,
-        by,
-        mount,
-    })
-}
-
 /// When the period began that `ms` is in, in seconds since 1970.
 fn start(by: By, ms: u64) -> u64 {
     match by {
@@ -106,7 +62,7 @@ impl Sum {
 }
 
 pub(super) async fn hours(head: &RequestHead, who: &Who, ctx: &Arc<Ctx>) -> Vec<u8> {
-    let w = match wanted(head, time::now()) {
+    let w = match query::hours(head.query.as_deref(), time::now()) {
         Ok(w) => w,
         Err(e) => return error(head, 400, "Bad Request", "invalid_field", e),
     };
@@ -153,46 +109,8 @@ pub(super) async fn hours(head: &RequestHead, who: &Who, ctx: &Arc<Ctx>) -> Vec<
     ok(head, &answer)
 }
 
-fn wanted_songs(head: &RequestHead) -> Result<SongQuery, &'static str> {
-    let mut wanted = SongQuery {
-        until: u64::MAX,
-        limit: cmx_api::DEFAULT_PAGE,
-        ..SongQuery::default()
-    };
-    for (key, value) in head.query.as_deref().map(query::parse).unwrap_or_default() {
-        let value = std::str::from_utf8(&value).map_err(|_| "the query is not UTF-8")?;
-        match &*key {
-            "since" => wanted.since = time::parse(value).ok_or(WHEN)?,
-            "until" => wanted.until = time::parse(value).ok_or(WHEN)?,
-            "mount" => wanted.mount = Some(value.to_owned()),
-            "cursor" => {
-                let place = parse_cursor(value).ok_or("cursor must be the next of an answer")?;
-                wanted.after = Some(place);
-            }
-            "limit" => {
-                let limit = value.parse().ok();
-                wanted.limit = limit
-                    .filter(|n| (1..=cmx_api::MAX_PAGE).contains(n))
-                    .ok_or("limit must be a number from 1 to 1000")?;
-            }
-            _ => return Err("the query may have since, until, mount, limit and cursor"),
-        }
-    }
-    Ok(wanted)
-}
-
-/// `1799056800000_/live`
-fn parse_cursor(text: &str) -> Option<Place> {
-    let (start, mount) = text.split_once('_')?;
-    let digits =
-        !start.is_empty() && start.len() <= 15 && start.bytes().all(|b| b.is_ascii_digit());
-    let start = digits.then(|| start.parse().ok())??;
-    cmx_core::path::check_path(mount).ok()?;
-    Some((start, mount.to_owned()))
-}
-
 pub(super) async fn songs(head: &RequestHead, who: &Who, ctx: &Arc<Ctx>) -> Vec<u8> {
-    let mut wanted = match wanted_songs(head) {
+    let mut wanted = match query::songs(head.query.as_deref()) {
         Ok(wanted) => wanted,
         Err(e) => return error(head, 400, "Bad Request", "invalid_field", e),
     };
@@ -221,7 +139,7 @@ pub(super) async fn songs(head: &RequestHead, who: &Who, ctx: &Arc<Ctx>) -> Vec<
     });
     let answer = Songs {
         songs: songs.collect(),
-        next: next.map(|(start, mount)| format!("{start}_{mount}")),
+        next: next.map(|place| query::song_cursor(&place)),
     };
     ok(head, &answer)
 }
@@ -247,23 +165,6 @@ fn not_read(head: &RequestHead, why: NotRead) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cursors() {
-        assert_eq!(parse_cursor("17_/a_b"), Some((17, "/a_b".into())));
-        for bad in [
-            "",
-            "17",
-            "_/a",
-            "x_/a",
-            "+1_/a",
-            "17_a",
-            "17_/a/../b",
-            "1234567890123456_/a",
-        ] {
-            assert_eq!(parse_cursor(bad), None, "{bad}");
-        }
-    }
 
     #[test]
     fn periods_begin_in_utc() {

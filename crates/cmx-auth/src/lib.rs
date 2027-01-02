@@ -12,6 +12,9 @@
 
 mod copy;
 mod db;
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod listen_key;
 pub mod listener;
 pub mod revoked;

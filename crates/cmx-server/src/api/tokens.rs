@@ -13,9 +13,6 @@ use super::show::date;
 use super::{Who, done, error, ok, read_json};
 use crate::conn::Ctx;
 
-/// Longest time a token can be made for: 100 years.
-pub(super) const MAX_EXPIRES_IN: u64 = 36_525 * 24 * 3600;
-
 fn shown<'a>(t: &'a Token, now: u64, token: Option<&'a str>) -> answers::Token<'a> {
     answers::Token {
         id: &t.id,
@@ -104,17 +101,10 @@ where
         Ok(None) => return no_body(head),
         Err(answer) => return answer,
     };
-    if new.expires_in.is_some_and(|s| s > MAX_EXPIRES_IN) {
-        let e = "expires_in is more than 100 years";
-        return error(head, 400, "Bad Request", "invalid_field", e);
-    }
     let now = unix_now();
-    let new = cmx_auth::NewToken {
-        name: new.name,
-        role: new.role,
-        mounts: new.mounts,
-        expires: new.expires_in.map(|s| now.saturating_add(s)),
-        priority: new.priority,
+    let new = match new.at(now) {
+        Ok(new) => new,
+        Err(e) => return error(head, 400, "Bad Request", "invalid_field", e),
     };
     let by = who.token();
     let (audit, mut record) = (Arc::clone(&ctx.audit), who.record(Event::TokenCreated, ctx));

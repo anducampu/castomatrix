@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cmx-audit.workspace = true
 cmx-auth.workspace = true
 cmx-core.workspace = true
 cmx-icy.workspace = true
