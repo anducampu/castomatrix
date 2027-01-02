@@ -1,6 +1,9 @@
 //! The files with session records, which a crash or a failing disk can damage.
 
+use std::collections::HashMap;
+
 use cmx_audit::{Page, SessionQuery, Span, scan};
+use serde_json::value::RawValue;
 
 pub fn run(data: &[u8]) {
     let with = |limit| SessionQuery {
@@ -22,7 +25,9 @@ pub fn run(data: &[u8]) {
         page.lines
     };
     for line in one("/a") {
-        let line: serde_json::Value = serde_json::from_str(&line).expect("not JSON");
-        assert_eq!(line["mount"], "/a");
+        // Not as a `Value`, which has no room for a number like 1e999.
+        let line: HashMap<String, Box<RawValue>> = serde_json::from_str(&line).expect("not JSON");
+        let mount: String = serde_json::from_str(line["mount"].get()).expect("no text");
+        assert_eq!(mount, "/a");
     }
 }

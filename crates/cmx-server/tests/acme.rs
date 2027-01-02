@@ -123,6 +123,9 @@ impl Pebble {
             .arg(dir.join("config.json"))
             .arg(format!("-dnsserver=127.0.0.1:{}", own_dns.unwrap_or(dns)))
             .env("PEBBLE_VA_NOSLEEP", "1")
+            // It refuses some requests on purpose, in percent. The library tries three times: with the usual
+            // 5% an order fails every now and then, and is only got with the next one.
+            .env("PEBBLE_WFE_NONCEREJECT", "1")
             .env("PEBBLE_AUTHZREUSE", reuse.to_string())
             .stdout(out.try_clone().unwrap())
             .stderr(out)
