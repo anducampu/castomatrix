@@ -644,7 +644,7 @@ impl<'a> Map<'a> {
                 "intro" => self.note(item, format!("{whose}: intro files are not supported (planned for v0.4)")),
                 "dump-file" => self.note(item, format!("{whose}: the stream is not recorded to a file")),
                 "on-connect" | "on-disconnect" | "event-bindings" => {
-                    self.note(item, format!("{whose}: {name} is not run (webhooks are planned for v0.3)"));
+                    self.note(item, format!("{whose}: {name} is not run; a [[webhook]] with on_air and off_air can tell your website instead"));
                 }
                 "charset" => self.note(
                     item,

@@ -50,6 +50,7 @@ mod systemd;
 pub mod tls;
 mod transport;
 mod turn;
+mod webhooks;
 mod wire;
 
 use std::future::Future;
@@ -401,6 +402,14 @@ impl Server {
         self
     }
 
+    /// Webhooks try again so many times sooner (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hurry_webhooks(self, faster: u32) -> Self {
+        self.ctx.mounts.webhooks().hurry(faster);
+        self
+    }
+
     /// Lets relays trust servers whose certificate `root` signed (for tests).
     #[doc(hidden)]
     #[must_use]
@@ -514,6 +523,8 @@ impl Server {
         let authorities = Arc::new(authorities);
         ctx.callbacks.trust(&authorities);
         ctx.callbacks.apply(&ctx.cfg(), &*env);
+        ctx.mounts.webhooks().trust(&authorities);
+        ctx.mounts.webhooks().apply(&ctx.cfg(), &*env);
         let mut pulls = pull::Pulls::new(authorities, relay_linger);
         pulls.apply(&ctx, &ctx.cfg(), &*env);
         ctx.readiness.set_ready();
@@ -630,6 +641,7 @@ impl Server {
             }
             if !mode.dry_run {
                 ctx.callbacks.apply(&ctx.cfg(), &*env);
+                ctx.mounts.webhooks().apply(&ctx.cfg(), &*env);
                 pulls.apply(&ctx, &ctx.cfg(), &*env);
             }
             if let Some(n) = notifier {
@@ -674,7 +686,10 @@ impl Server {
         while loops.join_next().await.is_some() {}
         // Last: nothing hands listeners over any more.
         shards.stop().await;
-        ctx.callbacks.settle(Duration::from_secs(5)).await;
+        tokio::join!(
+            ctx.callbacks.settle(Duration::from_secs(5)),
+            ctx.mounts.webhooks().settle(Duration::from_secs(5)),
+        );
         ctx.access.save_use().await;
         // Nobody listens any more, so this is all of it.
         statistics::save(&ctx, true).await;

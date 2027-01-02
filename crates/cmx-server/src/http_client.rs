@@ -87,7 +87,7 @@ impl Reach {
             Self::Anywhere => "no usable address",
             Self::Public => "the server redirects to an address in a private network",
             Self::Private => {
-                "http:// leads to an address on the internet, where passwords must not go unencrypted; use https://"
+                "http:// leads to an address on the internet, where nothing must go unencrypted; use https://"
             }
         }
     }
@@ -284,6 +284,8 @@ async fn read_body(
     }
 }
 
+/// For the body of an answer that doesn't matter.
+const REST: Duration = Duration::from_millis(500);
 /// Most connections kept for the next request.
 const KEEP: usize = 4;
 /// How long one is kept. Servers close them after some seconds themselves.
@@ -326,12 +328,29 @@ impl Client {
         let more = format!("{headers}Content-Length: {}\r\n", body.len());
         let request = [head("POST", &self.url, &more, true).as_bytes(), body].concat();
         if let Some(stream) = self.kept().await {
-            match self.exchange(stream, &request, most).await {
+            match self.exchange(stream, &request, most, FETCH_TIMEOUT).await {
                 Err(Failure::NoAnswer) => {}
-                answer => return answer,
+                answer => return answer.and_then(|(head, body)| Ok((head, body?))),
             }
         }
-        self.exchange(self.connect().await?, &request, most).await
+        let stream = self.connect().await?;
+        let (head, body) = self.exchange(stream, &request, most, FETCH_TIMEOUT).await?;
+        Ok((head, body?))
+    }
+
+    /// The same, if only the status of the answer counts: its body may be anything.
+    pub(crate) async fn tell(&self, headers: &str, body: &[u8]) -> Result<ResponseHead, Failure> {
+        let more = format!("{headers}Content-Length: {}\r\n", body.len());
+        let request = [head("POST", &self.url, &more, true).as_bytes(), body].concat();
+        if let Some(stream) = self.kept().await {
+            match self.exchange(stream, &request, MAX_ANSWER, REST).await {
+                Err(Failure::NoAnswer) => {}
+                answer => return answer.map(|(head, _)| head),
+            }
+        }
+        let stream = self.connect().await?;
+        let answer = self.exchange(stream, &request, MAX_ANSWER, REST).await;
+        answer.map(|(head, _)| head)
     }
 
     async fn connect(&self) -> Result<Box<dyn Connection>, Failure> {
@@ -381,17 +400,23 @@ impl Client {
         }
     }
 
+    /// The head of the answer, and its body if that could be read in time.
     async fn exchange(
         &self,
         mut stream: Box<dyn Connection>,
         request: &[u8],
         most: usize,
-    ) -> Result<(ResponseHead, BytesMut), Failure> {
+        time: Duration,
+    ) -> Result<(ResponseHead, Result<BytesMut, Failure>), Failure> {
         if !write(&mut stream, request).await {
             return Err(Failure::NoAnswer);
         }
         let (mut stream, head, got) = answer(stream).await?;
-        let (body, clean) = read_body(&mut stream, head.body, got, most).await?;
+        let body = timeout(time, read_body(&mut stream, head.body, got, most)).await;
+        let (body, clean) = match body.unwrap_or(Err(Failure::Timeout)) {
+            Ok(read) => read,
+            Err(e) => return Ok((head, Err(e))),
+        };
         let closes = head
             .header_str("connection")
             .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
@@ -403,7 +428,7 @@ impl Client {
                 idle.push(Idle { stream, since });
             }
         }
-        Ok((head, body))
+        Ok((head, Ok(body)))
     }
 }
 

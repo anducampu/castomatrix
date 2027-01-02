@@ -32,6 +32,7 @@ use crate::admission::{User, Users};
 use crate::conn::Peer;
 use crate::logins::Secret;
 use crate::turn::Holder;
+use crate::webhooks::Webhooks;
 
 /// Hard cap on ring memory: `buffer` × this many bytes per second (10 Mbit/s: above 24-bit
 /// 192 kHz stereo FLAC, about 6 Mbit/s, and raw 24/192 PCM rates), so a source with bogus
@@ -150,6 +151,8 @@ pub(crate) struct MountRuntime {
     meta_delayed: Mutex<Delayed>,
     /// Titles accepted from the API or `updinfo`, held or applied (see [`MountRuntime::explicit_updates`]).
     explicit: AtomicU64,
+    /// Who is told of titles, and of going on and off air.
+    webhooks: Arc<Webhooks>,
 }
 
 /// Who holds the mount's ring writer.
@@ -643,6 +646,7 @@ impl MountRuntime {
         env: &dyn Fn(&str) -> Option<String>,
         keys: &Arc<Keys>,
         first_seq: u64,
+        webhooks: &Arc<Webhooks>,
     ) -> Self {
         let (writer, ring) = ring::channel(ring_limits(m));
         Self {
@@ -686,6 +690,7 @@ impl MountRuntime {
             meta_rate: Mutex::new(RateState::default()),
             meta_delayed: Mutex::default(),
             explicit: AtomicU64::new(0),
+            webhooks: Arc::clone(webhooks),
         }
     }
 
@@ -1078,7 +1083,9 @@ impl MountRuntime {
 
     /// Sets what the mount is sending and tells every listener whose chain contains it.
     fn publish_live(&self, info: Option<Arc<LiveInfo>>) {
-        self.live.send_replace(info);
+        let before = self.live.send_replace(info.clone());
+        self.webhooks
+            .live(&self.path, before.as_ref(), info.as_ref());
         let dependents = self
             .dependents
             .read()
@@ -1188,6 +1195,7 @@ impl MountRuntime {
         // Under the lock: `seq` order on the watch matches the history, and a `replay` sees
         // either both or neither.
         self.meta.send_replace(Some(Arc::clone(&state)));
+        self.webhooks.title(&self.path, &state);
         self.metrics.metadata_applied(state.metadata.origin);
         state
     }
@@ -1578,6 +1586,7 @@ pub struct Mounts {
     keys: RwLock<Arc<Keys>>,
     /// The `seq` a new mount counts from.
     first_seq: fn() -> u64,
+    webhooks: Arc<Webhooks>,
 }
 
 #[derive(Debug, Default)]
@@ -1637,9 +1646,14 @@ impl Mounts {
             table: RwLock::new(Table::default()),
             keys: RwLock::new(Arc::new(keys)),
             first_seq,
+            webhooks: Arc::default(),
         };
         m.apply(cfg, env);
         m
+    }
+
+    pub(crate) fn webhooks(&self) -> &Arc<Webhooks> {
+        &self.webhooks
     }
 
     pub(crate) fn keys(&self) -> Arc<Keys> {
@@ -1683,7 +1697,13 @@ impl Mounts {
                     rt.ring.set_limits(ring_limits(m));
                     Arc::clone(rt)
                 }
-                None => Arc::new(MountRuntime::new(m, env, keys, (self.first_seq)())),
+                None => Arc::new(MountRuntime::new(
+                    m,
+                    env,
+                    keys,
+                    (self.first_seq)(),
+                    &self.webhooks,
+                )),
             };
             by_path.insert(m.path.clone(), rt);
         }

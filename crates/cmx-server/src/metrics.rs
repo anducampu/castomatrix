@@ -491,6 +491,7 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         }
     }
     callbacks(&mut out, ctx);
+    webhooks(&mut out, ctx);
     let name = "castomatrix_revocations";
     let help = "Users and signed tokens that were revoked and are remembered.";
     header(&mut out, name, "gauge", help);
@@ -613,6 +614,29 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         .map_or(0, |d| d.as_secs());
     let _ = writeln!(out, "castomatrix_start_time_seconds {start}");
     out
+}
+
+fn webhooks(out: &mut String, ctx: &Ctx) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let hooks = ctx.mounts.webhooks().all();
+    if hooks.is_empty() {
+        return;
+    }
+    let name = "castomatrix_webhook_events_total";
+    let help =
+        "Events for a webhook. lost: thrown away, as too many waited or it didn't take them.";
+    header(out, name, "counter", help);
+    for (hook, h) in &hooks {
+        for (result, n) in [("sent", &h.sent), ("lost", &h.lost)] {
+            let n = n.load(Relaxed);
+            let _ = writeln!(out, "{name}{{webhook=\"{hook}\",result=\"{result}\"}} {n}");
+        }
+    }
+    let name = "castomatrix_webhook_waiting";
+    header(out, name, "gauge", "Events that wait for a webhook.");
+    for (hook, h) in &hooks {
+        let _ = writeln!(out, "{name}{{webhook=\"{hook}\"}} {}", h.waiting());
+    }
 }
 
 /// Questions to the backends of private mounts.

@@ -17,6 +17,7 @@ pub mod secrets;
 pub mod tier;
 pub mod tls;
 pub mod units;
+pub mod webhook;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -42,6 +43,7 @@ pub use tls::{
     TlsConfig,
 };
 pub use units::{ByteSize, Duration, UnitError};
+pub use webhook::{WebhookConfig, WebhookEvent};
 
 /// Why a config file could not be loaded.
 #[derive(Debug, Error)]
@@ -148,6 +150,9 @@ pub struct Config {
     /// `[[tier]]`: what the plans of a platform open.
     #[serde(rename = "tier", skip_serializing_if = "Vec::is_empty")]
     pub tiers: Vec<TierConfig>,
+    /// `[[webhook]]`: who is told what happens.
+    #[serde(rename = "webhook", skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<WebhookConfig>,
     /// Network listeners (`[[listen]]`).
     pub listen: Vec<ListenConfig>,
     /// Mounts with every setting resolved.
@@ -883,6 +888,8 @@ struct RawConfig {
     listener_tokens: Option<ListenerTokensConfig>,
     #[serde(default, rename = "tier")]
     tiers: Vec<TierConfig>,
+    #[serde(default, rename = "webhook")]
+    webhooks: Vec<WebhookConfig>,
     #[serde(default)]
     listen: Vec<ListenConfig>,
     #[serde(default)]
@@ -926,6 +933,10 @@ pub enum Warning {
     KeysOverHttp { mount: String },
     /// The secret for a mount's backend is not in the environment: questions go without it.
     CallbackSecretUnset { mount: String, var: String },
+    /// The secret of a webhook is not in the environment: it is told nothing.
+    WebhookSecretUnset { webhook: String, var: String },
+    /// A webhook is for mounts that there aren't.
+    WebhookWithoutMount { webhook: String, mounts: String },
     /// Everybody gets in while the mount's backend doesn't answer.
     CallbackFailsOpen { mount: String },
     /// A private mount with Icecast's callback format takes every login over plain HTTP.
@@ -995,6 +1006,14 @@ impl fmt::Display for Warning {
                 "mount {mount} callback secret: the environment variable {} is not set; the backend will be asked without it",
                 shown_var(var)
             ),
+            Self::WebhookSecretUnset { webhook, var } => write!(
+                f,
+                "webhook {webhook}: the environment variable {} is not set; without the secret nothing is sent",
+                shown_var(var)
+            ),
+            Self::WebhookWithoutMount { webhook, mounts } => {
+                write!(f, "webhook {webhook}: there is no mount {mounts}")
+            }
             Self::CallbackFailsOpen { mount } => write!(
                 f,
                 "mount {mount}: callback_fail = \"allow\" lets everybody in while the backend doesn't answer"
@@ -1145,6 +1164,7 @@ impl Config {
             tls,
             listener_tokens: raw.listener_tokens,
             tiers: raw.tiers,
+            webhooks: raw.webhooks,
             listen,
             mounts,
         };
@@ -1165,6 +1185,7 @@ impl Config {
             .or_else(|| self.audit.problem())
             .or_else(|| self.statistics.problem())
             .or_else(|| self.sessions.problem())
+            .or_else(|| self.webhook_problem())
         {
             return invalid(problem);
         }

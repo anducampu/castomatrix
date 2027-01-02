@@ -196,6 +196,29 @@ fn tier_changes(old: &Config, new: &Config) -> Vec<Change> {
     names.into_iter().filter_map(change).collect()
 }
 
+/// Who is told what happens.
+fn webhook_changes(old: &Config, new: &Config) -> Vec<Change> {
+    let find = |c: &Config, name: &str| c.webhooks.iter().find(|w| w.name == name).cloned();
+    let all = old.webhooks.iter().chain(&new.webhooks);
+    let names: std::collections::BTreeSet<&str> = all.map(|w| w.name.as_str()).collect();
+    let change = |name: &str| {
+        let detail = match (find(old, name), find(new, name)) {
+            (None, _) => "added".to_owned(),
+            (Some(_), None) => "removed: what waits for it is thrown away".to_owned(),
+            (Some(o), Some(n)) if o == n => return None,
+            (Some(o), Some(n)) if o.url != n.url => format!("{} → {}", o.url, n.url),
+            _ => "changed".to_owned(),
+        };
+        Some(Change {
+            what: format!("webhook {name}"),
+            detail,
+            applied: true,
+            drops: false,
+        })
+    };
+    names.into_iter().filter_map(change).collect()
+}
+
 /// Ways to log in to a mount that stays private.
 fn auth_change(old: &super::MountConfig, new: &super::MountConfig) -> Option<Change> {
     if old.auth == new.auth || !old.is_private() || !new.is_private() {
@@ -309,6 +332,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
 
     changes.extend(token_changes(old, new));
     changes.extend(tier_changes(old, new));
+    changes.extend(webhook_changes(old, new));
 
     // Listeners by address: added, removed, or changed in place.
     let by_address = |c: &Config| -> BTreeMap<String, Value> {
