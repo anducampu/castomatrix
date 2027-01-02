@@ -85,7 +85,11 @@ async fn start(test: &str, limits: &str, mounts: &str) -> Srv {
 
 /// `server`: more for that block. `relay`: the secret `RELAY`.
 async fn start_with(test: &str, server: &str, relay: &str, limits: &str, mounts: &str) -> Srv {
-    let secrets = std::env::temp_dir().join(format!("cmx-private-{test}-{}", std::process::id()));
+    // One for each server: it goes with the server, and tests run at the same time.
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+    let n = STARTED.fetch_add(1, Ordering::Relaxed);
+    let file = format!("cmx-private-{test}-{}-{n}", std::process::id());
+    let secrets = std::env::temp_dir().join(file);
     write_secrets(&secrets, "anas-password-123", "bos-password-1234");
     let config = format!(
         r#"
