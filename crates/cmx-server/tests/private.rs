@@ -2563,3 +2563,181 @@ async fn streams_are_counted_when_many_users_end_at_once() {
         assert!(a.ends().await);
     }
 }
+
+/// Reads for that long, and then closes: how many bytes came.
+async fn hears_bytes(mut a: Answer, ms: u64) -> u64 {
+    let (mut buf, mut all) = (vec![0; 64 * 1024], 0);
+    let read = async {
+        while let Ok(n @ 1..) = a.stream.read(&mut buf).await {
+            all += n as u64;
+        }
+    };
+    let _ = timeout(Duration::from_millis(ms), read).await;
+    all
+}
+
+#[tokio::test]
+async fn each_stay_on_a_mount_has_one_record() {
+    let (platform, desk) = (Platform::new(), Desk::new("records"));
+    let on = "\n[sessions]\nenabled = true\naddresses = \"full\"\n";
+    let srv = desk.start(&platform, on).await;
+    for mount in ["/t", "/both", "/k", "/open"] {
+        srv.source(mount).await;
+    }
+    let token = platform.good();
+    let a = srv.get(1, "/t?session=by-token", &bearer(&token)).await;
+    let heard = hears_bytes(a, 400).await;
+    assert!(heard > 1000);
+    // These are no listeners.
+    srv.ask(1, "HEAD", "/t", &bearer(&token)).await;
+    srv.get(1, "/t/metadata", &bearer(&token)).await;
+    assert_eq!(srv.get(1, "/t", "").await.status(), 401);
+
+    let key = format!("/k?session=by-key--&key={}", desk.key.1);
+    let mut radio = srv.get(3, &key, "User-Agent: Radio \"X\"\r\n").await;
+    let body = format!(r#"{{"listen_key": "{}"}}"#, desk.key.0);
+    assert_eq!(end(&srv, &desk.admin, &body).await.0, 200);
+    assert!(radio.ends().await);
+
+    let ana = srv.get(4, "/both?session=by-password", ANA).await;
+    let request = format!(
+        "GET /admin/moveclients?mount=/both&destination=/open HTTP/1.1\r\nHost: localhost\r\n{ADMIN}\r\n"
+    );
+    assert_eq!(srv.send("127.0.0.1", &request).await.status(), 200);
+    for _ in 0..50 {
+        if srv.mounts.stats("/open").unwrap().listeners == 1 {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    hears_bytes(ana, 400).await;
+    // Still there when the server stops.
+    let _last = srv.get(5, "/open?session=the-last-one", "").await;
+    sleep(Duration::from_millis(1500)).await;
+    drop(srv);
+
+    let (text, lines) = records_of(&desk.dir, "server_stopped").await;
+    for secret in [
+        &*token,
+        &desk.key.1,
+        "ana",
+        "anas-password-123",
+        &desk.admin,
+    ] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    let short = |l: &serde_json::Value| {
+        let field = |k: &str| l[k].as_str().unwrap_or("-").to_owned();
+        let all = ["session", "mount", "reason", "login", "sub", "address"].map(field);
+        all.join(" ")
+    };
+    let key = lines.iter().find(|l| l["mount"] == "/k").unwrap();
+    assert_eq!(key["listen_key"], *desk.key.0);
+    assert_eq!(key["player"], "Radio \"X\"");
+    assert_eq!(
+        (&key["https"], &key["preview"]),
+        (&true.into(), &false.into())
+    );
+    let mut got: Vec<_> = lines.iter().map(short).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "by-key-- /k logged_out key u123 203.0.113.3",
+            "by-password /both moved password - 203.0.113.4",
+            "by-password /open closed password - 203.0.113.4",
+            "by-token /t closed token u123 203.0.113.1",
+            "the-last-one /open server_stopped - - 203.0.113.5",
+        ]
+    );
+    let sum = |field: &str| {
+        lines
+            .iter()
+            .map(|l| l[field].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    let of_token = lines.iter().find(|l| l["mount"] == "/t").unwrap();
+    assert!(of_token["bytes"].as_u64().unwrap() >= heard);
+
+    // The hours say the same, although nobody compares them.
+    let stats = async {
+        loop {
+            match cmx_auth::stats::Stats::open(&desk.dir) {
+                Ok(s) => break s,
+                Err(_) => sleep(Duration::from_millis(50)).await,
+            }
+        }
+    };
+    let stats = timeout(Duration::from_secs(5), stats).await.unwrap();
+    let mut all = cmx_auth::stats::Totals::default();
+    stats.hours(0, u64::MAX, |h| all.add(&h.totals)).unwrap();
+    assert_eq!((all.starts, all.bytes), (5, sum("bytes")));
+    let (ms, of_records) = (all.ms, sum("duration_ms"));
+    assert!(ms.abs_diff(of_records) <= 50, "{ms} and {of_records}");
+}
+
+/// The session records, once there is one with this text in it.
+async fn records_of(dir: &std::path::Path, last: &str) -> (String, Vec<serde_json::Value>) {
+    let read = || {
+        let files = std::fs::read_dir(dir.join("sessions"))
+            .into_iter()
+            .flatten();
+        let files = files.map(|f| f.unwrap().path());
+        let files = files.filter(|p| p.extension().is_some_and(|e| e == "jsonl"));
+        let text = files.map(|p| std::fs::read_to_string(p).unwrap());
+        text.collect::<String>()
+    };
+    for _ in 0..100 {
+        if read().contains(last) {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let text = read();
+    let lines = text.lines().map(|l| serde_json::from_str(l).unwrap());
+    let lines = lines.collect();
+    (text, lines)
+}
+
+#[tokio::test]
+async fn a_fallback_is_the_same_stay_and_after_a_preview_it_is_another() {
+    let (platform, desk) = (Platform::new(), Desk::new("records-moves"));
+    let more = "[[mount]]\npath = \"/off-air\"\nsource_password_env = \"PW\"\nfallback = \"/msg\"\n[sessions]\nenabled = true\n";
+    let mounts = format!("{}\n{more}", with_message(&platform, SHORT));
+    let server = format!("state_dir = {:?}", desk.dir);
+    let srv = start_with("records-moves", &server, "", "", &mounts).await;
+    for mount in ["/t", "/msg"] {
+        srv.source(mount).await;
+    }
+    let fallback = srv.get(1, "/off-air", "").await;
+    let preview = srv.get(1, "/t", "").await;
+    assert_eq!(denied(&preview), Some("preview"));
+    tokio::join!(hears_bytes(fallback, 7000), hears_bytes(preview, 7000));
+    sleep(Duration::from_millis(1500)).await;
+    drop(srv);
+
+    let (text, lines) = records_of(&desk.dir, "/off-air").await;
+    assert!(!text.contains("203.0.113"), "{text}");
+    let what = |l: &serde_json::Value| {
+        let (mount, reason) = (l["mount"].as_str().unwrap(), l["reason"].as_str().unwrap());
+        format!("{mount} {reason} {}", l["preview"])
+    };
+    let mut got: Vec<_> = lines.iter().map(what).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "/msg closed false",
+            "/off-air closed false",
+            "/t moved true"
+        ]
+    );
+    let of = |mount: &str| lines.iter().find(|l| l["mount"] == mount).unwrap();
+    assert_eq!(of("/t")["session"], of("/msg")["session"]);
+    assert_ne!(of("/t")["id"], of("/msg")["id"]);
+    assert!(of("/t")["address_hash"].is_string());
+    assert_eq!(of("/t")["address_hash"], of("/off-air")["address_hash"]);
+    for mount in ["/t", "/msg"] {
+        assert!(of(mount)["bytes"].as_u64() > Some(1000), "{mount}");
+    }
+}

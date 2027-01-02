@@ -6,6 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::record::Record;
@@ -14,6 +15,18 @@ use crate::time::Day;
 /// Largest part of a day; the next line starts a new one. Reading takes a whole part into memory.
 const MAX_PART: u64 = 8 * 1024 * 1024;
 const SUFFIX: &str = ".jsonl";
+
+/// What is written: one line each.
+pub trait Entry: Serialize {
+    /// When, in milliseconds since 1970. It is in the file of that day.
+    fn at(&self) -> u64;
+}
+
+impl Entry for Record {
+    fn at(&self) -> u64 {
+        self.at
+    }
+}
 
 /// One file: a day, or a part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,17 +167,17 @@ impl Files {
     }
 
     /// Adds records, each to the file of its day. They are on the disk when this returns.
-    pub fn write(&mut self, records: &[Record]) -> Result<(), Failed> {
+    pub fn write<E: Entry>(&mut self, records: &[E]) -> Result<(), Failed> {
         let mut written = 0;
-        for same in records.chunk_by(|a, b| Day::of(a.at) == Day::of(b.at)) {
-            self.write_day(Day::of(same[0].at), same)
+        for same in records.chunk_by(|a, b| Day::of(a.at()) == Day::of(b.at())) {
+            self.write_day(Day::of(same[0].at()), same)
                 .map_err(|error| Failed { written, error })?;
             written += same.len();
         }
         Ok(())
     }
 
-    fn write_day(&mut self, day: Day, records: &[Record]) -> io::Result<()> {
+    fn write_day<E: Entry>(&mut self, day: Day, records: &[E]) -> io::Result<()> {
         let mut lines = Vec::new();
         for r in records {
             serde_json::to_writer(&mut lines, r)?;

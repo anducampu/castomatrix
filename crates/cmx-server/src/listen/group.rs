@@ -76,7 +76,7 @@ pub(crate) trait Member: Send {
     fn turn(&mut self, pass: &mut Pass) -> Turn;
     /// Gives it a task of its own.
     fn leave(self: Box<Self>, relays: &Arc<Relays>);
-    fn log_end(&self, end: End);
+    fn log_end(&mut self, end: End);
 }
 
 /// The members of a group that its task has not taken in yet.
@@ -243,7 +243,11 @@ where
 {
     fn turn(&mut self, pass: &mut Pass) -> Turn {
         let l = &mut self.listener;
-        if *pass.any_call.get_or_insert_with(|| l.session.any_call()) && l.session.is_called() {
+        if *pass
+            .any_call
+            .get_or_insert_with(|| l.stay.session.any_call())
+            && l.stay.session.is_called()
+        {
             // Its own task closes or moves it as it should be.
             return Turn::Leave;
         }
@@ -289,7 +293,7 @@ where
         };
         l.cursor += needs.len() as u64;
         let (sent, result) = l.stream.send_now(to_write);
-        l.sent += sent as u64;
+        l.stay.sent += sent as u64;
         pass.egress.add(&l.mount, sent as u64);
         match result {
             Ok(true) => Turn::Stay,
@@ -305,8 +309,8 @@ where
         tokio::spawn(play(self, Arc::clone(relays)));
     }
 
-    fn log_end(&self, end: End) {
-        log_end(&self.listener, end);
+    fn log_end(&mut self, end: End) {
+        log_end(&mut self.listener, end);
     }
 }
 
@@ -800,7 +804,7 @@ mod tests {
                 panic!("this listener's bug (expected in this test)");
             }
             fn leave(self: Box<Self>, _: &Arc<Relays>) {}
-            fn log_end(&self, _: End) {}
+            fn log_end(&mut self, _: End) {}
         }
         impl Drop for Bad {
             fn drop(&mut self) {

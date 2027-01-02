@@ -136,6 +136,9 @@ pub struct Config {
     /// `[statistics]`: how long people listened.
     #[serde(skip_serializing_if = "StatisticsConfig::is_default")]
     pub statistics: StatisticsConfig,
+    /// `[sessions]`: a record for each listener who left.
+    #[serde(skip_serializing_if = "SessionsConfig::is_default")]
+    pub sessions: SessionsConfig,
     /// `[tls]`: certificates, for the listeners with `tls`.
     #[serde(skip_serializing_if = "TlsConfig::is_default")]
     pub tls: TlsConfig,
@@ -308,6 +311,58 @@ impl StatisticsConfig {
         let days = self.hours_keep_days;
         (!(1..=3650).contains(&days))
             .then(|| format!("statistics.hours_keep_days must be 1 to 3650, not {days}"))
+    }
+}
+
+/// `[sessions]`: who listened to what and for how long, a line for each, in files of their own under
+/// `server.state_dir` (docs/SPEC.md "Accounting"). Personal data, so only if the station wants it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SessionsConfig {
+    pub enabled: bool,
+    /// Older days are deleted.
+    pub keep_days: u32,
+    /// Of all files together. The oldest go first.
+    pub max_size: ByteSize,
+    /// How much of a listener's address is kept.
+    pub addresses: ListenerAddresses,
+}
+
+/// How much of a listener's address goes into a session record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListenerAddresses {
+    /// A hash that is the same for one address on one day, and that nobody can turn back.
+    Hashed,
+    Full,
+    /// Its network, as in [`Addresses::Short`].
+    Short,
+    Off,
+}
+
+impl Default for SessionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            keep_days: 30,
+            max_size: ByteSize::from_bytes(1_000_000_000),
+            addresses: ListenerAddresses::Hashed,
+        }
+    }
+}
+
+impl SessionsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn problem(&self) -> Option<String> {
+        let days = self.keep_days;
+        if !(1..=3650).contains(&days) {
+            return Some(format!("sessions.keep_days must be 1 to 3650, not {days}"));
+        }
+        (!(1_000_000..=1 << 40).contains(&self.max_size.as_bytes()))
+            .then(|| "sessions.max_size must be 1MB to 1024GiB".to_owned())
     }
 }
 
@@ -815,6 +870,8 @@ struct RawConfig {
     #[serde(default)]
     statistics: StatisticsConfig,
     #[serde(default)]
+    sessions: SessionsConfig,
+    #[serde(default)]
     tls: TlsConfig,
     listener_tokens: Option<ListenerTokensConfig>,
     #[serde(default, rename = "tier")]
@@ -1077,6 +1134,7 @@ impl Config {
             api: raw.api,
             audit: raw.audit,
             statistics: raw.statistics,
+            sessions: raw.sessions,
             tls,
             listener_tokens: raw.listener_tokens,
             tiers: raw.tiers,
@@ -1099,6 +1157,7 @@ impl Config {
             .problem()
             .or_else(|| self.audit.problem())
             .or_else(|| self.statistics.problem())
+            .or_else(|| self.sessions.problem())
         {
             return invalid(problem);
         }
@@ -2716,6 +2775,26 @@ mod tests {
         };
         assert_eq!((days("1").unwrap(), days("3650").unwrap()), (1, 3650));
         assert!(days("0").is_err() && days("3651").is_err());
+        let sessions = |more: &str| {
+            let text = format!("[[listen]]\naddress = \"127.0.0.1:0\"\n[sessions]\n{more}");
+            Config::parse(&text).map(|c| c.sessions)
+        };
+        let c = sessions("").unwrap();
+        assert!(!c.enabled, "only if the station wants it");
+        assert_eq!(c.addresses, ListenerAddresses::Hashed);
+        assert!(
+            sessions("enabled = true\naddresses = \"off\"")
+                .unwrap()
+                .enabled
+        );
+        for bad in [
+            "keep_days = 0",
+            "max_size = \"1KB\"",
+            "addresses = \"all\"",
+            "on = true",
+        ] {
+            assert!(sessions(bad).is_err(), "{bad}");
+        }
         let c = parse("enabled = false\nkeep_days = 7\nmax_size = \"5MB\"\naddresses = \"short\"");
         let c = c.unwrap();
         let expected = AuditConfig {

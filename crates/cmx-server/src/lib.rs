@@ -31,6 +31,7 @@ mod page;
 mod preview;
 mod proxy;
 mod pull;
+mod records;
 mod relays;
 mod reload;
 mod response;
@@ -247,6 +248,9 @@ impl Server {
             let dir = state.as_deref().unwrap_or(Path::new(access::STATE_DIR));
             self.ctx.audit.open(dir, state.is_some());
             self.ctx.statistics.open(dir, state.is_some());
+            let records = self.ctx.sessions.records();
+            records.set_config(cfg.sessions);
+            records.open(dir, cfg.limits.max_listeners);
         }
         self.ctx.access.warn_about_keys(&cfg);
         if defaults || socket.is_some() {
@@ -646,6 +650,7 @@ impl Server {
         }
         tracing::info!("shutting down");
         ctx.audit.stopping();
+        ctx.sessions.records().stopping();
         if let Some(n) = &notifier {
             n.notify("STOPPING=1");
         }
@@ -671,6 +676,7 @@ impl Server {
         ctx.access.save_use().await;
         // Nobody listens any more, so this is all of it.
         statistics::save(&ctx).await;
+        ctx.sessions.records().close().await;
         ctx.audit.record(by_server(Event::ServerStopped));
         ctx.audit.close().await;
     }
@@ -1071,6 +1077,7 @@ fn apply_settings(
     ctx.listener_logins.set_limits(&cfg.limits);
     ctx.push_per_ip.set_max(cfg.limits.max_push_per_ip);
     ctx.sessions.set_max(cfg.limits.max_listeners);
+    ctx.sessions.records().set_config(cfg.sessions);
     *ctx.admin_password
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =

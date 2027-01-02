@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use cmx_audit::{Change, Event, Kind, Record, TokenRef, Who};
+use cmx_audit::{Change, Event, Kind, Login, Record, Session, SessionLine, TokenRef, Who};
 use serde_json::Value;
 
 #[test]
@@ -79,4 +79,79 @@ fn a_record_with_everything_fits_the_schema() {
             .collect::<BTreeSet<_>>()
     };
     assert_eq!(fields(&line), fields(&schema["properties"]));
+}
+
+#[test]
+fn a_session_record_fits_its_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../docs/schema/session-v1.json")).unwrap();
+    let mut schemas = boon::Schemas::new();
+    let mut compiler = boon::Compiler::new();
+    compiler.enable_format_assertions();
+    compiler
+        .add_resource("session.json", schema.clone())
+        .unwrap();
+    let compiled = compiler.compile("session.json", &mut schemas).unwrap();
+
+    let some = |text: &str| Some(text.to_owned());
+    let all = Session {
+        at: 1_799_092_682_120,
+        id: "0123456789abcdef0123456789abcdef".into(),
+        session: "session-1".into(),
+        mount: "/live".into(),
+        duration_ms: 1,
+        bytes: 1,
+        sub: some("u1"),
+        login: Some(Login::Backend),
+        listen_key: some("3VX8R1TC"),
+        player: some("VLC/3.0.20"),
+        address: some("203.0.113.7"),
+        address_hash: some("0123456789abcdef"),
+        https: true,
+        preview: false,
+        reason: "closed",
+    };
+    let least = Session {
+        sub: None,
+        login: None,
+        listen_key: None,
+        player: None,
+        address: None,
+        address_hash: None,
+        ..all.clone()
+    };
+    let lines = [
+        SessionLine::Ended(Box::new(all)),
+        SessionLine::Ended(Box::new(least)),
+        SessionLine::Counted {
+            at: 1_799_092_682_120,
+            since: 0,
+            mount: "/live".into(),
+            address: None,
+            address_hash: some("0123456789abcdef"),
+            count: 1,
+        },
+        SessionLine::Lost { at: 0, count: 1 },
+    ];
+    let mut fields = BTreeSet::new();
+    let mut events = BTreeSet::new();
+    for line in &lines {
+        let line = serde_json::to_value(line).unwrap();
+        if let Err(e) = schemas.validate(&line, compiled) {
+            panic!("{line}: {e}");
+        }
+        fields.extend(line.as_object().unwrap().keys().cloned());
+        events.insert(line["event"].clone().to_string());
+    }
+    let known: BTreeSet<_> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(fields, known);
+    let named = schema["properties"]["event"]["examples"]
+        .as_array()
+        .unwrap();
+    assert_eq!(events, named.iter().map(ToString::to_string).collect());
 }

@@ -26,6 +26,7 @@ use crate::conn::{Ctx, Listener, Peer};
 use crate::denied::{Instead, Why};
 use crate::metrics::Lane;
 use crate::mounts::{Announced, ListenerSlot, LiveInfo, MountRuntime};
+use crate::records::Stay;
 use crate::relays::{Relay, Relays};
 use crate::response::{self, IcyHeaders};
 use crate::sessions::{Joined, Over, SessionGuard};
@@ -70,6 +71,25 @@ pub(crate) enum End {
 }
 
 impl End {
+    /// For programs.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::SourceGone => "source_gone",
+            Self::SourceChanged => "source_changed",
+            Self::FallbackFormat => "fallback_format",
+            Self::TooSlow => "too_slow",
+            Self::ClientClosed => "closed",
+            Self::WriteStalled => "stalled",
+            Self::WriteError => "write_error",
+            Self::MountRemoved => "mount_removed",
+            Self::Disconnected => "disconnected",
+            Self::LoggedOut => "logged_out",
+            Self::TimeUp => "time_up",
+            Self::Replaced => "replaced",
+            Self::PreviewOver => "preview_over",
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::SourceGone => "source disconnected and no fallback is live",
@@ -95,7 +115,6 @@ impl End {
 /// [`play`], on a shard.
 pub(crate) struct Playing<S> {
     pub(crate) stream: S,
-    pub(crate) peer: Peer,
     ctx: Arc<Ctx>,
     /// The mount it asked for.
     mount: Arc<MountRuntime>,
@@ -107,7 +126,6 @@ pub(crate) struct Playing<S> {
     /// The next chunk of `playing_mount` it needs.
     cursor: u64,
     icy: Option<IcyCursor>,
-    sent: u64,
     fallback_override: bool,
     max_lag_skips: u32,
     /// Slow-client skips within `LAG_WINDOW` of each other; a calm spell starts the count again.
@@ -120,10 +138,8 @@ pub(crate) struct Playing<S> {
     /// before anything else. Nearly always empty.
     unwritten: Vec<Bytes>,
     slot: ListenerSlot,
-    /// Its place in the list of listeners, through which it can be told to leave.
-    session: SessionGuard,
-    /// Who it is, on a private mount.
-    user: Option<Arc<User>>,
+    /// Who it is, and what will be known about its stay.
+    pub(crate) stay: Stay,
 }
 
 impl<S> Playing<S> {
@@ -134,7 +150,6 @@ impl<S> Playing<S> {
     ) -> Result<Playing<T>, E> {
         Ok(Playing {
             stream: f(self.stream)?,
-            peer: self.peer,
             ctx: self.ctx,
             mount: self.mount,
             playing_mount: self.playing_mount,
@@ -142,7 +157,6 @@ impl<S> Playing<S> {
             chain_changed: self.chain_changed,
             cursor: self.cursor,
             icy: self.icy,
-            sent: self.sent,
             fallback_override: self.fallback_override,
             max_lag_skips: self.max_lag_skips,
             skips: self.skips,
@@ -150,8 +164,7 @@ impl<S> Playing<S> {
             next_sample: self.next_sample,
             unwritten: self.unwritten,
             slot: self.slot,
-            session: self.session,
-            user: self.user,
+            stay: self.stay,
         })
     }
 }
@@ -427,6 +440,15 @@ where
         let replaced = &mount.metrics().streams_replaced;
         replaced.fetch_add(nudge.len() as u64, Ordering::Relaxed);
     }
+    // From here on there will be a record of it. Until it plays, it can only go away.
+    let mut stay = Stay {
+        session: guard,
+        sent: 0,
+        preview: user.as_ref().is_some_and(|u| u.preview().is_some()),
+        user,
+        peer,
+        end: Some(End::ClientClosed),
+    };
     for path in nudge {
         ctx.mounts.nudge_chain(&path);
     }
@@ -434,19 +456,21 @@ where
         instead.played();
     }
     drop((head, start, cfg, config, hsts, session));
-    if write_all(&mut stream, head_bytes.as_bytes(), &guard)
+    if write_all(&mut stream, head_bytes.as_bytes(), &stay.session)
         .await
         .is_err()
     {
         return Err(None);
     }
     drop(head_bytes);
-    let mut sent: u64 = 0;
     if let Some(h) = &info.header {
-        if write_all(&mut stream, &h.bytes, &guard).await.is_err() {
+        if write_all(&mut stream, &h.bytes, &stay.session)
+            .await
+            .is_err()
+        {
             return Err(None);
         }
-        sent += h.bytes.len() as u64;
+        stay.sent += h.bytes.len() as u64;
         mount
             .metrics()
             .add_egress(Lane::CONTROL, h.bytes.len() as u64);
@@ -465,25 +489,27 @@ where
         }
         let mut wire = Vec::new();
         let to_write = on_the_wire(&mut out, &mut wire, icy.as_mut(), &playing_mount);
-        let before = sent;
-        let written = write_all_vectored(&mut stream, to_write, &guard, &mut sent).await;
-        mount.metrics().add_egress(Lane::CONTROL, sent - before);
+        let before = stay.sent;
+        let written =
+            write_all_vectored(&mut stream, to_write, &stay.session, &mut stay.sent).await;
+        mount
+            .metrics()
+            .add_egress(Lane::CONTROL, stay.sent - before);
         if written.is_err() {
             return Err(None);
         }
     }
-    let name = user.as_ref().and_then(|u| u.name());
+    let name = stay.user.as_ref().and_then(|u| u.name());
     tracing::debug!(mount = %path, playing = %playing_mount.path, %peer, user = name, "listener connected");
+    stay.end = None;
     Ok(Playing {
         stream,
-        peer,
         ctx,
         playing_mount,
         playing: info,
         chain_changed,
         cursor,
         icy,
-        sent,
         fallback_override,
         max_lag_skips,
         skips: 0,
@@ -491,9 +517,8 @@ where
         next_sample: Instant::now() + SAMPLE_EVERY,
         unwritten: Vec::new(),
         slot,
-        session: guard,
+        stay,
         mount,
-        user,
     })
 }
 
@@ -518,10 +543,11 @@ impl From<End> for Done {
     }
 }
 
-fn log_end<S>(l: &Playing<S>, end: End) {
-    let user = l.user.as_ref().and_then(|u| u.name());
-    tracing::debug!(mount = %l.mount.path, peer = %l.peer, user, reason = end.as_str(),
-        bytes = l.sent, "listener disconnected");
+fn log_end<S>(l: &mut Playing<S>, end: End) {
+    l.stay.end = Some(end);
+    let user = l.stay.user.as_ref().and_then(|u| u.name());
+    tracing::debug!(mount = %l.mount.path, peer = %l.stay.peer, user, reason = end.as_str(),
+        bytes = l.stay.sent, "listener disconnected");
 }
 
 /// Serves a listener that [`begin`] started, or that left its group, until it is in step with
@@ -562,7 +588,7 @@ async fn close<S: Wire>(l: &mut Playing<S>, end: End) {
 
 /// Why a listener that was told to leave has to.
 fn told<S>(l: &Playing<S>) -> End {
-    match l.session.over() {
+    match l.stay.session.over() {
         Some(Over::Time) => End::TimeUp,
         Some(Over::Replaced) => End::Replaced,
         Some(Over::Preview) => End::PreviewOver,
@@ -574,9 +600,9 @@ fn told<S>(l: &Playing<S>) -> End {
 /// change that shut it out can't be taken note of and forgotten.
 fn may_stay<S: Wire>(l: &mut Playing<S>) -> bool {
     l.chain_changed.borrow_and_update();
-    match l.mount.admits(l.user.as_ref()) {
+    match l.mount.admits(l.stay.user.as_ref()) {
         Some(user) => {
-            l.user = user;
+            l.stay.user = user;
             true
         }
         None => false,
@@ -593,10 +619,10 @@ where
     // What the group could not send. In a group nothing may be waiting.
     if !l.unwritten.is_empty() || l.stream.has_unsent() {
         let mut rest = std::mem::take(&mut l.unwritten);
-        let before = l.sent;
+        let before = l.stay.sent;
         // Boxed: rare, and in place it would make every listener's future bigger.
         let written = Box::pin(async {
-            write_all_vectored(&mut l.stream, &mut rest, &l.session, &mut l.sent).await
+            write_all_vectored(&mut l.stream, &mut rest, &l.stay.session, &mut l.stay.sent).await
         })
         .await;
         drop(rest);
@@ -606,14 +632,14 @@ where
     }
 
     loop {
-        if l.session.is_cut() {
+        if l.stay.session.is_cut() {
             return told(l).into();
         }
         // Up to date, nothing to look into, and the mount is there: nothing left to do alone.
         if reader.lag() == 0
             && reader.is_open()
             && matches!(l.chain_changed.has_changed(), Ok(false))
-            && !l.session.is_called()
+            && !l.stay.session.is_called()
         {
             l.cursor = reader.cursor();
             return Done::InStep(relay);
@@ -631,7 +657,8 @@ where
         // a registration under a lock every listener shares, on every chunk (`BENCHMARKS.md`
         // 2026-11-23).
         let next = reader.next_with(|reader, open| {
-            if open && (l.chain_changed.has_changed().unwrap_or(true) || l.session.is_called()) {
+            if open && (l.chain_changed.has_changed().unwrap_or(true) || l.stay.session.is_called())
+            {
                 return Some((Batch::Interrupted, Vec::new()));
             }
             if open && reader.lag() == 0 {
@@ -648,7 +675,7 @@ where
         let (batch, mut out) = next.await.unwrap_or((Batch::Closed, Vec::new()));
         match batch {
             Batch::Interrupted => {
-                if l.session.is_cut() {
+                if l.stay.session.is_cut() {
                     return told(l).into();
                 }
                 if l.chain_changed.has_changed().is_err() {
@@ -671,7 +698,7 @@ where
                     && l.playing_mount.live_info().is_none()
                     && pick(&chain, None, true).is_some()
                 {
-                    let before = l.sent;
+                    let before = l.stay.sent;
                     let end = relay.ring.stats().head;
                     // Boxed: rare, and in place it would make every listener's future bigger.
                     let written = Box::pin(send_tail(
@@ -679,8 +706,8 @@ where
                         &mut reader,
                         end,
                         l.icy.as_mut(),
-                        &l.session,
-                        &mut l.sent,
+                        &l.stay.session,
+                        &mut l.stay.sent,
                     ))
                     .await;
                     if let Err(end) = after_write(l, before, written, relays) {
@@ -713,7 +740,7 @@ where
                 }
                 let Some((next_at, next)) = pick(&chain, at, l.fallback_override) else {
                     // The source's last audio is in the ring already: send it first.
-                    let before = l.sent;
+                    let before = l.stay.sent;
                     // Boxed: rare, and in place it would make every listener's future bigger.
                     let _ = Box::pin(timeout(
                         TAIL_WAIT,
@@ -722,12 +749,14 @@ where
                             &mut reader,
                             u64::MAX,
                             l.icy.as_mut(),
-                            &l.session,
-                            &mut l.sent,
+                            &l.stay.session,
+                            &mut l.stay.sent,
                         ),
                     ))
                     .await;
-                    l.mount.metrics().add_egress(relays.lane, l.sent - before);
+                    l.mount
+                        .metrics()
+                        .add_egress(relays.lane, l.stay.sent - before);
                     return End::SourceGone.into();
                 };
                 if Some(next_at) == at {
@@ -740,14 +769,14 @@ where
                 }
                 if !can_continue(&l.playing, &next) {
                     tracing::info!(mount = %l.mount.path, from = %l.playing_mount.path,
-                        to = %chain[next_at].path, peer = %l.peer,
+                        to = %chain[next_at].path, peer = %l.stay.peer,
                         "fallback sends another format; closing the listener so it reconnects");
                     return End::FallbackFormat.into();
                 }
                 // Switch at the new mount's live edge: the player still has buffered audio,
                 // and replaying older audio would only add delay. A stream header goes first.
                 tracing::debug!(mount = %l.mount.path, from = %l.playing_mount.path,
-                    to = %chain[next_at].path, peer = %l.peer, "listener moved");
+                    to = %chain[next_at].path, peer = %l.stay.peer, "listener moved");
                 let closing = closing(&relay, reader.cursor(), &l.playing);
                 if let Some(h) = &l.playing.header {
                     l.playing_mount.left_chain(h.audio_start);
@@ -760,10 +789,16 @@ where
                 let header = l.playing.header.as_ref().map(|h| h.bytes.clone());
                 let mut first: Vec<Bytes> = closing.into_iter().chain(header).collect();
                 if !first.is_empty() {
-                    let before = l.sent;
+                    let before = l.stay.sent;
                     // Boxed: rare, and in place it would make every listener's future bigger.
                     let written = Box::pin(async {
-                        write_all_vectored(&mut l.stream, &mut first, &l.session, &mut l.sent).await
+                        write_all_vectored(
+                            &mut l.stream,
+                            &mut first,
+                            &l.stay.session,
+                            &mut l.stay.sent,
+                        )
+                        .await
                     })
                     .await;
                     if let Err(end) = after_write(l, before, written, relays) {
@@ -789,9 +824,10 @@ where
                     Vec::new()
                 };
                 let to_write = on_the_wire(&mut out, &mut wire, l.icy.as_mut(), &l.playing_mount);
-                let before = l.sent;
+                let before = l.stay.sent;
                 let written =
-                    write_all_vectored(&mut l.stream, to_write, &l.session, &mut l.sent).await;
+                    write_all_vectored(&mut l.stream, to_write, &l.stay.session, &mut l.stay.sent)
+                        .await;
                 relays.put_buffer(out);
                 relays.put_buffer(wire);
                 if let Err(end) = after_write(l, before, written, relays) {
@@ -803,7 +839,7 @@ where
                 l.skips = skip_count(l.skips, l.last_skip, now);
                 l.last_skip = now;
                 l.mount.metrics().add_skip(relays.lane);
-                tracing::debug!(mount = %l.mount.path, peer = %l.peer, skipped, skips = l.skips, "slow listener skipped forward");
+                tracing::debug!(mount = %l.mount.path, peer = %l.stay.peer, skipped, skips = l.skips, "slow listener skipped forward");
                 if l.skips > l.max_lag_skips {
                     return End::TooSlow.into();
                 }
@@ -814,13 +850,13 @@ where
                     && before < h.audio_start
                     && resume_at >= h.audio_start
                 {
-                    if write_all(&mut l.stream, &h.bytes, &l.session)
+                    if write_all(&mut l.stream, &h.bytes, &l.stay.session)
                         .await
                         .is_err()
                     {
                         return End::WriteStalled.into();
                     }
-                    l.sent += h.bytes.len() as u64;
+                    l.stay.sent += h.bytes.len() as u64;
                     l.mount
                         .metrics()
                         .add_egress(relays.lane, h.bytes.len() as u64);
@@ -840,7 +876,9 @@ fn after_write<S>(
     written: io::Result<()>,
     relays: &Relays,
 ) -> Result<(), End> {
-    l.mount.metrics().add_egress(relays.lane, l.sent - before);
+    l.mount
+        .metrics()
+        .add_egress(relays.lane, l.stay.sent - before);
     written.map_err(|e| match write_error(&e) {
         End::Disconnected => told(l),
         end => end,
@@ -881,11 +919,11 @@ fn on_the_wire<'a>(
 /// when it takes a place.
 fn can_go<S>(l: &Playing<S>, to: &MountRuntime, https: bool) -> bool {
     let config = to.config();
-    let preview = l.user.as_ref().is_some_and(|u| u.preview().is_some());
-    crate::transport::admits(&config.settings, l.peer.address())
+    let preview = l.stay.user.as_ref().is_some_and(|u| u.preview().is_some());
+    crate::transport::admits(&config.settings, l.stay.peer.address())
         && crate::transport::carries(&config, https)
         && !(preview && config.is_private())
-        && to.admits(l.user.as_ref()).is_some()
+        && to.admits(l.stay.user.as_ref()).is_some()
         && pick(&l.ctx.mounts.chain(&to.path), None, true)
             .is_some_and(|(_, next)| can_continue(&l.playing, &next))
 }
@@ -894,44 +932,48 @@ fn can_go<S>(l: &Playing<S>, to: &MountRuntime, https: bool) -> bool {
 /// this connection can go on with, has room, and is for this client. Else it stays where it is. After a
 /// preview it goes to the `on_denied` mount like that, or has to leave.
 fn relocate<S>(l: &mut Playing<S>) -> Result<bool, End> {
-    if l.session.preview_is_over() && l.user.is_some() {
+    if l.stay.session.preview_is_over() && l.stay.user.is_some() {
         return after_preview(l).map(|()| true);
     }
-    if l.session.preview_is_over() {
+    if l.stay.session.preview_is_over() {
         // A reload has made the mount public, and it is a listener like any other.
-        l.session.after_preview(None);
+        l.stay.session.after_preview(None);
     }
-    let Some((to, https)) = l.session.destination() else {
+    let Some((to, https)) = l.stay.session.destination() else {
         return Ok(false);
     };
     let to = l.ctx.mounts.get(&to);
     let Some(to) = to.filter(|to| can_go(l, to, https) && l.slot.go_to(to)) else {
-        l.session.stays();
+        l.stay.session.stays();
         return Ok(false);
     };
-    if !l.session.goes_to(&to.path) {
+    let was = l.stay.record("moved");
+    if !l.stay.session.goes_to(&to.path) {
         l.slot.go_back(&l.mount);
         return Ok(false);
     }
-    tracing::debug!(from = %l.mount.path, to = %to.path, peer = %l.peer, "listener moved by an operator");
+    tracing::debug!(from = %l.mount.path, to = %to.path, peer = %l.stay.peer, "listener moved by an operator");
+    l.stay.moved(was);
     settle(l, to);
     Ok(true)
 }
 
 fn after_preview<S>(l: &mut Playing<S>) -> Result<(), End> {
-    let https = l.session.https();
+    let https = l.stay.session.https();
     let config = l.mount.config();
     let to = config.denied_mount().and_then(|to| l.ctx.mounts.get(to));
     let to = to
         .filter(|to| can_go(l, to, https) && l.slot.go_to(to))
         .ok_or(End::PreviewOver)?;
-    if !l.session.after_preview(Some(&to.path)) {
+    let was = l.stay.record("moved");
+    if !l.stay.session.after_preview(Some(&to.path)) {
         l.slot.go_back(&l.mount);
         return Err(told(l));
     }
     let played = &l.mount.metrics().denied_played[Why::Login as usize];
     played.fetch_add(1, Ordering::Relaxed);
-    tracing::debug!(from = %l.mount.path, to = %to.path, peer = %l.peer, "preview over, listener moved");
+    tracing::debug!(from = %l.mount.path, to = %to.path, peer = %l.stay.peer, "preview over, listener moved");
+    l.stay.moved(was);
     settle(l, to);
     Ok(())
 }
@@ -944,8 +986,8 @@ fn settle<S>(l: &mut Playing<S>, to: Arc<MountRuntime>) {
     l.chain_changed = to.chain_changed();
     // Once more: a reload may have come between looking and subscribing.
     l.chain_changed.mark_changed();
-    if let Some(user) = to.admits(l.user.as_ref()) {
-        l.user = user;
+    if let Some(user) = to.admits(l.stay.user.as_ref()) {
+        l.stay.user = user;
     }
     l.mount = to;
 }

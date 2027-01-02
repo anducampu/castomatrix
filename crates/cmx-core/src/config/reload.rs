@@ -274,7 +274,7 @@ pub fn plan(old: &Config, new: &Config) -> Result<Plan, ConfigError> {
     let (a, b) = (table(old)?, table(new)?);
     let mut changes = Vec::new();
 
-    for section in ["server", "limits", "api", "audit", "statistics"] {
+    for section in ["server", "limits", "api", "audit", "statistics", "sessions"] {
         let mut d = Vec::new();
         diff_values(section, a.get(section), b.get(section), &mut d);
         for (what, o, n) in d {

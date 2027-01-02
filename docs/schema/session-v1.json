@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/anducampu/castomatrix/blob/main/docs/schema/session-v1.json",
+  "title": "Castomatrix session record, format v1",
+  "description": "One line about listeners who left: a file per day in <state_dir>/sessions. Fields without a value are left out. New fields, events and reasons may be added within v1, so ignore those you don't know.",
+  "type": "object",
+  "required": ["v", "at", "event"],
+  "properties": {
+    "v": { "const": 1, "description": "Format version." },
+    "at": {
+      "$ref": "#/$defs/time",
+      "description": "When it ended. Of records that were only counted: the last one."
+    },
+    "event": {
+      "type": "string",
+      "description": "session_ended: a listener left a mount. sessions_counted: one address had more than 60 on one mount in a minute, and these got no record of their own. records_lost: so many could not be written.",
+      "examples": ["session_ended", "sessions_counted", "records_lost"]
+    },
+    "id": { "type": "string", "description": "Of this record. No other record has it, on any server." },
+    "session": {
+      "type": "string",
+      "description": "The listener's session ID (Castomatrix-Session). A player can choose it and use it again."
+    },
+    "mount": { "type": "string", "description": "The mount that was asked for, also if a fallback was heard." },
+    "start": { "$ref": "#/$defs/time", "description": "When it began on this mount." },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "bytes": { "type": "integer", "minimum": 0, "description": "Sound that was sent, with its titles." },
+    "sub": { "type": "string", "description": "The platform's ID of the user: of their token, their listen key, or as the backend said." },
+    "login": {
+      "type": "string",
+      "description": "How they logged in, on a private mount. password: with a name from the config, which is not in the record.",
+      "examples": ["token", "key", "backend", "password"]
+    },
+    "listen_key": { "type": "string", "description": "The public ID of the listen key." },
+    "player": { "type": "string", "maxLength": 128, "description": "What the player calls itself (User-Agent)." },
+    "address": { "type": "string", "description": "The client's address, or its network, as [sessions] addresses says." },
+    "address_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "Instead of the address: the same for one address (IPv6: a /64) on one day (UTC). It can't be turned back."
+    },
+    "https": { "type": "boolean" },
+    "preview": { "type": "boolean", "description": "It was a preview of a private mount." },
+    "reason": {
+      "type": "string",
+      "description": "Why it ended.",
+      "examples": [
+        "closed", "source_gone", "source_changed", "fallback_format", "too_slow", "stalled", "write_error", "mount_removed",
+        "disconnected", "logged_out", "time_up", "replaced", "preview_over", "moved", "server_stopped", "failed"
+      ]
+    },
+    "since": { "$ref": "#/$defs/time", "description": "Of sessions_counted: the first one." },
+    "count": { "type": "integer", "minimum": 1 }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    }
+  }
+}

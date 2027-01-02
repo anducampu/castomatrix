@@ -24,6 +24,7 @@ use cmx_auth::stats::Totals;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::accounts::{Account, Now};
+use crate::records::Records;
 use crate::streams::{Counted, Full, Streams};
 
 /// How long a session stays known after its listener disconnects.
@@ -541,6 +542,8 @@ pub(crate) struct Sessions {
     numbers: std::hash::RandomState,
     /// Long lists are put together one at a time: listeners that come and go wait for that.
     listing: Arc<Semaphore>,
+    /// What is written down about those who leave.
+    pub(crate) records: Records,
 }
 
 /// On cache lines of its own.
@@ -577,6 +580,7 @@ impl Sessions {
             began,
             numbers: std::hash::RandomState::new(),
             listing: Arc::new(Semaphore::new(1)),
+            records: Records::default(),
         })
     }
 
@@ -956,7 +960,39 @@ impl Sessions {
     }
 }
 
+/// A listener, for its record.
+pub(crate) struct About {
+    pub(crate) id: String,
+    /// The one it asked for.
+    pub(crate) mount: Arc<str>,
+    /// How long it has been there, in milliseconds.
+    pub(crate) stayed: u64,
+    pub(crate) player: Option<String>,
+    pub(crate) https: bool,
+}
+
 impl SessionGuard {
+    /// Where its record goes.
+    pub(crate) fn records(&self) -> &Records {
+        self.sessions.records()
+    }
+
+    pub(crate) fn about(&self) -> About {
+        let (now, place) = (self.sessions.moment(), self.place());
+        let inner = self.sessions.lock();
+        let entry = inner.map.get(&place);
+        let mount = inner.mounts.get(place.mount as usize);
+        About {
+            id: place.id.id(),
+            mount: mount.cloned().unwrap_or_else(|| "".into()),
+            stayed: now.steady.saturating_sub(self.since),
+            player: entry
+                .and_then(|e| inner.players.name(e.player))
+                .map(str::to_owned),
+            https: entry.is_some_and(|e| e.https),
+        }
+    }
+
     fn place(&self) -> Place {
         Place {
             id: self.id.clone(),

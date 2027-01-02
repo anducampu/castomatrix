@@ -495,6 +495,22 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     let help = "Users and signed tokens that were revoked and are remembered.";
     header(&mut out, name, "gauge", help);
     let _ = writeln!(out, "{name} {}", ctx.mounts.keys().revoked().len());
+    let records = ctx.sessions.records();
+    for (name, help, n) in [
+        (
+            "castomatrix_session_records_total",
+            "Session records written.",
+            records.written(),
+        ),
+        (
+            "castomatrix_session_records_lost_total",
+            "Session records that could not be written.",
+            records.lost(),
+        ),
+    ] {
+        header(&mut out, name, "counter", help);
+        let _ = writeln!(out, "{name} {n}");
+    }
     let name = "castomatrix_statistics_failures_total";
     let help = "Times that the listening hours could not be written down; they are kept for the next time.";
     header(&mut out, name, "counter", help);

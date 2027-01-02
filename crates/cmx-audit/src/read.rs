@@ -15,7 +15,33 @@ use crate::time::{self, Day};
 /// Most of one file that is read. Ours are smaller.
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 
-/// Which lines, all of what is given.
+/// Which part of the files, and how much of it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Span {
+    /// Not older than this time (milliseconds since 1970).
+    pub since: Option<u64>,
+    /// Older than this time.
+    pub until: Option<u64>,
+    /// Go on where an answer ended.
+    pub cursor: Option<Cursor>,
+    /// At most this many.
+    pub limit: usize,
+}
+
+impl Span {
+    pub(crate) fn has(&self, at: u64) -> bool {
+        self.since.is_none_or(|t| at >= t) && self.until.is_none_or(|t| at < t)
+    }
+}
+
+/// Says which lines are wanted.
+pub trait Pick {
+    fn span(&self) -> Span;
+    /// Whether it wants this line, a JSON object; `None`: it makes no sense.
+    fn pick(&self, line: &str) -> Option<bool>;
+}
+
+/// Which lines of the audit log, all of what is given.
 #[derive(Debug, Clone, Default)]
 pub struct Query {
     /// Not older than this time (milliseconds since 1970).
@@ -97,8 +123,7 @@ struct Holder<'a> {
 
 impl Query {
     fn matches(&self, seen: &Seen<'_>, at: u64) -> bool {
-        self.since.is_none_or(|t| at >= t)
-            && self.until.is_none_or(|t| at < t)
+        self.span().has(at)
             && self.event.is_none_or(|e| seen.event == e.as_str())
             && self.mount.as_ref().is_none_or(|m| {
                 seen.mount.as_ref().is_some_and(|x| x == m) || seen.mounts.iter().any(|x| x == m)
@@ -112,9 +137,27 @@ impl Query {
     }
 }
 
+impl Pick for Query {
+    fn span(&self) -> Span {
+        Span {
+            since: self.since,
+            until: self.until,
+            cursor: self.cursor,
+            limit: self.limit,
+        }
+    }
+
+    fn pick(&self, line: &str) -> Option<bool> {
+        let seen: Seen<'_> = serde_json::from_str(line).ok()?;
+        let at = time::parse(&seen.at)?;
+        Some(self.matches(&seen, at))
+    }
+}
+
 /// Reads the newest lines in `dir` that match. Stops after `budget`, perhaps with fewer lines than
 /// there are: then [`Page::next`] is set.
-pub fn read(dir: &Path, query: &Query, budget: Duration) -> io::Result<Page> {
+pub fn read(dir: &Path, query: &impl Pick, budget: Duration) -> io::Result<Page> {
+    let span = query.span();
     let started = Instant::now();
     let mut page = Page::default();
     let mut parts = match parts(dir) {
@@ -123,9 +166,9 @@ pub fn read(dir: &Path, query: &Query, budget: Duration) -> io::Result<Page> {
         other => other?,
     };
     parts.retain(|(p, _)| {
-        query.cursor.is_none_or(|c| *p <= c.part)
-            && query.since.is_none_or(|t| p.day >= Day::of(t))
-            && query.until.is_none_or(|t| p.day <= Day::of(t))
+        span.cursor.is_none_or(|c| *p <= c.part)
+            && span.since.is_none_or(|t| p.day >= Day::of(t))
+            && span.until.is_none_or(|t| p.day <= Day::of(t))
     });
     let mut left = parts.into_iter().rev().peekable();
     while let Some((part, _)) = left.next() {
@@ -135,7 +178,7 @@ pub fn read(dir: &Path, query: &Query, budget: Duration) -> io::Result<Page> {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        let end = match query.cursor {
+        let end = match span.cursor {
             Some(c) if c.part == part => usize::try_from(c.before).unwrap_or(usize::MAX),
             _ => usize::MAX,
         };
@@ -148,7 +191,7 @@ pub fn read(dir: &Path, query: &Query, budget: Duration) -> io::Result<Page> {
             });
             break;
         }
-        let full = page.lines.len() >= query.limit;
+        let full = page.lines.len() >= span.limit;
         if let Some((next, _)) = more
             && (full || started.elapsed() >= budget)
         {
@@ -174,40 +217,32 @@ fn load(path: &Path) -> io::Result<Vec<u8>> {
 /// Looks at the lines of `data` from the last to the first, until `page` is full. Returns where the
 /// last line that it looked at starts; 0: it looked at all. A piece of a line at the end is not
 /// looked at: it is being written.
-pub fn scan(data: &[u8], query: &Query, page: &mut Page) -> usize {
+pub fn scan(data: &[u8], query: &impl Pick, page: &mut Page) -> usize {
     let start_of = |end: usize| {
         let before = data[..end].iter().rposition(|&b| b == b'\n');
         before.map_or(0, |i| i + 1)
     };
     let mut end = start_of(data.len());
-    while end > 0 && page.lines.len() < query.limit {
+    while end > 0 && page.lines.len() < query.span().limit {
         let start = start_of(end - 1);
         let line = &data[start..end - 1];
         end = start;
         if line.is_empty() {
             continue;
         }
-        match look(line) {
+        match object(line).and_then(|text| Some((text, query.pick(text)?))) {
             None => page.unreadable += 1,
-            Some((text, seen, at)) => {
-                if query.matches(&seen, at) {
-                    page.lines.push(text.to_owned());
-                }
-            }
+            Some((text, true)) => page.lines.push(text.to_owned()),
+            Some((_, false)) => {}
         }
     }
     end
 }
 
-fn look(line: &[u8]) -> Option<(&str, Seen<'_>, u64)> {
+fn object(line: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(line).ok()?;
     // An array would do for serde.
-    if !text.starts_with('{') || !text.ends_with('}') {
-        return None;
-    }
-    let seen: Seen<'_> = serde_json::from_str(text).ok()?;
-    let at = time::parse(&seen.at)?;
-    Some((text, seen, at))
+    (text.starts_with('{') && text.ends_with('}')).then_some(text)
 }
 
 #[cfg(test)]

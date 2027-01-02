@@ -126,7 +126,7 @@ impl Shards {
     /// Moves `listener` to the shard with the fewest listeners. `hold` is dropped when its
     /// connection ends.
     pub(crate) fn hand_off<S: Park>(&self, listener: Playing<S>, hold: Hold) {
-        let peer = listener.peer;
+        let peer = listener.stay.peer;
         let listener = match listener.try_map_stream(Park::park) {
             Ok(l) => l,
             Err(e) => {
@@ -229,7 +229,7 @@ fn run(
 
 /// Starts a listener's task on the current shard.
 fn serve(listener: Playing<ParkedSocket>, hold: Hold, load: Load, relays: &Arc<Relays>) {
-    let peer = listener.peer;
+    let peer = listener.stay.peer;
     let relays = Arc::clone(relays);
     let held = (hold, load);
     // Registered with this shard's reactor. The kinds are separate tasks, so that each is

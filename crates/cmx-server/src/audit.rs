@@ -302,7 +302,7 @@ pub(crate) fn listen_key(k: &ListenKey) -> TokenRef {
 }
 
 /// An address as the setting wants it.
-fn shown(ip: IpAddr, setting: Addresses) -> Option<String> {
+pub(crate) fn shown(ip: IpAddr, setting: Addresses) -> Option<String> {
     match (setting, ip.to_canonical()) {
         (Addresses::Off, _) => None,
         (Addresses::Full, ip) => Some(ip.to_string()),
