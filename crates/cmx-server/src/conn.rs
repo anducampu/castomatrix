@@ -29,6 +29,8 @@ pub(crate) struct Ctx {
     pub(crate) listeners: Arc<std::sync::atomic::AtomicUsize>,
     /// The admin password; `None`: admin login disabled.
     pub(crate) admin_password: std::sync::RwLock<Option<Arc<crate::logins::Secret>>>,
+    /// How long people listened.
+    pub(crate) statistics: crate::statistics::Statistics,
     /// Access tokens.
     pub(crate) access: crate::access::Access,
     /// The queue for checking passwords against hashes.

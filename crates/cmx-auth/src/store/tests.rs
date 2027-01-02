@@ -1,11 +1,16 @@
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::ops::Bound;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use redb::StorageBackend;
 use redb::backends::FileBackend;
+use redb::{Database, StorageBackend};
 
 use super::*;
+use crate::db::{builder, io, version_after};
 use crate::listen_key::{self, NewListenKey};
 use crate::revoked::{self, Revoked, Whom};
 use crate::token::{NewToken, Presented, Role};
@@ -99,8 +104,8 @@ impl StorageBackend for Disk {
 /// A store on a disk that can be made full.
 pub(crate) fn full_store(dir: &Path) -> (Store, Full) {
     let store = Store::open(dir).unwrap();
-    let full = store.full.clone();
-    *store.db.lock().unwrap() = None;
+    let full = store.0.full.clone();
+    *store.0.db.lock().unwrap() = None;
     (store, full)
 }
 
@@ -220,6 +225,7 @@ fn one_unreadable_token_makes_the_file_unusable() {
     let store = Store::open(&dir.0).unwrap();
     store.insert(&token("good")).unwrap();
     store
+        .0
         .write(|tx| {
             let mut t = tx.open_table(TOKENS).map_err(failed)?;
             t.insert("7KQ2M9XA", &b"{\"v\":1,\"role\":\"admin\"}"[..])

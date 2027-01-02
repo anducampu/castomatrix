@@ -5,13 +5,17 @@
 //! - [`token`]: what a token looks like and what it may do. No I/O.
 //! - [`revoked`]: users and signed tokens whose streams were ended. No I/O.
 //! - [`store`]: the state file (`state.redb`), its schema version and upgrades.
+//! - [`stats`]: the hours listened (`stats.redb`), in a file of their own: they grow, and if they are damaged
+//!   nobody is refused.
 //! - [`Tokens`]: the tokens and listen keys the server knows, checked in memory and changed on disk.
 #![forbid(unsafe_code)]
 
 mod copy;
+mod db;
 pub mod listen_key;
 pub mod listener;
 pub mod revoked;
+pub mod stats;
 pub mod store;
 pub mod tier;
 pub mod token;

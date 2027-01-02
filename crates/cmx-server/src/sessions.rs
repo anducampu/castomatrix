@@ -20,8 +20,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use cmx_auth::stats::Totals;
 use tokio::sync::{Notify, Semaphore};
 
+use crate::accounts::{Account, Now};
 use crate::streams::{Counted, Full, Streams};
 
 /// How long a session stays known after its listener disconnects.
@@ -333,6 +335,8 @@ struct Inner {
     map: HashMap<Place, Entry>,
     /// The path of every mount that had a listener. Only what the config had, so never emptied.
     mounts: Vec<Arc<str>>,
+    /// How long people listened to each of them.
+    accounts: Vec<Account>,
     /// Sessions without a listener, in the order they were left: `(id, generation, when)`.
     /// Outdated once the entry's generation moved on (the ID was used again).
     departed: VecDeque<(Place, u32, u32)>,
@@ -386,9 +390,11 @@ impl Inner {
     }
 
     /// The listener `number` goes from `place` to the mount `to`: its [`SessionGuard::packed`] there. A
-    /// preview ends with that, since they go to public mounts only.
-    fn go(&mut self, place: &Place, number: u64, to: &Arc<str>, now: u32) -> u64 {
+    /// preview ends with that, since they go to public mounts only. It was on the old one since `since`.
+    fn go(&mut self, place: &Place, number: u64, to: &Arc<str>, now: Now, since: u64) -> u64 {
         let at = self.mount_or_new(to);
+        self.account(place.mount, |a| a.leave(now, since));
+        self.account(at, |a| a.join(now));
         let new = Place {
             id: place.id.clone(),
             mount: at,
@@ -425,7 +431,7 @@ impl Inner {
             self.limit(self.joined, at, until, why);
         }
         self.streams.renumber(number, self.joined, at);
-        self.leave(place, now);
+        self.leave(place, seconds(now.steady));
         self.joined << MOUNT_BITS | u64::from(at)
     }
 
@@ -442,8 +448,15 @@ impl Inner {
     fn mount_or_new(&mut self, path: &Arc<str>) -> u32 {
         self.mount(path).unwrap_or_else(|| {
             self.mounts.push(Arc::clone(path));
+            self.accounts.push(Account::default());
             u32::try_from(self.mounts.len() - 1).unwrap_or(u32::MAX)
         })
+    }
+
+    fn account(&mut self, mount: u32, what: impl FnOnce(&mut Account)) {
+        if let Some(account) = self.accounts.get_mut(mount as usize) {
+            what(account);
+        }
     }
 
     /// A listener left this place.
@@ -503,6 +516,10 @@ impl Inner {
     }
 }
 
+fn seconds(steady: u64) -> u32 {
+    u32::try_from(steady / 1000).unwrap_or(CONNECTED - 1)
+}
+
 /// Whether a session that was left then is forgotten now.
 fn is_over(left: u32, now: u32) -> bool {
     left != CONNECTED && u64::from(now.saturating_sub(left)) >= KEEP.as_secs()
@@ -539,6 +556,8 @@ pub(crate) struct SessionGuard {
     /// [`Place::mount`] in the lowest [`MOUNT_BITS`], above them a number that counts up with every
     /// listener. Together, because this is memory per listener.
     packed: u64,
+    /// When it came to this mount ([`Now::steady`]).
+    since: u64,
 }
 
 const MOUNT_BITS: u32 = 20;
@@ -566,7 +585,40 @@ impl Sessions {
     }
 
     fn now(&self) -> u32 {
-        u32::try_from(self.began.elapsed().as_secs()).unwrap_or(CONNECTED - 1)
+        seconds(self.moment().steady)
+    }
+
+    fn moment(&self) -> Now {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        Now {
+            steady: ms(self.began.elapsed()),
+            wall: wall.map_or(0, ms),
+        }
+    }
+
+    /// How long people listened to each mount since the last call, hour by hour: the mount, when the hour
+    /// began (seconds since 1970), and what is known.
+    pub(crate) fn take_hours(&self) -> Vec<(Arc<str>, u64, Totals)> {
+        let now = self.moment();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let mut out = Vec::new();
+        for (path, account) in inner.mounts.iter().zip(&mut inner.accounts) {
+            let hours = account.take(now);
+            out.extend(hours.map(|(start, totals)| (Arc::clone(path), start, totals)));
+        }
+        out
+    }
+
+    /// How long people listened to each mount since the server started, all together.
+    pub(crate) fn listened(&self) -> HashMap<Arc<str>, Duration> {
+        let now = self.moment();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let each = inner.mounts.iter().zip(&mut inner.accounts);
+        each.map(|(path, a)| (Arc::clone(path), Duration::from_millis(a.listened(now))))
+            .collect()
     }
 
     /// [`Self::enter`] for one that nobody has to go for.
@@ -599,7 +651,8 @@ impl Sessions {
     ) -> Result<(SessionGuard, Vec<Arc<str>>), Full> {
         let device = joined.device(self);
         let id = Key::of(id);
-        let now = self.now();
+        let moment = self.moment();
+        let now = seconds(moment.steady);
         let mut guard = self.lock();
         let inner = &mut *guard;
         let mut nudge = Vec::new();
@@ -623,6 +676,7 @@ impl Sessions {
         inner.generation = inner.generation.wrapping_add(1);
         inner.joined += 1;
         let number = inner.joined;
+        inner.account(at, |a| a.join(moment));
         let entry = Entry {
             start_ms: joined.start_ms.unwrap_or(NO_START),
             address: match joined.address {
@@ -666,6 +720,7 @@ impl Sessions {
             sessions: Arc::clone(self),
             id,
             packed: number << MOUNT_BITS | u64::from(at),
+            since: moment.steady,
         };
         Ok((guard, nudge))
     }
@@ -959,7 +1014,7 @@ impl SessionGuard {
     /// It went to `to`: a place there instead of this one. False, with nothing changed: it is told
     /// to leave, or not asked to go any more.
     pub(crate) fn goes_to(&mut self, to: &Arc<str>) -> bool {
-        let (now, place, number) = (self.sessions.now(), self.place(), self.number());
+        let (now, place, number) = (self.sessions.moment(), self.place(), self.number());
         let mut guard = self.sessions.lock();
         let inner = &mut *guard;
         if inner.cuts.get(&place).is_some_and(|c| number <= c.up_to)
@@ -972,9 +1027,10 @@ impl SessionGuard {
         };
         m.moved += 1;
         m.decided();
-        let packed = inner.go(&place, number, to, now);
+        let packed = inner.go(&place, number, to, now, self.since);
         drop(guard);
         self.packed = packed;
+        self.since = now.steady;
         true
     }
 
@@ -992,7 +1048,7 @@ impl SessionGuard {
     /// After its preview it goes on, on the mount `to`; `None`: here, where nobody has to log in any more.
     /// False, with nothing changed: it is told to leave.
     pub(crate) fn after_preview(&mut self, to: Option<&Arc<str>>) -> bool {
-        let (now, place, number) = (self.sessions.now(), self.place(), self.number());
+        let (now, place, number) = (self.sessions.moment(), self.place(), self.number());
         let mut guard = self.sessions.lock();
         let inner = &mut *guard;
         if inner.cuts.get(&place).is_some_and(|c| number <= c.up_to)
@@ -1016,9 +1072,10 @@ impl SessionGuard {
                 m.stay.remove(&number);
             }
         }
-        let packed = inner.go(&place, number, to, now);
+        let packed = inner.go(&place, number, to, now, self.since);
         drop(guard);
         self.packed = packed;
+        self.since = now.steady;
         true
     }
 
@@ -1044,10 +1101,11 @@ impl SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        let (now, place) = (self.sessions.now(), self.place());
+        let (now, place) = (self.sessions.moment(), self.place());
         let mut guard = self.sessions.lock();
         let inner = &mut *guard;
-        inner.leave(&place, now);
+        inner.leave(&place, seconds(now.steady));
+        inner.account(place.mount, |a| a.leave(now, self.since));
         inner.unlimit(self.number());
         inner.forget_client(&place, self.number());
         inner.streams.leave(self.number());
@@ -1440,5 +1498,28 @@ mod tests {
         assert!(!join().is_cut());
         assert_eq!(end(&s), 0, "it has left");
         assert!(s.lock().cuts.is_empty());
+    }
+
+    #[test]
+    fn hours_go_with_the_listener_to_another_mount() {
+        let s = old(10);
+        let (a, b): (Arc<str>, Arc<str>) = ("/a".into(), "/b".into());
+        let mut one = s.register("session-1", &a, &at(0));
+        let two = s.register("session-2", &a, &at(0));
+        let moving = s.ask_to_move(&a, &b).unwrap();
+        assert!(one.goes_to(&b));
+        drop((moving, two));
+        let sum = |path: &str| {
+            let mut all = Totals::default();
+            for (_, _, t) in s.take_hours().iter().filter(|(p, ..)| **p == *path) {
+                all.add(t);
+            }
+            (all.starts, all.short, all.peak)
+        };
+        assert_eq!(sum("/a"), (2, 2, 2));
+        drop(one);
+        // Taking the hours of one mount takes all.
+        assert_eq!(sum("/b"), (0, 1, 0));
+        assert!(s.take_hours().is_empty());
     }
 }

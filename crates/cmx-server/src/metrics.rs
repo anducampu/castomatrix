@@ -308,6 +308,17 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         "Audio listeners connected to the mount.",
         &|m| m.listeners().to_string(),
     );
+    let listened = ctx.sessions.listened();
+    per_mount(
+        &mut out,
+        "castomatrix_listened_seconds_total",
+        "counter",
+        "How long people listened to the mount, all together.",
+        &|m| {
+            let time = listened.get(&m.path).copied().unwrap_or_default();
+            time.as_secs_f64().to_string()
+        },
+    );
     per_mount(
         &mut out,
         "castomatrix_push_clients",
@@ -484,6 +495,10 @@ pub(crate) fn render(ctx: &Ctx) -> String {
     let help = "Users and signed tokens that were revoked and are remembered.";
     header(&mut out, name, "gauge", help);
     let _ = writeln!(out, "{name} {}", ctx.mounts.keys().revoked().len());
+    let name = "castomatrix_statistics_failures_total";
+    let help = "Times that the listening hours could not be written down; they are kept for the next time.";
+    header(&mut out, name, "counter", help);
+    let _ = writeln!(out, "{name} {}", ctx.statistics.failures());
     header(
         &mut out,
         "castomatrix_audit_lines_total",

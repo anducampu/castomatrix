@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod accounts;
 mod admin;
 mod admission;
 mod api;
@@ -41,6 +42,7 @@ mod snapshot;
 mod sockopt;
 mod source;
 mod sse;
+mod statistics;
 mod status;
 mod streams;
 mod systemd;
@@ -244,6 +246,7 @@ impl Server {
             self.ctx.access.open(state.as_deref(), keys.revoked());
             let dir = state.as_deref().unwrap_or(Path::new(access::STATE_DIR));
             self.ctx.audit.open(dir, state.is_some());
+            self.ctx.statistics.open(dir, state.is_some());
         }
         self.ctx.access.warn_about_keys(&cfg);
         if defaults || socket.is_some() {
@@ -311,6 +314,7 @@ impl Server {
         Ok(Self {
             ctx: Arc::new(Ctx {
                 access: access::Access::off(),
+                statistics: statistics::Statistics::default(),
                 logins: logins::Logins::new(&cfg.limits),
                 lockout: lockout::Lockout::new(&cfg.limits).with_audit(Arc::clone(&audit)),
                 listener_logins: logins::Logins::for_listeners(&cfg.limits),
@@ -576,6 +580,7 @@ impl Server {
                 }
             }
         });
+        let statistics = tokio::spawn(statistics::run(Arc::clone(&ctx)));
         let acme = tokio::spawn(tls::acme::run(
             Arc::clone(&ctx),
             check_certificates,
@@ -651,6 +656,7 @@ impl Server {
         certificates.abort();
         acme.abort();
         token_use.abort();
+        statistics.abort();
         time_limits.abort();
         if let Some(c) = control {
             c.abort();
@@ -663,6 +669,8 @@ impl Server {
         shards.stop().await;
         ctx.callbacks.settle(Duration::from_secs(5)).await;
         ctx.access.save_use().await;
+        // Nobody listens any more, so this is all of it.
+        statistics::save(&ctx).await;
         ctx.audit.record(by_server(Event::ServerStopped));
         ctx.audit.close().await;
     }
@@ -900,6 +908,15 @@ async fn apply_reload(
         };
         let _ = tokio::task::spawn_blocking(open).await;
     }
+    let again = {
+        let (ctx, cfg) = (Arc::clone(ctx), Arc::clone(&ctx.cfg()));
+        move || {
+            let dir = cfg.server.state_dir.as_deref();
+            ctx.statistics
+                .open_again(dir.unwrap_or(Path::new(access::STATE_DIR)));
+        }
+    };
+    let _ = tokio::task::spawn_blocking(again).await;
     ctx.access.warn_about_keys(&cfg);
 
     // Before any listener needs it.

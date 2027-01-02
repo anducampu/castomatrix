@@ -34,6 +34,11 @@ location = "Earth"                    # public: "location" in /status-json.xsl
 #   max_size = "100MB"
 #   addresses = "full"                  # "short": only the network; "off": none
 
+# How long people listened, by mount and hour, in state_dir too. Nothing in it is about a person.
+#   [statistics]
+#   enabled = true
+#   hours_keep_days = 730
+
 # Listeners (audio, metadata, status page). 8080 is one of the ports Cloudflare proxies;
 # Icecast's usual 8000 is not.
 [[listen]]

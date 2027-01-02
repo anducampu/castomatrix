@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use redb::{BackendError, Database, ReadableDatabase, ReadableTable, StorageBackend};
 use redb::{TableDefinition, TableHandle};
 
-use crate::store::{StoreError, builder, damaged, failed};
+use crate::db::{StoreError, builder, damaged, failed};
 
 /// A file in memory.
 #[derive(Debug, Clone, Default)]

@@ -133,6 +133,9 @@ pub struct Config {
     /// `[audit]`: the audit log.
     #[serde(skip_serializing_if = "AuditConfig::is_default")]
     pub audit: AuditConfig,
+    /// `[statistics]`: how long people listened.
+    #[serde(skip_serializing_if = "StatisticsConfig::is_default")]
+    pub statistics: StatisticsConfig,
     /// `[tls]`: certificates, for the listeners with `tls`.
     #[serde(skip_serializing_if = "TlsConfig::is_default")]
     pub tls: TlsConfig,
@@ -273,6 +276,38 @@ impl AuditConfig {
             return Some("audit.max_size must be 1MB to 1024GiB".to_owned());
         }
         None
+    }
+}
+
+/// `[statistics]`: how long people listened, by mount and hour, in a file of its own under `server.state_dir`
+/// (docs/SPEC.md "Accounting"). Nothing in it is about a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StatisticsConfig {
+    /// On where there is a state directory.
+    pub enabled: bool,
+    /// Older hours are deleted.
+    pub hours_keep_days: u32,
+}
+
+impl Default for StatisticsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hours_keep_days: 730,
+        }
+    }
+}
+
+impl StatisticsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn problem(&self) -> Option<String> {
+        let days = self.hours_keep_days;
+        (!(1..=3650).contains(&days))
+            .then(|| format!("statistics.hours_keep_days must be 1 to 3650, not {days}"))
     }
 }
 
@@ -778,6 +813,8 @@ struct RawConfig {
     #[serde(default)]
     audit: AuditConfig,
     #[serde(default)]
+    statistics: StatisticsConfig,
+    #[serde(default)]
     tls: TlsConfig,
     listener_tokens: Option<ListenerTokensConfig>,
     #[serde(default, rename = "tier")]
@@ -1039,6 +1076,7 @@ impl Config {
             limits,
             api: raw.api,
             audit: raw.audit,
+            statistics: raw.statistics,
             tls,
             listener_tokens: raw.listener_tokens,
             tiers: raw.tiers,
@@ -1056,7 +1094,12 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
-        if let Some(problem) = self.tls.problem().or_else(|| self.audit.problem()) {
+        if let Some(problem) = self
+            .tls
+            .problem()
+            .or_else(|| self.audit.problem())
+            .or_else(|| self.statistics.problem())
+        {
             return invalid(problem);
         }
         for (name, path) in [
@@ -2665,6 +2708,14 @@ mod tests {
         let c = parse("").unwrap();
         assert_eq!(c.audit, AuditConfig::default());
         assert!(!c.to_effective_toml().unwrap().contains("audit"));
+        let days = |n: &str| {
+            let text = format!(
+                "[statistics]\nhours_keep_days = {n}\n[[listen]]\naddress = \"127.0.0.1:0\""
+            );
+            Config::parse(&text).map(|c| c.statistics.hours_keep_days)
+        };
+        assert_eq!((days("1").unwrap(), days("3650").unwrap()), (1, 3650));
+        assert!(days("0").is_err() && days("3651").is_err());
         let c = parse("enabled = false\nkeep_days = 7\nmax_size = \"5MB\"\naddresses = \"short\"");
         let c = c.unwrap();
         let expected = AuditConfig {
