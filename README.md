@@ -37,7 +37,7 @@ origin/edge scaling, deep per-mount configuration, and a modern security and ope
   took 5% of its vCPU; one core carried 15,000 on loopback. Measurements, including a
   comparison with Icecast 2.4.4 (also where Icecast is ahead): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
-New on `main`: private mounts, whose listeners log in with a user name and password, come with a link that your website signed, have a key of their
+New on `main`: private mounts, whose listeners log in with a user name and password, come with a link that your website signed ([examples](examples/signing/README.md)), have a key of their
 own for a radio or an app, or are let in by your own backend, also one written for Icecast. Each user can play so many streams at once and no more.
 Who has no login can hear the first minute, and a radio with an expired subscription plays your message instead of nothing.
 The server counts the hours listened and who heard which song, and can keep a record of each listener.

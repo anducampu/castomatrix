@@ -376,7 +376,7 @@ castomatrix token issue --key listener.pem --audience stream.example.com --mount
 ```
 
 **The token** is a JSON Web Token, signed with `EdDSA` (Ed25519) or `ES256` (`keygen --algorithm ES256`), with the key's `id` as `kid` in its header.
-Every language has a library for that.
+**Ready-made examples** for Node, Python, PHP and Go are in [`examples/signing`](../examples/signing/README.md). For PHP make an `ES256` key: its usual library can't read the other file.
 
 | Claim | |
 | --- | --- |

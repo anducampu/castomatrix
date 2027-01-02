@@ -382,7 +382,7 @@ The token is a JWT, because every language has a library for it. Its pitfalls ar
   - `?token=` in the URL for `<audio>`, VLC and radios.
   - A cookie set by `POST /auth/session`, which exchanges a token for an `HttpOnly; Secure; SameSite` cookie. This keeps tokens out of browser history. The cookie is the token itself and ends with it: no session store, and every edge understands it.
   - The first of these that is there counts: the address, the header, the cookie. A cookie that isn't good is the same as none.
-- **Tooling for platforms:** `castomatrix keygen` writes the key pair. `castomatrix token issue --sub u123 --mounts /premium --ttl 15m` makes test tokens. The docs include ten-line signing examples for Node, Python, PHP and Go with standard JWT libraries.
+- **Tooling for platforms:** `castomatrix keygen` writes the key pair. `castomatrix token issue --sub u123 --mounts /premium --ttl 15m` makes test tokens. `examples/signing` has short examples for Node, Python, PHP and Go with standard JWT libraries; CI runs them against the server.
 
 Typical flow: the user logs in on the platform → the platform's backend signs a token → the player opens `https://stream.example.com/premium?token=…`.
 
