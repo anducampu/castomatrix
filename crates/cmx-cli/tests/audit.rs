@@ -268,3 +268,55 @@ fn listen_keys_are_made_listed_and_revoked() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn all_streams_of_a_user_are_ended_by_a_command() {
+    let dir = folder("sessions");
+    let server = Server::start(&dir);
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .args(args)
+            .arg("--socket")
+            .arg(dir.join("control.sock"))
+            .output()
+            .unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (out.status.success(), text(out.stdout), text(out.stderr))
+    };
+    let revoke = ["sessions", "revoke"];
+    let radio = [
+        "listen-key",
+        "create",
+        "--name",
+        "Radio",
+        "--sub",
+        "u123",
+        "--mount",
+        "/live",
+    ];
+    assert!(run(&radio).0);
+    let (ok, out, hint) = run(&[&revoke[..], &["--sub", "u123"]].concat());
+    assert!(
+        ok && out.starts_with("revoked; streams ended: 0; remembered until 20"),
+        "{out}{hint}"
+    );
+    assert!(hint.contains("still work: 1"), "{hint}");
+    let (ok, out, hint) = run(&[&revoke[..], &["--sub", "u123", "--listen-keys"]].concat());
+    assert!(
+        ok && out.contains("listen keys revoked: 1") && hint.is_empty(),
+        "{out}{hint}"
+    );
+    assert!(run(&[&revoke[..], &["--jti", "t-1"]].concat()).0);
+    for bad in [
+        &[][..],
+        &["--sub", "a", "--jti", "b"],
+        &["--jti", "a", "--listen-keys"],
+        &["--sub", ""],
+        &["--listen-key", "7KQ2M9XA"],
+    ] {
+        let (ok, out, err) = run(&[&revoke[..], bad].concat());
+        assert!(!ok && out.is_empty() && !err.is_empty(), "{bad:?} {out}");
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

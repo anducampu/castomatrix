@@ -93,6 +93,10 @@ was full, and no listener was dropped, slow or skipped. The longest gap stayed a
 **Previews that end together** (2027-01-01, the same setup, `preview` and `on_denied`): 5,000 listeners without a login came within 0.5 s, and 15 s later their time was up. All 5,000 went on with the message, on the same connection.
 That took 15 to 16% of one core in those seconds, the sound for everybody included. Nobody noticed: the longest pause of a listener with a login was 107 and 113 ms (106 and 108 ms before), and of one who heard the message already 112 and 113 ms (116 and 118 ms before).
 
+**Ending all streams of a user** (2027-01-02, two runs, everything on one machine, the state file in memory): 1,000 of 5,000 listeners with signed tokens were revoked one after the other, each by a request of its own. An answer took 2.1 ms on average and 66 ms at
+most, and the last sound came at most 66 ms after the request. It cost 2.4 ms of CPU time each, as everybody on the mount looks again. Who stayed had no pause longer than 139 ms (123 ms before). Each user
+who is remembered takes about 0.5 KiB of memory. A real disk adds the time that it takes to write.
+
 ## Endurance
 
 Every release runs for at least 24 hours on a 1 vCPU server with about 235 listeners. Some of them come and go; the source flaps, titles change,
@@ -112,4 +116,4 @@ encoders take over, the config is reloaded, and for some hours the network loses
 - `scripts/bench-icecast-compare.sh`: the comparison with Icecast.
 - `scripts/bench-cpu-fixed-clock.sh`: servers side by side at a fixed clock.
 - `scripts/bench-tls-surge.sh`, `scripts/bench-tls-stalled.sh`: TLS handshakes. `scripts/bench-login-flood.sh`: wrong logins.
-- `scripts/bench-callback.py`: a backend that decides about listeners. `scripts/bench-streams.py`: limits of streams, and previews that end together.
+- `scripts/bench-callback.py`: a backend that decides about listeners. `scripts/bench-streams.py`: limits of streams, and previews that end together. `scripts/bench-revoke.py`: ending all streams of a user.

@@ -371,6 +371,7 @@ The token is a JWT, because every language has a library for it. Its pitfalls ar
   | `session_ttl` | Maximum listening time for this connection, in seconds. Its end is at most two seconds late |
   | `ip` / `cidr` | Optional binding to the listener's address |
   | `jti` | Token ID, for revocation |
+  | `iat` | When it was signed, for revocation by `sub`. Not in the future, and `exp` no more than `max_ttl` after it, but for the minute |
 
   A claim in this table that can't be enforced refuses the token. Others are ignored.
 - **A key can be for some mounts only** (`mounts` in `[[listener_tokens.key]]`), so that two stations on one server can't sign for each other.
@@ -427,7 +428,11 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
   - **One for each player, address and mount** in `preview_every` (default 24 h), from the first connection on; 20 for one address (IPv6: a /64). Otherwise reconnecting would be a free subscription. Kept in memory as keyed hashes, 100,000 at most.
   - **At most half of `max_listeners`,** of the mount and of the server, so that they keep no subscriber out.
   - Sound and its ICY titles only. Marked in the API's list, and with `Castomatrix-Denied: preview` in the answer.
-- **Instant revocation.** `POST /api/v1/sessions/revoke` with a `sub`, `jti` or `key` disconnects matching sessions within a second. Revoked `jti` values stay on a denylist until they expire.
+- **Instant revocation.** `POST /api/v1/sessions/revoke` with a `sub`, `jti` or `listen_key` disconnects matching sessions within a second, however they came; `castomatrix sessions revoke` does the same.
+  - **A `sub`:** tokens signed until then (`iat`) are refused, later ones work. One without `iat` is refused for `max_ttl` and two minutes, when the old ones have run out. A remembered answer of the backend is forgotten. The user's listen keys are left unless the request says so.
+  - **A `jti`** is refused for as long as such a token can be good.
+  - **Remembered** in the state file for the longest life a token can have (7 days), 100,000 at most. If the file can't be used, signed tokens still work (they need no state) and revocations from before the restart are unknown.
+  - **Scope:** a `keys` token revokes on its own mounts only: two stations on one server can both have a user "17".
 - **Accounting.** Every session produces a record when it ends: session ID, `sub`, mount, start, end, bytes, client type, country, and the IP, either hashed or in full as the operator configures. Records go to a log, a signed webhook or the API. Aggregate tuning hours and per-song listener counts (metadata events × overlapping sessions) are computed for royalty reports. Icecast's `listener_remove` callback is sent for compatibility.
 
 ### Security rules
@@ -671,6 +676,7 @@ Everything an operator does in the UI is also possible through the API and confi
   - Listener addresses are personal data: only operators and admins get them, and they are not in the log.
   - A reload through the API refuses to disconnect anybody unless told to (`allow_drops`), and can only show the changes (`dry_run`).
   - `/listen-keys` makes, lists, changes and revokes listen keys, for `admin` and for `keys` tokens. Keys are shown once, when they are made.
+  - `/sessions/revoke` ends all streams of a user, for the same two.
   - `GET /audit` answers from the audit log, the newest first, with filters and pages.
   - How to use it: [`API.md`](API.md).
 - **Metrics:** Prometheus at `/metrics`, covering listeners per mount and rendition, relays, egress bytes, source bitrate and drops, buffer lag, slow-client skips, TLS handshakes, certificate expiry and auth failures. A Grafana dashboard ships in the repo.

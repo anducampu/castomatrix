@@ -168,7 +168,7 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 - **Backup:** `sudo castomatrix token backup /root/castomatrix-tokens.redb` writes a copy while the server runs. To use one, stop
   the server and put it in place of `state.redb`, with the same owner. Don't copy the file itself while the server runs: that copy may be
   damaged, and the server would refuse it. An upgrade that changes the file keeps a copy beside it
-  (`state.redb.v1`, `.v2`, `.v3`). An older version of the server refuses the changed file, and needs that copy. What was made after the upgrade
+  (`state.redb.v1`, `.v2`, `.v3`, `.v4`). An older version of the server refuses the changed file, and needs that copy. What was made after the upgrade
   isn't in it.
 - **The command** talks to the running server through `/run/castomatrix/control.sock` (`control_socket`), which answers
   only root and the service's own user. Two servers on one machine each need a `state_dir` and a `control_socket`.
@@ -190,7 +190,7 @@ TIME (UTC)           EVENT                MOUNT  BY                       ADDRES
 `--token`, `--event` and `--until` narrow it down, `--limit` shows more than 100 lines, `--json` is for programs. An `admin` token gets the same through the
 [REST API](API.md#audit-log).
 
-- **What is in it:** sources that connect, disconnect, replace another one or find the mount in use; relays that start or stop; tokens and listen keys made, changed and revoked; copies of
+- **What is in it:** sources that connect, disconnect, replace another one or find the mount in use; relays that start or stop; tokens and listen keys made, changed and revoked; users whose streams were ended, by the ID that your platform gave them (`sub`); copies of
   the state file; sources and listeners that somebody ended; reloads with each changed setting; new certificates; the server's start and stop; refused logins and lockouts.
 - **What is not:** passwords, tokens and listen keys (only their public ID and name), the user names sent with a login, listeners who come and go, and titles.
 - **Counted, not listed one by one:** refused logins, in one line per address, mount and reason each minute, at most 100 a minute and 2,000 a day, and one for all the others; and uses of a token
@@ -324,7 +324,8 @@ Every language has a library for that.
 | `aud`, `exp` | needed: the audience, and until when it can be used to connect |
 | `mounts` | needed, unless there is a `tier`: `"/premium/live"`, `"/premium/*"` for all below, or a list |
 | `sub` | your ID of the user, as text: shown in the API's list of listeners and in the debug log. No names or addresses, please |
-| `jti` | an ID of the token, for the debug log |
+| `jti` | an ID of the token, for the debug log and to revoke that one |
+| `iat` | when it was signed. Most libraries set it. Needed to let a user in again at once after [all their streams were ended](API.md#ending-all-streams-of-a-user). `exp` can be no more than `max_ttl` (and a minute) after it |
 | `nbf` | not before this time |
 | `ip`, `cidr` | only from this address or network. Not if your pages come over IPv4 and the stream over IPv6, or the other way round |
 | `session_ttl` | the longest one connection may last, in seconds; the player can connect again while the token is good |
@@ -351,6 +352,8 @@ Clocks may differ by a minute.
 - **On another site** browsers don't send the cookie. There the link works, for sound and titles. An `EventSource` that lost its connection tries the old link
   again: open a new one with a fresh token.
 - **A link can be passed on** while it is good. Keep `max_ttl` short.
+- **To stop a user now,** on every device: `sudo castomatrix sessions revoke --sub u123`, or one request from your website ([API.md](API.md#ending-all-streams-of-a-user)). Their links are refused from then on, until you sign a new one.
+  This is remembered in the state file. If that can't be used when the server starts, signed links go on working and nobody knows who was revoked; the journal says so.
 - **Logs:** this server never writes a token into its log. A proxy in front of it writes addresses, with the token, unless told otherwise.
 - **Refused tokens** all get the same `401`; the reason is in the debug log and in the audit log. Only forged or unreadable ones count towards the lockout: one
   player with an old link doesn't lock out its neighbours.

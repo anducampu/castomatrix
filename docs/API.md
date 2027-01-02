@@ -18,7 +18,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | --- | --- |
 | `viewer` | see the server and its mounts |
 | `operator` | that, and on its mounts: see the source and the listeners, end them, set titles |
-| `keys` | manage the listen keys of its mounts, nothing else |
+| `keys` | on its mounts: manage the listen keys, and end all streams of a user. Nothing else |
 | `admin` | everything, on every mount: also certificates, tokens and reloads |
 
 - **HTTPS only.** Over plain HTTP the answer is `403 https_required`, and that token should be revoked if it was a real one: it
@@ -53,6 +53,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | `GET`, `POST /tokens`; `PATCH`, `DELETE /tokens/{id}` | lists, makes, changes and revokes tokens | `admin` |
 | `GET`, `POST /listen-keys` | lists and makes [listen keys](#listen-keys) | `keys` or `admin` |
 | `GET`, `PATCH`, `DELETE /listen-keys/{id}` | shows, changes or renews, and revokes one | `keys` or `admin` |
+| `POST /sessions/revoke` | ends [all streams of a user](#ending-all-streams-of-a-user), a signed token or a listen key | `keys` or `admin` |
 | `POST /reload` | reads the config file again | `admin` |
 
 Mounts and settings are made in the config file only. The API shows them, and reloads the file.
@@ -145,6 +146,28 @@ $ curl -H "$AUTH" -X DELETE https://stream.example.com/api/v1/listen-keys/7KQ2M9
 - **Only your own.** A `keys` token sees, makes and changes only keys whose mounts are all its own. Any other ID is `404 unknown_listen_key`.
 - **`sub` and `name`** are kept as you send them: an ID and a device, please, no names or e-mail addresses.
 - **Who made or revoked a key** is in the audit log, with the key's ID.
+
+## Ending all streams of a user
+
+An account was shared, cancelled or stolen: one request ends everything the user hears, on every device, within a second. It takes the same `keys` token as above.
+
+```console
+$ curl -H "$AUTH" -H 'Content-Type: application/json' https://stream.example.com/api/v1/sessions/revoke -d '{"sub":"u123"}'
+{"disconnected":2,"remembered_until":"2027-01-11T10:03:00Z","listen_keys_revoked":0,"listen_keys_left":1}
+```
+
+- **Send one of** `sub` (the user), `jti` (one signed token) or `listen_key` (its ID; the same as `DELETE /listen-keys/{id}`).
+- **Links signed before are refused** from then on, also after a restart. Links signed later work, so the user can come back after paying again. Stop signing for them if they shall not.
+- **Put `iat` into your tokens,** the time of signing; most JWT libraries do. A token without one can't show that it is new, so for a `sub` that was revoked it is refused for `max_ttl` and two minutes. (If you lower `max_ttl` within that time, an old one without `iat` may be good again at the end of its life.) An `iat` in the same second as the
+  revocation counts as before it. The clock that signs should be right: if it is ahead, a link signed just before the revocation looks newer than it.
+- **Listen keys** are left unless you add `"listen_keys": true`, which revokes them for good. `listen_keys_left` says how many still work; their radios are disconnected, and may come again at once.
+- **With your own backend** the user is disconnected and its last answer about them forgotten. The player comes again and the backend is asked, so it has to say no by then.
+- **Users with a password** (`basic`) aren't meant: take them out of the config and reload.
+- **`disconnected`** counts streams, not titles. For a `jti` it is `null`: they end, but aren't counted. A user who isn't there is no error: `0`.
+- **Only on your mounts.** A `keys` token ends and refuses on its own mounts; an `admin` everywhere.
+- **Errors:** `400 invalid_field`; `503 too_many_revoked` if 100,000 are remembered already (each for a week); `500 not_saved` if the disk refused: it holds, but only until the server restarts, so repeat it.
+
+On the server: `sudo castomatrix sessions revoke --sub u123`, with `--listen-keys` for those too.
 
 ## Ending a source
 
