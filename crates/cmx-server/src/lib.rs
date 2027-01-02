@@ -585,6 +585,7 @@ impl Server {
             }
         });
         let statistics = tokio::spawn(statistics::run(Arc::clone(&ctx)));
+        let songs = tokio::spawn(statistics::listen(Arc::clone(&ctx)));
         let acme = tokio::spawn(tls::acme::run(
             Arc::clone(&ctx),
             check_certificates,
@@ -662,6 +663,7 @@ impl Server {
         acme.abort();
         token_use.abort();
         statistics.abort();
+        songs.abort();
         time_limits.abort();
         if let Some(c) = control {
             c.abort();
@@ -675,7 +677,7 @@ impl Server {
         ctx.callbacks.settle(Duration::from_secs(5)).await;
         ctx.access.save_use().await;
         // Nobody listens any more, so this is all of it.
-        statistics::save(&ctx).await;
+        statistics::save(&ctx, true).await;
         ctx.sessions.records().close().await;
         ctx.audit.record(by_server(Event::ServerStopped));
         ctx.audit.close().await;

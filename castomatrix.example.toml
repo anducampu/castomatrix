@@ -34,10 +34,11 @@ location = "Earth"                    # public: "location" in /status-json.xsl
 #   max_size = "100MB"
 #   addresses = "full"                  # "short": only the network; "off": none
 
-# How long people listened, by mount and hour, in state_dir too. Nothing in it is about a person.
+# How long people listened, by mount and hour, and to which songs, in state_dir too. Nothing in it is about a person.
 #   [statistics]
 #   enabled = true
 #   hours_keep_days = 730
+#   songs_keep_days = 90
 
 # A line for each listener who left: who, what, how long, why. In files per day in state_dir, for
 # accounting. This is personal data: switch it on only if you need it, and say so in your privacy notice.

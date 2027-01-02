@@ -20,10 +20,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use cmx_auth::stats::Totals;
+use cmx_auth::stats::{Title, Totals};
 use tokio::sync::{Notify, Semaphore};
 
-use crate::accounts::{Account, Now};
+use crate::accounts::{Account, Now, Play};
 use crate::records::Records;
 use crate::streams::{Counted, Full, Streams};
 
@@ -625,6 +625,45 @@ impl Sessions {
             .collect()
     }
 
+    /// What the listeners of each of these mounts hear now; `None`: nobody knows. The name it had before, if
+    /// it was only changed, goes with it.
+    pub(crate) fn hear(&self, now_on: Vec<(Arc<str>, Option<Heard>)>) {
+        let now = self.moment();
+        let mut guard = self.lock();
+        for (path, heard) in now_on {
+            // A mount that never had a title needs no place.
+            let Some(at) = guard
+                .mount(&path)
+                .or_else(|| heard.is_some().then(|| guard.mount_or_new(&path)))
+            else {
+                continue;
+            };
+            guard.account(at, |a| {
+                let (title, before) = heard.map_or((None, None), |h| (Some(h.title), h.before));
+                if a.title() != title.as_ref() {
+                    let old = a.title().map(|t| (&t.display, &t.album));
+                    let same_names = title.as_ref().map(|t| (&t.display, &t.album)) == old;
+                    let changed = before.as_ref().map(|(d, a)| (d, a)) == old;
+                    let same = old.is_some() && (same_names || changed);
+                    a.song(now, title, same);
+                }
+            });
+        }
+    }
+
+    /// The songs since the last call, and those that are playing ([`Account::take_songs`]).
+    pub(crate) fn take_songs(&self, all: bool) -> Vec<(Arc<str>, Play)> {
+        let now = self.moment();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let mut out = Vec::new();
+        for (path, account) in inner.mounts.iter().zip(&mut inner.accounts) {
+            let songs = account.take_songs(now, all).into_iter();
+            out.extend(songs.map(|s| (Arc::clone(path), s)));
+        }
+        out
+    }
+
     /// [`Self::enter`] for one that nobody has to go for.
     #[cfg(test)]
     pub(crate) fn register(
@@ -958,6 +997,14 @@ impl Sessions {
     fn len(&self) -> usize {
         self.lock().map.len()
     }
+}
+
+/// What the listeners of a mount hear.
+#[derive(Debug)]
+pub(crate) struct Heard {
+    pub(crate) title: Title,
+    /// The names of the title that this is a changed version of.
+    pub(crate) before: Option<(String, Option<String>)>,
 }
 
 /// A listener, for its record.

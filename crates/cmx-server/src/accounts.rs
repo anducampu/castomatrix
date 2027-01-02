@@ -1,18 +1,21 @@
-//! Adding up how long people listen to a mount, hour by hour (docs/SPEC.md "Accounting"). No I/O and no clock:
+//! Adding up how long people listen to a mount, hour by hour and song by song (docs/SPEC.md "Accounting"). No I/O and no clock:
 //! whoever calls says what time it is.
 //!
 //! How long comes from the steady clock, and only which hour it was from the time of day. So a clock that is
 //! set forward or back may put a minute into the wrong hour, but never adds or loses one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use cmx_auth::stats::{HOUR, Totals};
+use cmx_auth::stats::{HOUR, Title, Totals};
 
 const HOUR_MS: u64 = HOUR * 1000;
 /// Who left before that is counted in [`Totals::short`].
 const SHORT_MS: u64 = 60_000;
 /// Hours that are kept while they can't be written down: about 40 days.
 const MAX_HOURS: usize = 1000;
+
+/// Songs that are kept while they can't be written down: about three days.
+const MAX_SONGS: usize = 1000;
 
 /// A moment, in milliseconds.
 #[derive(Debug, Clone, Copy, Default)]
@@ -21,6 +24,20 @@ pub(crate) struct Now {
     pub(crate) steady: u64,
     /// Since 1970.
     pub(crate) wall: u64,
+}
+
+/// What its listeners hear or heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Play {
+    pub(crate) title: Title,
+    /// Time of day.
+    pub(crate) start: u64,
+    /// When it ended, or until when this is known.
+    pub(crate) end: u64,
+    /// How many heard some of it.
+    pub(crate) listeners: u64,
+    /// Milliseconds listened.
+    pub(crate) ms: u64,
 }
 
 /// One mount.
@@ -33,6 +50,11 @@ pub(crate) struct Account {
     listened: u64,
     /// What was not taken yet, by the number of the hour since 1970.
     hours: BTreeMap<u64, Totals>,
+    song: Option<Play>,
+    /// Nothing about the song but the time has changed since it was taken.
+    song_known: bool,
+    /// Songs that ended, and were not taken yet.
+    songs: VecDeque<Play>,
 }
 
 impl Account {
@@ -52,6 +74,10 @@ impl Account {
             return;
         }
         self.listened += left * n;
+        if let Some(song) = &mut self.song {
+            song.ms += left * n;
+            self.song_known &= left == 0;
+        }
         // Back from now, hour by hour.
         let mut end = now.wall;
         while left > 0 && end > 0 {
@@ -69,6 +95,10 @@ impl Account {
     pub(crate) fn join(&mut self, now: Now) {
         self.advance(now);
         self.listeners += 1;
+        if let Some(song) = &mut self.song {
+            song.listeners += 1;
+            self.song_known = false;
+        }
         let n = self.listeners;
         let hour = self.hour(now.wall);
         hour.starts += 1;
@@ -90,6 +120,54 @@ impl Account {
     pub(crate) fn listened(&mut self, now: Now) -> u64 {
         self.advance(now);
         self.listened
+    }
+
+    /// What the listeners hear now. `same`: the title that is known already was only changed.
+    pub(crate) fn song(&mut self, now: Now, title: Option<Title>, same: bool) {
+        self.advance(now);
+        self.song_known = false;
+        match (&mut self.song, title) {
+            (Some(song), Some(title)) if same => song.title = title,
+            (_, title) => {
+                self.end_song(now);
+                self.song = title.map(|title| Play {
+                    title,
+                    start: now.wall,
+                    end: now.wall,
+                    listeners: self.listeners,
+                    ms: 0,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn title(&self) -> Option<&Title> {
+        self.song.as_ref().map(|s| &s.title)
+    }
+
+    fn end_song(&mut self, now: Now) {
+        if let Some(mut song) = self.song.take() {
+            song.end = now.wall.max(song.start);
+            if self.songs.len() >= MAX_SONGS {
+                self.songs.pop_front();
+            }
+            self.songs.push_back(song);
+        }
+    }
+
+    /// The songs that ended since the last call, and the one that is playing, as far as it is. Without `all`
+    /// not that one if nobody has heard it since: an idle server has nothing to write.
+    pub(crate) fn take_songs(&mut self, now: Now, all: bool) -> Vec<Play> {
+        self.advance(now);
+        let mut songs = Vec::from(std::mem::take(&mut self.songs));
+        if let Some(song) = self.song.as_ref().filter(|_| all || !self.song_known) {
+            songs.push(Play {
+                end: now.wall.max(song.start),
+                ..song.clone()
+            });
+        }
+        self.song_known = true;
+        songs
     }
 
     /// What was added up since the last call: when each hour began, in seconds since 1970.
@@ -182,6 +260,56 @@ mod tests {
         a.join(at(400));
         a.leave(at(450), 400);
         assert_eq!(a.listened(at(600)), 100);
+    }
+
+    #[test]
+    fn songs_have_their_listeners() {
+        let title = |t: &str| Title {
+            display: t.into(),
+            ..Title::default()
+        };
+        let mut a = Account::default();
+        a.join(at(0));
+        a.song(at(1000), Some(title("one")), false);
+        a.join(at(3000));
+        a.leave(at(4000), 0);
+        let play = |t: &str, start, end, listeners, ms| Play {
+            title: title(t),
+            start: TEN + start,
+            end: TEN + end,
+            listeners,
+            ms,
+        };
+        // Until now, and then again with what came since.
+        assert_eq!(
+            a.take_songs(at(5000), true),
+            [play("one", 1000, 5000, 2, 5000)]
+        );
+        a.song(at(6000), Some(title("one!")), true);
+        a.song(at(7000), Some(title("two")), false);
+        a.song(at(9000), None, false);
+        a.leave(at(10_000), 3000);
+        let both = [
+            play("one!", 1000, 7000, 2, 7000),
+            play("two", 7000, 9000, 1, 2000),
+        ];
+        assert_eq!(a.take_songs(at(11_000), true), both);
+        assert_eq!((a.take_songs(at(12_000), true), a.title()), (vec![], None));
+        // Nobody listens, and it was on air all the same.
+        a.song(at(13_000), Some(title("three")), false);
+        assert_eq!(
+            a.take_songs(at(14_000), true),
+            [play("three", 13_000, 14_000, 0, 0)]
+        );
+        assert_eq!(a.take_songs(at(15_000), false), [], "nothing new");
+        assert_eq!(a.take_songs(at(15_000), true).len(), 1);
+        a.join(at(15_000));
+        assert_eq!(a.take_songs(at(15_000), false).len(), 1);
+        assert_eq!(a.take_songs(at(15_001), false).len(), 1, "it goes on");
+        for _ in 0..3000 {
+            a.song(at(15_000), Some(title("x")), false);
+        }
+        assert_eq!(a.take_songs(at(15_000), true).len(), MAX_SONGS + 1);
     }
 
     /// Against the slow way: each listener alone, second by second.

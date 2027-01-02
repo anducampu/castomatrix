@@ -142,6 +142,34 @@ pub struct Period {
     pub bytes: u64,
 }
 
+/// `GET /stats/songs`
+#[derive(Debug, Serialize)]
+pub struct Songs {
+    /// The newest first.
+    pub songs: Vec<Song>,
+    /// Ask again with `cursor` set to this for more; `None`: these were the last.
+    pub next: Option<String>,
+}
+
+/// A song on a mount.
+#[derive(Debug, Serialize)]
+pub struct Song {
+    pub start: String,
+    /// Or now, if it is still playing.
+    pub end: String,
+    pub mount: String,
+    /// `Artist - Title`, as players show it.
+    pub display_title: String,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub album: Option<String>,
+    pub isrc: Option<String>,
+    /// How many heard some of it.
+    pub listeners: u64,
+    /// By all together.
+    pub listened_ms: u64,
+}
+
 /// `PATCH /mounts/{mount}/listeners` takes this.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

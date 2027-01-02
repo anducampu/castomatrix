@@ -74,7 +74,7 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 /// Hours with two decimals, rounded down.
-fn in_hours(ms: u64) -> String {
+pub(crate) fn in_hours(ms: u64) -> String {
     let hundredths = ms / 36_000;
     format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }

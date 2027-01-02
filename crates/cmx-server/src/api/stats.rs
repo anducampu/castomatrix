@@ -1,11 +1,12 @@
-//! `GET /api/v1/stats/hours`: how long people listened, by mount and hour, day or month.
+//! `GET /api/v1/stats/hours` and `/stats/songs`: how long people listened, by mount and hour, day or month, and
+//! to which songs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cmx_api::answers::{By, Hours, Period};
+use cmx_api::answers::{By, Hours, Period, Song, Songs};
 use cmx_audit::time;
-use cmx_auth::stats::{Hour, Totals};
+use cmx_auth::stats::{Hour, Place, SongQuery, Totals};
 use cmx_icy::query;
 use cmx_icy::request::RequestHead;
 
@@ -108,7 +109,7 @@ pub(super) async fn hours(head: &RequestHead, ctx: &Arc<Ctx>) -> Vec<u8> {
     };
     // An hour belongs to the time it began in.
     let (from, to) = (w.since.div_ceil(1000), w.until.div_ceil(1000));
-    let read = crate::statistics::read(ctx, move |stats| {
+    let read = crate::statistics::read(ctx, true, move |stats| {
         stats.hours(from, to, |h| sum.add(h))?;
         Ok(sum)
     });
@@ -138,6 +139,75 @@ pub(super) async fn hours(head: &RequestHead, ctx: &Arc<Ctx>) -> Vec<u8> {
     ok(head, &answer)
 }
 
+fn wanted_songs(head: &RequestHead) -> Result<SongQuery, &'static str> {
+    let mut wanted = SongQuery {
+        until: u64::MAX,
+        limit: cmx_api::DEFAULT_PAGE,
+        ..SongQuery::default()
+    };
+    for (key, value) in head.query.as_deref().map(query::parse).unwrap_or_default() {
+        let value = std::str::from_utf8(&value).map_err(|_| "the query is not UTF-8")?;
+        match &*key {
+            "since" => wanted.since = time::parse(value).ok_or(WHEN)?,
+            "until" => wanted.until = time::parse(value).ok_or(WHEN)?,
+            "mount" => wanted.mount = Some(value.to_owned()),
+            "cursor" => {
+                let place = parse_cursor(value).ok_or("cursor must be the next of an answer")?;
+                wanted.after = Some(place);
+            }
+            "limit" => {
+                let limit = value.parse().ok();
+                wanted.limit = limit
+                    .filter(|n| (1..=cmx_api::MAX_PAGE).contains(n))
+                    .ok_or("limit must be a number from 1 to 1000")?;
+            }
+            _ => return Err("the query may have since, until, mount, limit and cursor"),
+        }
+    }
+    Ok(wanted)
+}
+
+/// `1799056800000_/live`
+fn parse_cursor(text: &str) -> Option<Place> {
+    let (start, mount) = text.split_once('_')?;
+    let digits =
+        !start.is_empty() && start.len() <= 15 && start.bytes().all(|b| b.is_ascii_digit());
+    let start = digits.then(|| start.parse().ok())??;
+    cmx_core::path::check_path(mount).ok()?;
+    Some((start, mount.to_owned()))
+}
+
+pub(super) async fn songs(head: &RequestHead, ctx: &Arc<Ctx>) -> Vec<u8> {
+    let wanted = match wanted_songs(head) {
+        Ok(wanted) => wanted,
+        Err(e) => return error(head, 400, "Bad Request", "invalid_field", e),
+    };
+    // Later pages are older, so nothing new can be in them.
+    let fresh = wanted.after.is_none();
+    let read = crate::statistics::read(ctx, fresh, move |stats| stats.songs(&wanted));
+    let (found, next) = match read.await {
+        Ok(found) => found,
+        Err(e) => return not_read(head, e),
+    };
+    let songs = found.into_iter().map(|s| Song {
+        start: time::format(s.start),
+        end: time::format(s.end),
+        mount: s.mount,
+        display_title: s.title.display,
+        artist: s.title.artist,
+        title: s.title.title,
+        album: s.title.album,
+        isrc: s.title.isrc,
+        listeners: s.listeners,
+        listened_ms: s.ms,
+    });
+    let answer = Songs {
+        songs: songs.collect(),
+        next: next.map(|(start, mount)| format!("{start}_{mount}")),
+    };
+    ok(head, &answer)
+}
+
 fn not_read(head: &RequestHead, why: NotRead) -> Vec<u8> {
     let unavailable = |code, detail| error(head, 503, "Service Unavailable", code, detail);
     match why {
@@ -159,6 +229,23 @@ fn not_read(head: &RequestHead, why: NotRead) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursors() {
+        assert_eq!(parse_cursor("17_/a_b"), Some((17, "/a_b".into())));
+        for bad in [
+            "",
+            "17",
+            "_/a",
+            "x_/a",
+            "+1_/a",
+            "17_a",
+            "17_/a/../b",
+            "1234567890123456_/a",
+        ] {
+            assert_eq!(parse_cursor(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn periods_begin_in_utc() {

@@ -36,6 +36,8 @@ pub enum Endpoint<'a> {
     Sessions,
     /// `/stats/hours`
     Hours,
+    /// `/stats/songs`
+    Songs,
     /// `/sessions/revoke`
     Revoke,
     /// `/audit`
@@ -108,7 +110,7 @@ const PARTS: [(&str, Part); 4] = [
 
 impl<'a> Endpoint<'a> {
     /// Every kind, with example values, and its path in the description.
-    pub const ALL: [(Endpoint<'static>, &'static str); 19] = [
+    pub const ALL: [(Endpoint<'static>, &'static str); 20] = [
         (Endpoint::Description, "/openapi.json"),
         (Endpoint::Server, "/server"),
         (Endpoint::Mounts, "/mounts"),
@@ -124,6 +126,7 @@ impl<'a> Endpoint<'a> {
         (Endpoint::ListenKey("3VX8R1TC"), "/listen-keys/{id}"),
         (Endpoint::Sessions, "/sessions"),
         (Endpoint::Hours, "/stats/hours"),
+        (Endpoint::Songs, "/stats/songs"),
         (Endpoint::Revoke, "/sessions/revoke"),
         (Endpoint::Audit, "/audit"),
         (Endpoint::Certificates, "/certificates"),
@@ -144,6 +147,7 @@ impl<'a> Endpoint<'a> {
             "listen-keys" => Self::ListenKeys,
             "sessions" => Self::Sessions,
             "stats/hours" => Self::Hours,
+            "stats/songs" => Self::Songs,
             "sessions/revoke" => Self::Revoke,
             "audit" => Self::Audit,
             "certificates" => Self::Certificates,
@@ -167,9 +171,12 @@ impl<'a> Endpoint<'a> {
     pub fn methods(&self) -> &'static [(Method, Need)] {
         match self {
             Self::Description => &[(Method::Get, Need::Nothing)],
-            Self::Server | Self::Mounts | Self::Mount(_) | Self::Certificates | Self::Hours => {
-                &[(Method::Get, Need::View)]
-            }
+            Self::Server
+            | Self::Mounts
+            | Self::Mount(_)
+            | Self::Certificates
+            | Self::Hours
+            | Self::Songs => &[(Method::Get, Need::View)],
             Self::Sessions => &[(Method::Get, Need::Operate)],
             Self::Source(_) => &[
                 (Method::Get, Need::Operate),

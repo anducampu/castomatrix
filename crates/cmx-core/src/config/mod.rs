@@ -291,6 +291,8 @@ pub struct StatisticsConfig {
     pub enabled: bool,
     /// Older hours are deleted.
     pub hours_keep_days: u32,
+    /// Older songs are deleted.
+    pub songs_keep_days: u32,
 }
 
 impl Default for StatisticsConfig {
@@ -298,6 +300,7 @@ impl Default for StatisticsConfig {
         Self {
             enabled: true,
             hours_keep_days: 730,
+            songs_keep_days: 90,
         }
     }
 }
@@ -308,9 +311,13 @@ impl StatisticsConfig {
     }
 
     fn problem(&self) -> Option<String> {
-        let days = self.hours_keep_days;
-        (!(1..=3650).contains(&days))
-            .then(|| format!("statistics.hours_keep_days must be 1 to 3650, not {days}"))
+        [
+            ("hours_keep_days", self.hours_keep_days),
+            ("songs_keep_days", self.songs_keep_days),
+        ]
+        .into_iter()
+        .find(|(_, days)| !(1..=3650).contains(days))
+        .map(|(name, days)| format!("statistics.{name} must be 1 to 3650, not {days}"))
     }
 }
 
@@ -2775,6 +2782,7 @@ mod tests {
         };
         assert_eq!((days("1").unwrap(), days("3650").unwrap()), (1, 3650));
         assert!(days("0").is_err() && days("3651").is_err());
+        assert!(days("5\nsongs_keep_days = 0").is_err());
         let sessions = |more: &str| {
             let text = format!("[[listen]]\naddress = \"127.0.0.1:0\"\n[sessions]\n{more}");
             Config::parse(&text).map(|c| c.sessions)

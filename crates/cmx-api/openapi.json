@@ -1478,6 +1478,89 @@
         }
       }
     },
+    "/stats/songs": {
+      "get": {
+        "operationId": "listSongs",
+        "summary": "Songs and how many heard them, the newest first",
+        "tags": [
+          "listeners"
+        ],
+        "description": "A title counts from when it reaches the server; listeners hear it some seconds later. Who connects again within a song counts twice.",
+        "x-role": "viewer",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Began from this time on: a day or a time in UTC, such as 2027-01-04 or 2027-01-04T19:00:00Z.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Began before this, written the same way.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "query",
+            "description": "Only this mount, such as /live.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many, at most. There may be fewer although next is not null.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Go on where an answer ended (its next). Keep the other parameters.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A part of the songs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Songs"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/sessions/revoke": {
       "post": {
         "operationId": "revokeSessions",
@@ -3894,6 +3977,103 @@
             "type": "integer",
             "minimum": 0,
             "description": "Sound sent."
+          }
+        }
+      },
+      "Songs": {
+        "type": "object",
+        "description": "Songs that were on air.",
+        "required": [
+          "songs",
+          "next"
+        ],
+        "properties": {
+          "songs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Song"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ask again with cursor set to this. null: there are no more."
+          }
+        }
+      },
+      "Song": {
+        "type": "object",
+        "description": "A song on a mount. After a restart of the server within a song there are two.",
+        "required": [
+          "start",
+          "end",
+          "mount",
+          "display_title",
+          "artist",
+          "title",
+          "album",
+          "isrc",
+          "listeners",
+          "listened_ms"
+        ],
+        "properties": {
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it began."
+          },
+          "end": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it ended, or now if it is still playing."
+          },
+          "mount": {
+            "type": "string",
+            "description": "The mount that was asked for. If its fallback was heard, this is the fallback's song."
+          },
+          "display_title": {
+            "type": "string",
+            "description": "Artist - Title, as players show it."
+          },
+          "artist": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "If the encoder sends it by itself."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "If the encoder sends it by itself."
+          },
+          "album": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "If it is known."
+          },
+          "isrc": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tag ISRC, if it was sent."
+          },
+          "listeners": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How many heard some of it."
+          },
+          "listened_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Time listened, by all together, in milliseconds."
           }
         }
       }

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cmx_cli::{audit, hash_password, hours, import, listen_key, listener_token, sessions, token};
+use cmx_cli::{
+    audit, hash_password, hours, import, listen_key, listener_token, sessions, songs, token,
+};
 use cmx_core::config::{Config, Warning};
 use logging::LogFormat;
 
@@ -61,6 +63,8 @@ enum Command {
     Sessions(sessions::Args),
     /// Show how long people listened, by mount and hour, day or month (as root).
     Hours(hours::Args),
+    /// Show the songs, and how many heard them (as root).
+    Songs(songs::Args),
     /// Show the audit log: who was on air, who changed what, refused logins (as root).
     Audit(audit::Args),
 }
@@ -125,6 +129,7 @@ fn main() -> Result<()> {
         Command::ListenKey(args) => listen_key::run(args),
         Command::Sessions(args) => sessions::run(args),
         Command::Hours(args) => hours::run(args),
+        Command::Songs(args) => songs::run(args),
         Command::Audit(args) => audit::run(args),
     }
 }

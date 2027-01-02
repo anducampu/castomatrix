@@ -2867,3 +2867,83 @@ async fn without_records_the_answer_says_so() {
     assert_eq!(answer["sessions"], serde_json::json!([]));
     assert!(!desk.dir.join("sessions").exists());
 }
+
+#[tokio::test]
+async fn songs_have_the_listeners_who_heard_them() {
+    let (platform, desk) = (Platform::new(), Desk::new("songs"));
+    let more =
+        "[[mount]]\npath = \"/off-air\"\nsource_password_env = \"PW\"\nfallback = \"/open\"\n";
+    let srv = desk.start(&platform, more).await;
+    srv.source("/open").await;
+    let set = |artist: &str, title: &str, isrc: Option<&str>| {
+        let mut m = cmx_meta::Metadata {
+            artist: Some(artist.into()),
+            title: Some(title.into()),
+            ..cmx_meta::Metadata::default()
+        };
+        m.tags
+            .extend(isrc.map(|i| ("ISRC".to_owned(), i.to_owned())));
+        srv.mounts.update_metadata("/open", m).unwrap();
+    };
+    set("Ana", "First", Some("RO-X01-27-00001"));
+    sleep(Duration::from_millis(1100)).await;
+    let _one = srv.get(1, "/open", "").await;
+    let _fallback = srv.get(2, "/off-air", "").await;
+    sleep(Duration::from_millis(1100)).await;
+    set("Bo", "Second", None);
+    sleep(Duration::from_millis(1500)).await;
+    let _two = srv.get(3, "/open", "").await;
+    sleep(Duration::from_millis(300)).await;
+
+    let songs = async |query: &str| {
+        let (status, answer) = ask_json(&srv, &desk.viewer, &format!("/stats/songs{query}")).await;
+        assert_eq!(status, 200, "{answer}");
+        fits(&answer, "Songs");
+        answer
+    };
+    let short = |answer: &serde_json::Value| {
+        let all = answer["songs"].as_array().unwrap().iter();
+        // The title that the test's source starts with is there for a moment.
+        let all = all.filter(|s| s["display_title"] != "Secret Song");
+        all.map(|s| {
+            format!("{} {} {}", s["mount"], s["display_title"], s["listeners"]).replace('"', "")
+        })
+        .collect::<Vec<_>>()
+    };
+    let open = songs("?mount=/open").await;
+    assert_eq!(short(&open), ["/open Bo - Second 2", "/open Ana - First 1"]);
+    assert_eq!(
+        short(&songs("?mount=/off-air").await),
+        ["/off-air Bo - Second 1", "/off-air Ana - First 1"],
+        "what they heard, not what the mount would send"
+    );
+    let first = &open["songs"][1];
+    assert_eq!(
+        (&first["artist"], &first["isrc"]),
+        (&"Ana".into(), &"RO-X01-27-00001".into())
+    );
+    assert_eq!(first["end"], open["songs"][0]["start"]);
+    let ms = first["listened_ms"].as_u64().unwrap();
+    assert!((500..3000).contains(&ms), "{ms}");
+    // In pages, the same.
+    let (mut all, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let page = songs(&format!("?limit=1&mount=/open{cursor}")).await;
+        all.extend(short(&page));
+        match page["next"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(all, short(&open));
+    for bad in ["?cursor=x", "?limit=0", "?by=day", "?since=x"] {
+        let (status, answer) = ask_json(&srv, &desk.viewer, &format!("/stats/songs{bad}")).await;
+        assert_eq!(
+            (status, &answer["error"]),
+            (400, &"invalid_field".into()),
+            "{bad}"
+        );
+    }
+    let (status, _) = ask_json(&srv, &desk.site, "/stats/songs").await;
+    assert_eq!(status, 403);
+}
