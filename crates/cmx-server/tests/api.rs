@@ -319,6 +319,43 @@ impl Srv {
     }
 }
 
+/// Two stations on one server: neither learns the other's titles and numbers.
+#[tokio::test]
+async fn a_token_for_some_mounts_sees_no_others() {
+    let srv = start("own", "").await;
+    srv.source("/live", BASIC).await;
+    let tokens = srv.one_of_each().await;
+    for (name, live, auto) in [
+        ("operator-live", true, false),
+        ("operator-auto", false, true),
+        ("operator", true, true),
+        ("viewer", true, true),
+        ("admin", true, true),
+    ] {
+        let a = srv.ask("GET", "/api/v1/mounts", &tokens[name], "").await;
+        let a = a.json();
+        let listed = |m: &str| {
+            a["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["mount"] == m)
+        };
+        assert_eq!(
+            (listed("/live"), listed("/auto")),
+            (live, auto),
+            "{name}: {a}"
+        );
+        for (mount, sees) in [("/live", live), ("/auto", auto)] {
+            let path = cmx_api::mount_url(mount);
+            let a = srv.ask("GET", &path, &tokens[name], "").await;
+            assert_eq!(a.status, if sees { 200 } else { 404 }, "{name} {mount}");
+            // As for one that doesn't exist.
+            assert!(sees || a.error() == "unknown_mount", "{}", a.body);
+        }
+    }
+}
+
 /// Every endpoint and method with every role. What a role may do is written down here once more,
 /// so that a slip in the table of `cmx-api` shows.
 #[tokio::test]
@@ -349,7 +386,7 @@ async fn every_role_gets_what_it_may_and_nothing_else() {
                     assert_eq!(a.status, expected, "{what}");
                 } else if *name == "operator-auto"
                     && endpoint.mount().is_some()
-                    && *need == Need::Operate
+                    && matches!(need, Need::View | Need::Operate)
                 {
                     assert_eq!(a.error(), "unknown_mount", "{what}");
                 } else {

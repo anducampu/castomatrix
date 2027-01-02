@@ -245,6 +245,7 @@ pub(crate) async fn answer(r: Request<'_>, ctx: &Ctx) -> Vec<u8> {
         Ok(who) => who,
         Err(answer) => return answer,
     };
+    let mount = mount.filter(|m| who.sees(&m.path));
     let unknown = || bad("Source does not exist");
     let missing = || bad("Missing parameter");
     let body = match (r.endpoint, &name, &mount) {
@@ -252,7 +253,7 @@ pub(crate) async fn answer(r: Request<'_>, ctx: &Ctx) -> Vec<u8> {
             return unknown();
         }
         ("stats", ..) => show::stats(head, r.listen, r.https, mount.as_ref(), &who, ctx),
-        ("listmounts", ..) => show::mounts(None, ctx),
+        ("listmounts", ..) => show::mounts(None, &who, ctx),
         (_, None, _) => return missing(),
         (_, _, None) => return unknown(),
         ("listclients", _, Some(m)) => {
@@ -270,7 +271,7 @@ pub(crate) async fn answer(r: Request<'_>, ctx: &Ctx) -> Vec<u8> {
         }
         ("moveclients", _, Some(m)) => match param("destination") {
             // Icecast says which mounts there are.
-            None => show::mounts(Some(m), ctx),
+            None => show::mounts(Some(m), &who, ctx),
             Some(to) => return move_listeners(head, m, &to, &who, ctx).await,
         },
         (_, _, Some(m)) => {

@@ -17,7 +17,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | Role | May |
 | --- | --- |
 | `viewer` | see the server and its mounts, listening hours and songs |
-| `operator` | that, and on its mounts: see the source, the listeners and the records of those who left, end them, set titles |
+| `operator` | that, but of its own mounts only (all, if the token names none), and there: see the source, the listeners and the records of those who left, end them, set titles |
 | `keys` | on its mounts: manage the listen keys, and end all streams of a user. Nothing else |
 | `admin` | everything, on every mount: also certificates, tokens and reloads |
 
@@ -39,7 +39,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | --- | --- | --- |
 | `GET /openapi.json` | the description | none |
 | `GET /server` | version, uptime, connections, listeners | `viewer` |
-| `GET /mounts`, `GET /mounts/{mount}` | on air or not, format, title, listeners, what is played instead | `viewer` |
+| `GET /mounts`, `GET /mounts/{mount}` | on air or not, format, title, listeners, what is played instead. A token for some mounts sees only those | `viewer` |
 | `GET /mounts/{mount}/source` | who is on air, from where, since when | `operator` |
 | `DELETE /mounts/{mount}/source` | ends the source; listeners move to the fallback | `operator` |
 | `GET /mounts/{mount}/listeners` | who listens: address, player, user, since when | `operator` |
@@ -260,8 +260,8 @@ For tools that were made for Icecast, in the format of Icecast 2.4.4 (XML). For 
 
 | Address | What it does | Role |
 | --- | --- | --- |
-| `/admin/stats`, `/admin/stats?mount=/live` | numbers of the server and of each mount on air | `viewer` |
-| `/admin/listmounts` | the mounts on air | `viewer` |
+| `/admin/stats`, `/admin/stats?mount=/live` | numbers of the server and of each mount on air that the token is for | `viewer` |
+| `/admin/listmounts` | the mounts on air, likewise | `viewer` |
 | `/admin/listclients?mount=/live` | who listens, with IDs | `operator` |
 | `/admin/killclient?mount=/live&id=…` | disconnects a listener | `operator` |
 | `/admin/killsource?mount=/live` | ends the source | `operator` |

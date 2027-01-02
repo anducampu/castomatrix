@@ -63,7 +63,7 @@ pub(super) fn stats(
     x.number("stats", 0);
     x.number("stats_connections", 0);
     for m in &mounts {
-        if only.is_none_or(|o| Arc::ptr_eq(o, m)) {
+        if only.is_none_or(|o| Arc::ptr_eq(o, m)) && who.sees(&m.path) {
             mount(&mut x, m, &authority, scheme, who, ctx);
         }
     }
@@ -125,8 +125,8 @@ fn mount(x: &mut Xml, m: &MountRuntime, authority: &str, scheme: &str, who: &Who
     x.close("source");
 }
 
-/// The mounts on air; `but`: except this one, to which listeners could be moved from there.
-pub(super) fn mounts(but: Option<&MountRuntime>, ctx: &Ctx) -> String {
+/// The mounts on air that `who` may see; `but`: except this one, to which listeners could be moved from there.
+pub(super) fn mounts(but: Option<&MountRuntime>, who: &Who, ctx: &Ctx) -> String {
     let mut x = Xml::new();
     x.open("icestats");
     if let Some(m) = but {
@@ -135,7 +135,7 @@ pub(super) fn mounts(but: Option<&MountRuntime>, ctx: &Ctx) -> String {
     for m in ctx.mounts.sorted() {
         let Some(info) = m
             .live_info()
-            .filter(|_| but.is_none_or(|b| b.path != m.path))
+            .filter(|_| but.is_none_or(|b| b.path != m.path) && who.sees(&m.path))
         else {
             continue;
         };

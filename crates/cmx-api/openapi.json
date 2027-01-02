@@ -328,6 +328,7 @@
       "get": {
         "operationId": "listMounts",
         "summary": "All mounts",
+        "description": "A token for some mounts sees only theirs.",
         "tags": [
           "mounts"
         ],
@@ -367,6 +368,7 @@
       "get": {
         "operationId": "getMount",
         "summary": "One mount",
+        "description": "A token for some mounts sees only theirs.",
         "tags": [
           "mounts"
         ],

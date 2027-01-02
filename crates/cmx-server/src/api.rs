@@ -74,6 +74,12 @@ impl Who {
         mounts.filter(|m| !m.is_empty())
     }
 
+    /// Whether it may know of this mount, and how many listen: a token for some mounts may be one
+    /// station's of several.
+    pub(crate) fn sees(&self, mount: &str) -> bool {
+        self.only().is_none_or(|own| own.iter().any(|m| m == mount))
+    }
+
     fn token(&self) -> Option<Arc<Token>> {
         match self {
             Self::Local | Self::Password(_) => None,
@@ -344,7 +350,7 @@ where
         None => None,
         Some(path) => {
             let permission = endpoint.need(head.method).and_then(|n| n.permission(path));
-            let allowed = permission.is_some_and(|p| who.may(p));
+            let allowed = permission.is_some_and(|p| who.may(p)) && who.sees(path);
             // Not told apart: a token doesn't learn what else there is.
             match ctx.mounts.get(path).filter(|_| allowed) {
                 Some(m) => Some(m),
@@ -354,7 +360,7 @@ where
     };
     match (endpoint, head.method, mount) {
         (Endpoint::Server, ..) => ok(head, &show::server(&ctx.cfg(), ctx)),
-        (Endpoint::Mounts, ..) => json(head, 200, "OK", &show::mounts(ctx)),
+        (Endpoint::Mounts, ..) => json(head, 200, "OK", &show::mounts(who, ctx)),
         (Endpoint::Mount(_), _, Some(m)) => json(head, 200, "OK", &show::mount(&m, ctx)),
         (Endpoint::Source(_), Method::Get | Method::Head, Some(m)) => show::source(head, &m),
         (Endpoint::Source(_), _, Some(m)) => people::end_source(head, &m, who, ctx),

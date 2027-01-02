@@ -154,7 +154,7 @@ it is the `Bearer` token. The changes apply at once, without a reload.
 | `metadata` | set the titles of the named mounts, nothing else: for playout software |
 | `viewer` | see the server and its mounts through the [REST API](API.md) |
 | `keys` | make, list, change and revoke [listen keys](#private-mounts-listen-keys-for-radios-and-apps) for the named mounts, nothing else: for your website. Here a mount can be `/premium/*` |
-| `operator` | that, and on the named mounts: see and end the source and listeners, set titles |
+| `operator` | see the server and the named mounts, as `viewer` does, and there: see and end the source and listeners, set titles |
 | `admin` | everything, on every mount, also publish |
 
 - **Revoked:** a source that uses the token is cut off at once, and listeners move to the fallback.

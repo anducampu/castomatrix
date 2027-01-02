@@ -407,6 +407,19 @@ async fn who_may() {
             assert_eq!(ask(target, token).await.0, status, "{target}");
         }
     }
+    // A token for another mount doesn't learn what is on this one.
+    for target in ["stats", "listmounts"] {
+        for (token, sees) in [(&viewer, true), (&here, true), (&there, false)] {
+            let answer = ask(target, token).await.1;
+            assert_eq!(
+                answer.contains("<source mount=\"/live\">"),
+                sees,
+                "{answer}"
+            );
+        }
+    }
+    assert_eq!(ask("stats?mount=/live", &here).await.0, 200);
+    assert_eq!(ask("stats?mount=/live", &there).await.0, 400);
     // Addresses only for whom they are listed.
     assert!(ask("stats", &here).await.1.contains("<source_ip>"));
     assert!(!ask("stats", &viewer).await.1.contains("<source_ip>"));

@@ -9,7 +9,7 @@ use cmx_auth::unix_now;
 use cmx_core::config::Config;
 use cmx_icy::request::RequestHead;
 
-use super::{error, ok};
+use super::{Who, error, ok};
 use crate::conn::Ctx;
 use crate::mounts::MountRuntime;
 use crate::response::rfc3339_date;
@@ -43,9 +43,11 @@ pub(super) fn server<'a>(cfg: &'a Config, ctx: &Ctx) -> Server<'a> {
     }
 }
 
-/// `{"mounts": [...]}`, by path.
-pub(super) fn mounts(ctx: &Ctx) -> String {
-    let all: Vec<String> = ctx.mounts.sorted().iter().map(|m| mount(m, ctx)).collect();
+/// `{"mounts": [...]}`, by path: those that `who` may see.
+pub(super) fn mounts(who: &Who, ctx: &Ctx) -> String {
+    let mounts = ctx.mounts.sorted();
+    let own = mounts.iter().filter(|m| who.sees(&m.path));
+    let all: Vec<String> = own.map(|m| mount(m, ctx)).collect();
     format!("{{\"mounts\":[{}]}}", all.join(","))
 }
 
