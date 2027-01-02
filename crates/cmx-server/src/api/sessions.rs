@@ -1,0 +1,184 @@
+//! Ending all streams of a user, a signed token or a listen key at once.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use bytes::BytesMut;
+use cmx_api::answers::{Revoke, Revoked};
+use cmx_audit::{Event, Record};
+use cmx_auth::revoked::{Revocation, Whom};
+use cmx_auth::{ChangeError, Tokens, unix_now};
+use cmx_icy::request::RequestHead;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use super::show::date;
+use super::tokens::{failed, no_body, open};
+use super::{Who, error, listen_keys, ok, read_json};
+use crate::conn::Ctx;
+
+pub(super) async fn revoke<S>(
+    stream: &mut S,
+    head: &RequestHead,
+    body: BytesMut,
+    who: &Who,
+    ctx: &Arc<Ctx>,
+) -> Vec<u8>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let tokens = match open(head, ctx) {
+        Ok(tokens) => tokens,
+        Err(answer) => return answer,
+    };
+    let asked: Revoke = match read_json(stream, head, body, ctx).await {
+        Ok(Some(asked)) => asked,
+        Ok(None) => return no_body(head),
+        Err(answer) => return answer,
+    };
+    let keys_too = asked.listen_keys;
+    let done = match (asked.sub, asked.jti, asked.listen_key) {
+        (Some(sub), None, None) => by_sub(tokens, sub, keys_too, who, ctx).await,
+        (None, Some(jti), None) if !keys_too => {
+            let whom = Whom::Token(jti.into());
+            let ended = signed(tokens, whom, who.clone(), ctx).await;
+            ended.map(|e| answer(None, Some(&e)))
+        }
+        (None, None, Some(id)) if !keys_too => {
+            let ended = listen_keys::end(tokens, &id, who, ctx).await;
+            ended.map(|n| Revoked {
+                listen_keys_revoked: 1,
+                ..answer(Some(n), None)
+            })
+        }
+        _ => {
+            let detail = "send one of sub, jti and listen_key; listen_keys goes with sub only";
+            return error(head, 400, "Bad Request", "invalid_field", detail);
+        }
+    };
+    match done {
+        Ok(answer) => ok(head, &answer),
+        Err(e) => failed(head, &e),
+    }
+}
+
+fn answer(disconnected: Option<usize>, by: Option<&Ended>) -> Revoked {
+    Revoked {
+        disconnected,
+        remembered_until: by.map(|e| date(e.revoked.until())),
+        listen_keys_revoked: 0,
+        listen_keys_left: 0,
+    }
+}
+
+async fn by_sub(
+    tokens: Arc<Tokens>,
+    sub: String,
+    keys_too: bool,
+    who: &Who,
+    ctx: &Arc<Ctx>,
+) -> Result<Revoked, ChangeError> {
+    let whom = Whom::Sub(sub.as_str().into());
+    let ended = match signed(Arc::clone(&tokens), whom, who.clone(), ctx).await {
+        // It holds all the same, so the keys go too.
+        Err(ChangeError::RevokedInMemoryOnly(e)) => Err(ChangeError::RevokedInMemoryOnly(e)),
+        Err(e) => return Err(e),
+        Ok(ended) => Ok(ended),
+    };
+    let (all, by) = (Arc::clone(&tokens), who.token());
+    // Looks at every key.
+    let find = move || {
+        let (found, _) = all.listen_keys(by.as_deref(), Some(&sub), None, usize::MAX);
+        found
+    };
+    let found = tokio::task::spawn_blocking(find).await;
+    let found = found.map_err(|_| ChangeError::Failed)?;
+    let (mut gone, mut left) = (0, 0);
+    for key in &found {
+        if keys_too {
+            match listen_keys::end(Arc::clone(&tokens), &key.id, who, ctx).await {
+                Ok(_) => gone += 1,
+                // Somebody else did it meanwhile.
+                Err(ChangeError::NoSuchKey) => {}
+                Err(e) => return Err(e),
+            }
+        } else if !key.is_expired(unix_now()) {
+            left += 1;
+        }
+    }
+    let ended = ended?;
+    Ok(Revoked {
+        listen_keys_revoked: gone,
+        listen_keys_left: left,
+        ..answer(ended.streams, Some(&ended))
+    })
+}
+
+struct Ended {
+    revoked: Arc<Revocation>,
+    /// `None`: nobody counts them.
+    streams: Option<usize>,
+}
+
+/// Refuses what was signed until now, and ends the streams that came with it.
+async fn signed(
+    tokens: Arc<Tokens>,
+    whom: Whom,
+    who: Who,
+    ctx: &Arc<Ctx>,
+) -> Result<Ended, ChangeError> {
+    let server = Arc::clone(ctx);
+    // All of it there: it ends them even if nobody waits for the answer any more.
+    let work = move || {
+        let by = who.token();
+        let (revoked, saved) = tokens.revoke_signed(by.as_deref(), whom, unix_now())?;
+        let streams = cut_off(&server, &revoked);
+        let record = record(&who, &revoked, streams, saved.is_ok(), &server);
+        server.audit.record(record);
+        // The user is in the audit log, which has its own rules for who reads it and for how long.
+        tracing::info!(streams, by = %who, "all streams of a user or signed token ended");
+        saved.map_err(ChangeError::RevokedInMemoryOnly)?;
+        Ok(Ended { revoked, streams })
+    };
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or(Err(ChangeError::Failed))
+}
+
+fn record(
+    who: &Who,
+    revoked: &Revocation,
+    streams: Option<usize>,
+    saved: bool,
+    ctx: &Ctx,
+) -> Record {
+    let mut record = who.record(Event::SessionsRevoked, ctx);
+    match revoked.whom() {
+        Whom::Sub(sub) => record.sub = Some(sub.to_string()),
+        Whom::Token(jti) => record.jti = Some(jti.to_string()),
+    }
+    let mounts = revoked.mounts().unwrap_or_default();
+    record.mounts = mounts.iter().map(ToString::to_string).collect();
+    record.connections = streams.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+    record.reason = (!saved).then_some("not_saved");
+    record
+}
+
+/// Ends the sound and titles of whoever `revoked` is about. Call it after the change: a client that isn't
+/// counted yet looks again once it is.
+fn cut_off(ctx: &Ctx, revoked: &Revocation) -> Option<usize> {
+    let mounts = ctx.mounts.sorted();
+    let streams = match revoked.whom() {
+        Whom::Sub(sub) => {
+            let configs: Vec<_> = mounts.iter().map(|m| m.config()).collect();
+            let groups: BTreeSet<&str> = configs.iter().map(|c| c.user_group()).collect();
+            let on = |path: &str| revoked.is_for(path);
+            Some(ctx.sessions.of_user(groups.into_iter(), sub, on))
+        }
+        Whom::Token(_) => None,
+    };
+    for mount in mounts {
+        if mount.config().is_private() && revoked.is_for(&mount.path) {
+            mount.look_again();
+        }
+    }
+    streams
+}

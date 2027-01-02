@@ -480,6 +480,10 @@ pub(crate) fn render(ctx: &Ctx) -> String {
         }
     }
     callbacks(&mut out, ctx);
+    let name = "castomatrix_revocations";
+    let help = "Users and signed tokens that were revoked and are remembered.";
+    header(&mut out, name, "gauge", help);
+    let _ = writeln!(out, "{name} {}", ctx.mounts.keys().revoked().len());
     header(
         &mut out,
         "castomatrix_audit_lines_total",

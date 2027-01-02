@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use cmx_auth::revoked::Mark;
 use cmx_auth::{ListenKey, Refused, Tokens};
 use cmx_core::config::{AuthMethod, MountConfig};
 
@@ -68,6 +69,8 @@ pub(crate) struct Keyed {
     plain: bool,
     /// `enforce_expiry` of the mount it asked for, when it came.
     ends: bool,
+    /// When it came.
+    mark: Mark,
     counted: Arc<Clients>,
 }
 
@@ -76,6 +79,7 @@ impl Keyed {
         key: Arc<ListenKey>,
         keys: Arc<Tokens>,
         (plain, ends): (bool, bool),
+        mark: Mark,
         clients: &Arc<Clients>,
     ) -> Self {
         let mut by_key = clients.by_key();
@@ -92,6 +96,7 @@ impl Keyed {
             keys,
             plain,
             ends,
+            mark,
             counted: Arc::clone(clients),
         }
     }
@@ -105,14 +110,21 @@ impl Keyed {
         config.takes(AuthMethod::Key)
             && !(self.plain && config.require_tls)
             && self.keys.key_still_opens(&self.key, mount)
+            && !self.is_ended(mount)
             && !(self.ends && self.keys.key_expired(&self.key.id, cmx_auth::unix_now()))
+    }
+
+    /// Whether the streams of its user were ended since it came. It may come again.
+    fn is_ended(&self, mount: &str) -> bool {
+        let sub = self.key.sub.as_deref();
+        sub.is_some_and(|sub| self.keys.revoked().ends(sub, mount, self.mark))
     }
 
     /// The same client on a mount with these `clients`; `None`: it is there already.
     pub(crate) fn on(&self, clients: &Arc<Clients>) -> Option<Self> {
         (!Arc::ptr_eq(&self.counted, clients)).then(|| {
             let (key, keys) = (Arc::clone(&self.key), Arc::clone(&self.keys));
-            Self::new(key, keys, (self.plain, self.ends), clients)
+            Self::new(key, keys, (self.plain, self.ends), self.mark, clients)
         })
     }
 }
@@ -186,6 +198,7 @@ pub(crate) fn admit(
         tracing::debug!(mount = %mount.path, %peer, "listen key not checked: there is no usable state file");
         Denied::Busy
     })?;
+    let mark = keys.revoked().mark();
     match keys.check_key(text, &mount.path, cmx_auth::unix_now()) {
         Ok(key) => {
             tracing::debug!(
@@ -193,7 +206,7 @@ pub(crate) fn admit(
                 "listener came with a listen key"
             );
             let ends = mount.config().enforce_expiry;
-            let keyed = Keyed::new(key, keys, (plain, ends), mount.keyed());
+            let keyed = Keyed::new(key, keys, (plain, ends), mark, mount.keyed());
             Ok(Admitted::by_key(mount, User::Key(keyed)))
         }
         Err(why) => {

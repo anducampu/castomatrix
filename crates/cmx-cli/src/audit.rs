@@ -166,6 +166,8 @@ fn details(e: &Value) -> String {
         let name = e["listen_key"]["name"].as_str().unwrap_or_default();
         out.push(format!("listen key {id} \"{name}\""));
     }
+    out.extend(e["sub"].as_str().map(|s| format!("user \"{s}\"")));
+    out.extend(e["jti"].as_str().map(|t| format!("signed token \"{t}\"")));
     if e["source"].is_object() {
         let source = who(&e["source"]);
         out.push(match e["event"].as_str() {

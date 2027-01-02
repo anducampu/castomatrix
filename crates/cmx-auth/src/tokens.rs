@@ -433,8 +433,8 @@ mod tests {
         ));
         assert_eq!(b.priority(), 50, "what was not saved does not count");
         let user = |sub: &str| Whom::Sub(sub.into());
-        let e = tokens.revoke_signed(None, user("u1"), 5).unwrap_err();
-        assert!(matches!(e, ChangeError::RevokedInMemoryOnly(_)), "{e}");
+        let (_, saved) = tokens.revoke_signed(None, user("u1"), 5).unwrap();
+        assert!(saved.is_err());
         assert!(tokens.revoked().ends("u1", "/live", Mark::default()));
 
         // Room again: no restart needed, and the revocation reaches the file by itself.

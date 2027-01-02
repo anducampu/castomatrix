@@ -31,9 +31,14 @@ fn a_token_is_good_again_if_it_was_signed_later() {
         assert_eq!(refused(Some(issued), NOW), is, "{issued}");
     }
     // Without `iat`: until an old one has run out, as `max_ttl` is then.
-    assert!(refused(None, NOW + TTL + LEEWAY - 1));
-    assert!(!refused(None, NOW + TTL + LEEWAY));
-    assert!(all.refuses(signed(None, all.mark()), "/a", NOW + TTL + LEEWAY, 2 * TTL));
+    assert!(refused(None, NOW + TTL + 2 * LEEWAY - 1));
+    assert!(!refused(None, NOW + TTL + 2 * LEEWAY));
+    assert!(all.refuses(
+        signed(None, all.mark()),
+        "/a",
+        NOW + TTL + 2 * LEEWAY,
+        2 * TTL
+    ));
     // Who was here before goes in any case.
     assert!(all.refuses(signed(Some(NOW + 30), before), "/a", NOW, TTL));
     assert!(all.ends("u1", "/a", before) && !all.ends("u2", "/a", before));

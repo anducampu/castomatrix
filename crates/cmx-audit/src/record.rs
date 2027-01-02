@@ -61,6 +61,8 @@ events! {
     ListenKeyCreated = "listen_key_created",
     ListenKeyChanged = "listen_key_changed",
     ListenKeyRevoked = "listen_key_revoked",
+    /// All streams of a user (`sub`) or a signed token (`jti`).
+    SessionsRevoked = "sessions_revoked",
     /// The state file, with every token's hash.
     StateCopied = "state_copied",
     Reloaded = "reloaded",
@@ -166,6 +168,10 @@ pub struct Record {
     pub token: Option<TokenRef>,
     /// The listen key that was made, changed or revoked, or that was refused.
     pub listen_key: Option<TokenRef>,
+    /// The user whose streams were ended, as the platform calls them.
+    pub sub: Option<String>,
+    /// The same for a signed token.
+    pub jti: Option<String>,
     /// The source that was replaced or ended, or that has the mount.
     pub source: Option<Who>,
     /// Why, as a word for programs.
@@ -211,6 +217,8 @@ impl Record {
             address: None,
             token: None,
             listen_key: None,
+            sub: None,
+            jti: None,
             source: None,
             reason: None,
             detail: None,
@@ -275,6 +283,10 @@ struct Line {
     token: Option<TokenRef>,
     #[serde(skip_serializing_if = "is_none")]
     listen_key: Option<TokenRef>,
+    #[serde(skip_serializing_if = "is_none")]
+    sub: Option<String>,
+    #[serde(skip_serializing_if = "is_none")]
+    jti: Option<String>,
     #[serde(skip_serializing_if = "is_none")]
     source: Option<Who>,
     #[serde(skip_serializing_if = "is_none")]
@@ -351,6 +363,8 @@ impl From<Record> for Line {
             address: r.address,
             token: r.token,
             listen_key: r.listen_key,
+            sub: r.sub,
+            jti: r.jti,
             source: r.source,
             reason: r.reason,
             detail: detail.map(cut),

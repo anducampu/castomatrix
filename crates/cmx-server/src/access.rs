@@ -75,7 +75,7 @@ impl Access {
                 State::Off(e.to_string().into())
             }
             Err(e) => {
-                tracing::error!(dir = %dir.display(), "the state file can't be used, so every access token is refused; passwords work. Solve this, then reload: {e}");
+                tracing::error!(dir = %dir.display(), "the state file can't be used, so every access token is refused, and it is not known which listeners were revoked; passwords and signed tokens work. Solve this, then reload: {e}");
                 State::Unusable(e.to_string().into())
             }
         };

@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use aws_lc_rs::hmac;
+use cmx_auth::listener::Keys;
+use cmx_auth::revoked::Mark;
 use cmx_auth::tier::{InTier, Tiers};
 use cmx_core::config::listener_tokens::MountPattern;
 use cmx_core::config::{CallbackConfig, CallbackFail, CallbackFormat, Config, MountConfig};
@@ -295,6 +297,8 @@ pub(crate) struct Consent {
     /// It came over plain HTTP.
     plain: bool,
     tier: Option<InTier>,
+    /// When the backend was asked.
+    mark: Mark,
     counted: Counted,
 }
 
@@ -327,11 +331,14 @@ impl Consent {
     }
 
     /// Whether it may have what `mount` sends: now, or after something changed.
-    pub(crate) fn may_hear(&self, mount: &str, config: &MountConfig, tiers: &Tiers) -> bool {
+    pub(crate) fn may_hear(&self, mount: &str, config: &MountConfig, keys: &Keys) -> bool {
+        let tiers = keys.tiers();
+        let ended = |sub| keys.revoked().ends(sub, mount, self.mark);
         config
             .asks()
             .is_some_and(|c| c.is_same_backend(&self.settings))
             && !(self.plain && config.require_tls)
+            && !self.sub().is_some_and(ended)
             && match &self.tier {
                 None => *self.mount == *mount || self.names(mount),
                 Some(tier) => self.names(mount) || tiers.opens(tier.name(), mount),
@@ -357,6 +364,7 @@ impl Consent {
             session: self.session.clone(),
             plain: self.plain,
             tier: self.tier.clone(),
+            mark: self.mark,
             counted: Counted::new(clients, self.plain),
         })
     }
@@ -365,7 +373,8 @@ impl Consent {
 /// What became of a question.
 #[derive(Debug, Clone)]
 pub(crate) enum Outcome {
-    Allowed(Arc<Allowed>),
+    /// With when it was asked: before or after the streams of a user were ended.
+    Allowed(Arc<Allowed>, Mark),
     Refused,
     /// The backend can't be reached.
     Down,
@@ -659,7 +668,7 @@ impl Backend {
     /// Lets a client in whom the backend allows, or who can't be asked about if the settings say so.
     pub(crate) fn consent(
         &self,
-        allowed: Arc<Allowed>,
+        (allowed, mark): (Arc<Allowed>, Mark),
         q: Question,
         mount: &Arc<str>,
         clients: &Arc<Clients>,
@@ -673,6 +682,7 @@ impl Backend {
             session: q.session,
             plain,
             tier,
+            mark,
             counted: Counted::new(clients, plain),
         }
     }
@@ -710,10 +720,20 @@ impl Backend {
         let print = self.print(q, peer, true);
         let now = Instant::now();
         let limit = self.settings.timeout.as_std();
+        let keys = ctx.mounts.keys();
+        let mark = keys.revoked().mark();
+        // A "yes" from before its user's streams were ended says nothing any more.
+        let counts = |answer: &Outcome| match answer {
+            Outcome::Allowed(a, asked) => {
+                let ended = |sub: &str| keys.revoked().ends(sub, &self.mount, *asked);
+                !a.sub.as_deref().is_some_and(ended)
+            }
+            _ => true,
+        };
         let known = {
             let state = self.state();
             let down = self.fails_open() && state.down_until.is_some_and(|t| t > now);
-            let answer = state.answers.get(&print, now);
+            let answer = state.answers.get(&print, now).filter(counts);
             answer.or(down.then_some(Outcome::Down))
         };
         if let Some(known) = known {
@@ -777,7 +797,7 @@ impl Backend {
         if let Err(left) = ctx.listener_lockout.check(peer) {
             return Outcome::LockedOut(left);
         }
-        let (outcome, turns) = self.ask(q, peer, print, limit, turns).await;
+        let (outcome, turns) = self.ask(q, peer, (print, mark), limit, turns).await;
         // Before the next from this address gets its turn.
         if matches!(outcome, Outcome::Refused) && q.has_login() {
             self.count_refusal(ctx, q, peer);
@@ -793,7 +813,7 @@ impl Backend {
         &self,
         q: &Question,
         peer: Peer,
-        print: Print,
+        (print, mark): (Print, Mark),
         limit: Duration,
         mut turns: Turns,
     ) -> (Outcome, Option<Turns>) {
@@ -817,7 +837,7 @@ impl Backend {
         self.micros.fetch_add(took, Ordering::Relaxed);
         let now = Instant::now();
         let (outcome, keep) = match answer {
-            Ok(Verdict::Yes(allowed, keep)) => (Outcome::Allowed(Arc::new(allowed)), keep),
+            Ok(Verdict::Yes(allowed, keep)) => (Outcome::Allowed(Arc::new(allowed), mark), keep),
             Ok(Verdict::No) => (Outcome::Refused, REFUSE_FOR),
             Err(why) => {
                 self.count(Count::Failed);

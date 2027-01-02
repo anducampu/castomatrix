@@ -2220,3 +2220,316 @@ async fn the_message_can_be_a_relay_on_demand() {
     assert_eq!((a.status(), denied(&a)), (200, Some("login")));
     assert!(hears(&mut a, 0.5).await.1 > 417);
 }
+
+/// Somebody who may end streams, with tokens for the API and a listen key of `u123`.
+struct Desk {
+    dir: PathBuf,
+    admin: String,
+    /// Of the website: for `/t` only.
+    site: String,
+    viewer: String,
+    /// The ID and the text.
+    key: (String, String),
+}
+
+impl Desk {
+    fn new(test: &str) -> Self {
+        use cmx_auth::Role;
+        let dir = std::env::temp_dir().join(format!("cmx-desk-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tokens = cmx_auth::Tokens::load(cmx_auth::Store::open(&dir).unwrap()).unwrap();
+        let now = cmx_auth::unix_now();
+        let token = |role, mounts: &[&str]| {
+            let new = cmx_auth::NewToken {
+                name: "x".into(),
+                role,
+                mounts: mounts.iter().map(|m| (*m).to_owned()).collect(),
+                priority: None,
+                expires: None,
+            };
+            let (_, secret) = tokens.create(new, now).unwrap();
+            secret.reveal().to_owned()
+        };
+        let new = cmx_auth::NewListenKey {
+            max_streams: None,
+            name: "radio".into(),
+            sub: Some("u123".into()),
+            mounts: vec!["/k".into()],
+            expires: None,
+        };
+        let (key, secret) = tokens.create_key(None, new, now).unwrap();
+        Self {
+            admin: token(Role::Admin, &[]),
+            site: token(Role::Keys, &["/t"]),
+            viewer: token(Role::Viewer, &[]),
+            key: (key.id.clone(), secret.reveal().to_owned()),
+            dir,
+        }
+    }
+
+    async fn start(&self, platform: &Platform, more: &str) -> Srv {
+        let server = format!("state_dir = {:?}", self.dir);
+        let key = "[[mount]]\npath = \"/k\"\nsource_password_env = \"PW\"\naccess = \"private\"\nauth = [\"key\"]\n";
+        let config = platform
+            .config()
+            .replacen("[[mount]]", &format!("{key}[[mount]]"), 1);
+        start_with(
+            "desk",
+            &server,
+            "",
+            "auth_max_failures = 3",
+            &(config + more),
+        )
+        .await
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn end(srv: &Srv, token: &str, body: &str) -> (u16, serde_json::Value) {
+    let request = format!(
+        "POST /api/v1/sessions/revoke HTTP/1.1\r\nHost: localhost\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        bearer(token),
+        body.len()
+    );
+    let a = srv.send("127.0.0.1", &request).await;
+    let status = a.status();
+    (status, serde_json::from_str(&a.body().await).unwrap())
+}
+
+#[tokio::test]
+async fn all_streams_of_a_user_end_at_once() {
+    let (platform, desk) = (Platform::new(), Desk::new("sub"));
+    let srv = desk.start(&platform, "").await;
+    for mount in ["/t", "/both", "/k"] {
+        srv.source(mount).await;
+    }
+    let now = cmx_auth::unix_now();
+    let old = bearer(&platform.sign(|c| c["iat"] = now.into()));
+    let undated = bearer(&platform.good());
+    let other = bearer(&platform.sign(|c| c["sub"] = "u9".into()));
+    let key = format!("/k?key={}", desk.key.1);
+
+    let mut gone = vec![
+        srv.get(1, "/t", &old).await,
+        srv.get(2, "/both", &undated).await,
+        srv.get(2, "/t/metadata", &old).await,
+        srv.get(3, &key, "").await,
+    ];
+    let mut stay = vec![
+        srv.get(4, "/t", &other).await,
+        srv.get(4, "/both", ANA).await,
+    ];
+    for a in gone.iter().chain(&stay) {
+        assert_eq!(a.status(), 200, "{}", a.head);
+    }
+    let (status, answer) = end(&srv, &desk.admin, r#"{"sub": "u123"}"#).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["disconnected"], 3, "titles are no stream: {answer}");
+    assert_eq!(answer["listen_keys_left"], 1);
+    assert_eq!(answer["listen_keys_revoked"], 0);
+    assert!(answer["remembered_until"].is_string());
+    for a in &mut gone {
+        assert!(a.ends().await, "{}", a.head);
+    }
+    for a in &mut stay {
+        assert!(!a.ends().await, "{}", a.head);
+    }
+
+    // The old links are dead on every channel, and lock nobody out.
+    for path in channels("/t") {
+        for token in [&old, &undated] {
+            assert_eq!(srv.get(1, &path, token).await.status(), 401, "{path}");
+        }
+    }
+    // A new one works, and so does the key, which was left.
+    let new = bearer(&platform.sign(|c| c["iat"] = (now + 30).into()));
+    assert_eq!(srv.get(1, "/t", &new).await.status(), 200);
+    let mut radio = srv.get(3, &key, "").await;
+    assert_eq!(radio.status(), 200);
+    assert_eq!(srv.metric("castomatrix_revocations").await, 1);
+
+    let (status, answer) = end(&srv, &desk.admin, r#"{"sub": "u123", "listen_keys": true}"#).await;
+    assert_eq!((status, &answer["listen_keys_revoked"]), (200, &1.into()));
+    assert_eq!(answer["listen_keys_left"], 0);
+    assert!(radio.ends().await);
+    assert_eq!(srv.get(3, &key, "").await.status(), 401);
+    // Nobody of that name is there.
+    let (status, answer) = end(&srv, &desk.admin, r#"{"sub": "nobody"}"#).await;
+    assert_eq!((status, &answer["disconnected"]), (200, &0.into()));
+}
+
+#[tokio::test]
+async fn one_token_or_listen_key_ends() {
+    let (platform, desk) = (Platform::new(), Desk::new("jti"));
+    let srv = desk.start(&platform, "").await;
+    for mount in ["/t", "/k"] {
+        srv.source(mount).await;
+    }
+    let now = cmx_auth::unix_now();
+    let sign = |jti: &str| {
+        bearer(&platform.sign(|c| {
+            c["jti"] = jti.into();
+            c["iat"] = (now + 30).into();
+        }))
+    };
+    let (one, two) = (sign("t-1"), sign("t-2"));
+    let mut first = srv.get(1, "/t", &one).await;
+    let mut second = srv.get(1, "/t", &two).await;
+    let (status, answer) = end(&srv, &desk.admin, r#"{"jti": "t-1"}"#).await;
+    assert_eq!(status, 200);
+    assert!(answer["disconnected"].is_null(), "{answer}");
+    assert!(first.ends().await && !second.ends().await);
+    assert_eq!(srv.get(1, "/t", &one).await.status(), 401);
+    assert_eq!(srv.get(1, "/t", &two).await.status(), 200);
+
+    let key = format!("/k?key={}", desk.key.1);
+    let mut radio = srv.get(3, &key, "").await;
+    let body = format!(r#"{{"listen_key": "{}"}}"#, desk.key.0);
+    // Not one of the website's.
+    assert_eq!(end(&srv, &desk.site, &body).await.0, 404);
+    let (status, answer) = end(&srv, &desk.admin, &body).await;
+    assert_eq!((status, &answer["disconnected"]), (200, &1.into()));
+    assert!(answer["remembered_until"].is_null());
+    assert!(radio.ends().await);
+    assert_eq!(srv.get(3, &key, "").await.status(), 401);
+    assert_eq!(end(&srv, &desk.admin, &body).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_website_ends_streams_on_its_own_mounts_only() {
+    let (platform, desk) = (Platform::new(), Desk::new("site"));
+    let srv = desk.start(&platform, "").await;
+    for mount in ["/t", "/both", "/k"] {
+        srv.source(mount).await;
+    }
+    let old = bearer(&platform.sign(|c| c["iat"] = cmx_auth::unix_now().into()));
+    let mut own = srv.get(1, "/t", &old).await;
+    let mut others = srv.get(1, "/both", &old).await;
+    let (status, answer) = end(&srv, &desk.site, r#"{"sub": "u123", "listen_keys": true}"#).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["disconnected"], 1);
+    assert_eq!(answer["listen_keys_revoked"], 0, "it is another's");
+    assert!(own.ends().await && !others.ends().await);
+    assert_eq!(srv.get(1, "/t", &old).await.status(), 401);
+    assert_eq!(srv.get(1, "/both", &old).await.status(), 200);
+    let key = format!("/k?key={}", desk.key.1);
+    assert_eq!(srv.get(3, &key, "").await.status(), 200);
+
+    assert_eq!(end(&srv, &desk.viewer, r#"{"sub": "u123"}"#).await.0, 403);
+    for bad in [
+        "{}",
+        r#"{"sub": "a", "jti": "b"}"#,
+        r#"{"jti": "a", "listen_keys": true}"#,
+        r#"{"sub": ""}"#,
+        r#"{"sub": "a\u0000b"}"#,
+        r#"{"sub": 1}"#,
+        r#"{"user": "a"}"#,
+    ] {
+        assert_eq!(end(&srv, &desk.admin, bad).await.0, 400, "{bad}");
+    }
+}
+
+/// The program that ended them may have been restarted for just that.
+#[tokio::test]
+async fn a_restart_or_reload_opens_no_old_link() {
+    let (platform, desk) = (Platform::new(), Desk::new("restart"));
+    let old = bearer(&platform.sign(|c| c["iat"] = cmx_auth::unix_now().into()));
+    let srv = desk.start(&platform, "").await;
+    srv.source("/t").await;
+    assert_eq!(end(&srv, &desk.admin, r#"{"sub": "u123"}"#).await.0, 200);
+    srv.reload(
+        &srv.config
+            .replace("auth_max_failures = 3", "auth_max_failures = 4"),
+    )
+    .await;
+    assert_eq!(srv.get(1, "/t", &old).await.status(), 401);
+    drop(srv);
+    // The file is free once the old server is gone.
+    let mut srv = None;
+    for _ in 0..50 {
+        sleep(Duration::from_millis(100)).await;
+        let new = desk.start(&platform, "").await;
+        if new.metric("castomatrix_revocations").await == 1 {
+            srv = Some(new);
+            break;
+        }
+    }
+    let srv = srv.expect("the list is read again");
+    srv.source("/t").await;
+    assert_eq!(srv.get(1, "/t", &old).await.status(), 401);
+}
+
+/// Whoever is half in when the streams end must not be forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_slips_in_while_the_streams_end() {
+    let (platform, desk) = (Platform::new(), Desk::new("race"));
+    let srv = Arc::new(desk.start(&platform, "").await);
+    srv.source("/t").await;
+    let old = bearer(&platform.sign(|c| c["iat"] = cmx_auth::unix_now().into()));
+    let mut coming = tokio::task::JoinSet::new();
+    for i in 0..50 {
+        let (srv, old) = (Arc::clone(&srv), old.clone());
+        coming.spawn(async move {
+            sleep(Duration::from_millis(i)).await;
+            srv.get(u8::try_from(i).unwrap(), "/t", &old).await
+        });
+    }
+    sleep(Duration::from_millis(25)).await;
+    assert_eq!(end(&srv, &desk.admin, r#"{"sub": "u123"}"#).await.0, 200);
+    let (mut let_in, mut refused) = (Vec::new(), 0);
+    while let Some(a) = coming.join_next().await {
+        let a = a.unwrap();
+        match a.status() {
+            200 => let_in.push(a),
+            401 => refused += 1,
+            n => panic!("{n}"),
+        }
+    }
+    assert!(refused > 0);
+    for a in &mut let_in {
+        assert!(a.ends().await, "{}", a.head);
+    }
+}
+
+#[tokio::test]
+async fn a_cookie_and_a_fallback_help_nobody() {
+    let (platform, desk) = (Platform::new(), Desk::new("cookie"));
+    let open = "fallback = \"/open\"\n";
+    let srv = start_with(
+        "desk-fallback",
+        &format!("state_dir = {:?}", desk.dir),
+        "",
+        "",
+        &platform
+            .config()
+            .replace("path = \"/t\"\n", &format!("path = \"/t\"\n{open}")),
+    )
+    .await;
+    srv.source("/open").await;
+    let token = platform.sign(|c| c["iat"] = cmx_auth::unix_now().into());
+    // `/t` is off the air, so this is the sound of `/open`.
+    let mut moved = srv.get(1, "/t", &bearer(&token)).await;
+    assert_eq!(moved.status(), 200, "{}", moved.head);
+    let page = srv
+        .ask(
+            1,
+            "POST",
+            "/auth/session",
+            &format!("{}Origin: https://a.test\r\n", bearer(&token)),
+        )
+        .await;
+    let (cookie, _) = cookie(&page);
+    let mut player = srv.get(2, "/t", &cookie).await;
+    assert_eq!(player.status(), 200, "{}", player.head);
+    let mut public = srv.get(3, "/open", "").await;
+    let (_, answer) = end(&srv, &desk.admin, r#"{"sub": "u123"}"#).await;
+    assert_eq!(answer["disconnected"], 2);
+    assert!(moved.ends().await && player.ends().await);
+    assert!(!public.ends().await);
+    assert_eq!(srv.get(2, "/t", &cookie).await.status(), 401);
+}

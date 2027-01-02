@@ -32,6 +32,16 @@ pub(crate) enum Who<'a> {
     Login(&'a str),
 }
 
+impl Who<'_> {
+    /// In [`Streams::by_name`]. No group or name has a control character.
+    fn name(self, group: &str) -> String {
+        match self {
+            Self::Sub(s) => format!("{group}\0s{s}"),
+            Self::Login(s) => format!("{group}\0l{s}"),
+        }
+    }
+}
+
 /// What a listener is counted by.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Counted<'a> {
@@ -50,10 +60,7 @@ impl Counted<'_> {
     fn names(&self) -> Vec<(String, Option<u32>)> {
         // No group, ID or name has a control character. The key first: whoever goes for that makes room
         // for the user too.
-        let user = self.who.map(|who| match who {
-            Who::Sub(s) => (format!("{}\0s{s}", self.group), self.most),
-            Who::Login(s) => (format!("{}\0l{s}", self.group), self.most),
-        });
+        let user = self.who.map(|who| (who.name(self.group), self.most));
         let key = self.key.map(|(id, most)| (format!("\0k{id}"), most));
         key.into_iter().chain(user).collect()
     }
@@ -233,6 +240,13 @@ impl Streams {
         } else {
             out.thrown = true;
         }
+    }
+
+    /// How many streams the platform's user `sub` has on mounts that `on` picks, in this group.
+    pub(crate) fn of_user(&self, group: &str, sub: &str, on: impl Fn(u32) -> bool) -> usize {
+        let name = Who::Sub(sub).name(group);
+        let streams = self.by_name.get(name.as_str()).into_iter().flatten();
+        streams.filter(|s| on(s.mount)).count()
     }
 
     /// The listener is not counted any more.

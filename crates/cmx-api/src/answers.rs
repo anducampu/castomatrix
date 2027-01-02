@@ -349,3 +349,33 @@ pub struct ListenKeyRevoked<'a> {
     /// Connections that came with it.
     pub disconnected: usize,
 }
+
+/// `POST /sessions/revoke` takes this: exactly one of the first three.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revoke {
+    /// A user, as the platform calls them.
+    #[serde(default)]
+    pub sub: Option<String>,
+    /// The ID of a signed token.
+    #[serde(default)]
+    pub jti: Option<String>,
+    /// The ID of a listen key.
+    #[serde(default)]
+    pub listen_key: Option<String>,
+    /// With `sub`: revoke the user's listen keys too.
+    #[serde(default)]
+    pub listen_keys: bool,
+}
+
+/// The answer to `POST /sessions/revoke`.
+#[derive(Debug, Serialize)]
+pub struct Revoked {
+    /// Streams that were ended. `None` for a `jti`: nobody counts by that.
+    pub disconnected: Option<usize>,
+    /// Until when old tokens are refused for it. `None`: a listen key, which is gone for good.
+    pub remembered_until: Option<String>,
+    pub listen_keys_revoked: usize,
+    /// Keys of the user that still work.
+    pub listen_keys_left: usize,
+}

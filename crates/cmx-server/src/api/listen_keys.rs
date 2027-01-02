@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::BytesMut;
 use cmx_api::answers::{self, ListenKeyChanged, ListenKeyRevoked, ListenKeys};
 use cmx_audit::{Event, Record};
-use cmx_auth::{ChangeError, ListenKey, Position, unix_now};
+use cmx_auth::{ChangeError, ListenKey, Position, Tokens, unix_now};
 use cmx_icy::query;
 use cmx_icy::request::RequestHead;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -244,6 +244,19 @@ pub(super) async fn revoke(head: &RequestHead, id: &str, who: &Who, ctx: &Arc<Ct
         Ok(keys) => keys,
         Err(answer) => return answer,
     };
+    match end(keys, id, who, ctx).await {
+        Ok(disconnected) => ok(head, &ListenKeyRevoked { id, disconnected }),
+        Err(e) => failed(head, &e),
+    }
+}
+
+/// Revokes a listen key, and ends what came with it: how many connections, sound and titles.
+pub(super) async fn end(
+    keys: Arc<Tokens>,
+    id: &str,
+    who: &Who,
+    ctx: &Arc<Ctx>,
+) -> Result<usize, ChangeError> {
     let owned = id.to_owned();
     let by = who.token();
     let mut record = who.record(Event::ListenKeyRevoked, ctx);
@@ -267,11 +280,8 @@ pub(super) async fn revoke(head: &RequestHead, id: &str, who: &Who, ctx: &Arc<Ct
     })
     .await
     .unwrap_or(Err(ChangeError::Failed));
-    match revoked {
-        Ok(disconnected) => {
-            tracing::info!(key = id, disconnected, by = %who, "listen key revoked");
-            ok(head, &ListenKeyRevoked { id, disconnected })
-        }
-        Err(e) => failed(head, &e),
+    if let Ok(disconnected) = revoked {
+        tracing::info!(key = id, disconnected, by = %who, "listen key revoked");
     }
+    revoked
 }

@@ -546,9 +546,9 @@ async fn by_asking(
 ) -> Result<Admitted, Denied> {
     // A reload is going on.
     let backend = ctx.callbacks.of(&mount.path).ok_or(Denied::Busy)?;
-    let (allowed, answered) = match backend.decide(ctx, &question, peer).await {
-        Outcome::Allowed(allowed) => (allowed, true),
-        Outcome::Down if backend.fails_open() => (Arc::default(), false),
+    let ((allowed, mark), answered) = match backend.decide(ctx, &question, peer).await {
+        Outcome::Allowed(allowed, mark) => ((allowed, mark), true),
+        Outcome::Down if backend.fails_open() => (Default::default(), false),
         Outcome::Down | Outcome::Unclear | Outcome::Busy => return Err(Denied::Busy),
         Outcome::LockedOut(left) => return Err(Denied::LockedOut(left)),
         Outcome::Refused => {
@@ -566,8 +566,15 @@ async fn by_asking(
         return Err(Denied::Busy);
     }
     let tier = allowed.join_tier(keys.tiers());
-    let consent = backend.consent(allowed, question, &mount.path, mount.asked(), plain, tier);
-    if !consent.may_hear(&mount.path, &config, keys.tiers()) {
+    let consent = backend.consent(
+        (allowed, mark),
+        question,
+        &mount.path,
+        mount.asked(),
+        plain,
+        tier,
+    );
+    if !consent.may_hear(&mount.path, &config, &keys) {
         if consent.in_other_tier(&mount.path, keys.tiers()) {
             // They are who they say, so it is no guess.
             tracing::debug!(mount = %mount.path, user = consent.sub(), %peer, "listener refused: their tier doesn't have this mount");
@@ -576,7 +583,7 @@ async fn by_asking(
             ctx.metrics.auth_failed(AuthKind::Listener);
             return Err(Denied::Login);
         }
-        // The settings have changed meanwhile.
+        // The settings have changed meanwhile, or the user's streams were ended.
         return Err(Denied::Busy);
     }
     tracing::debug!(mount = %mount.path, user = consent.sub(), %peer, "listener let in by the callback");

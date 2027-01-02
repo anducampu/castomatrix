@@ -860,3 +860,34 @@ require_tls = false
     let all = serde_json::to_string(&lines).unwrap();
     assert!(!all.contains("cmxk_") && !all.contains("u123"), "{all}");
 }
+
+#[tokio::test]
+async fn whose_streams_ended_is_a_line_with_who_ended_them() {
+    const MOUNT: &str = r#"
+[[mount]]
+path = "/k"
+source_password_env = "PW"
+access = "private"
+auth = ["key"]
+"#;
+    let mut srv = start("revoke", MOUNT).await;
+    let new = json!({ "name": "site", "role": "keys", "mounts": ["/k"] });
+    let (_, site) = srv.local("POST", "/api/v1/tokens", &new.to_string()).await;
+    let auth = format!("Bearer {}", site["token"].as_str().unwrap());
+    let path = "/api/v1/sessions/revoke";
+    let (status, _) = srv
+        .ask("127.0.0.20", "POST", path, &auth, r#"{"sub":"u123"}"#)
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = srv.local("POST", path, r#"{"jti":"t-1"}"#).await;
+    assert_eq!(status, 200);
+    srv.wait_for("sessions_revoked", 2).await;
+    let lines: Vec<Value> = srv.stop().await.iter().map(short).collect();
+    let by = json!({ "kind": "token", "id": site["id"], "name": "site" });
+    for expected in [
+        json!({ "event": "sessions_revoked", "by": by, "address": "127.0.0.20", "sub": "u123", "mounts": ["/k"], "connections": 0 }),
+        json!({ "event": "sessions_revoked", "by": { "kind": "local" }, "jti": "t-1" }),
+    ] {
+        assert!(lines.contains(&expected), "{expected:#}\nin {lines:#?}");
+    }
+}

@@ -32,6 +32,7 @@ mod listen_keys;
 mod metadata;
 pub(crate) mod people;
 mod reload;
+mod sessions;
 mod show;
 mod tokens;
 
@@ -379,6 +380,7 @@ where
             listen_keys::change(stream, head, body, id, who, ctx).await
         }
         (Endpoint::ListenKey(id), ..) => listen_keys::revoke(head, id, who, ctx).await,
+        (Endpoint::Revoke, ..) => sessions::revoke(stream, head, body, who, ctx).await,
         (Endpoint::Reload, ..) => reload::reload(stream, head, body, who, ctx).await,
         // Answered before this, or the endpoint has a mount and `mount` is there.
         _ => error(head, 404, "Not Found", "not_found", "no such endpoint"),

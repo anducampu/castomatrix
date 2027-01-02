@@ -48,6 +48,7 @@
         "listen_key_created",
         "listen_key_changed",
         "listen_key_revoked",
+        "sessions_revoked",
         "state_copied",
         "reloaded",
         "reload_refused",
@@ -130,6 +131,14 @@
           "description": "Its name."
         }
       }
+    },
+    "sub": {
+      "type": "string",
+      "description": "The user whose streams were ended, as the platform calls them."
+    },
+    "jti": {
+      "type": "string",
+      "description": "The ID of the signed token whose streams were ended."
     },
     "source": {
       "type": "object",
@@ -236,7 +245,7 @@
       "items": {
         "type": "string"
       },
-      "description": "The mounts of a new token or of a listen key, or those whose source a revocation ended."
+      "description": "The mounts of a new token or of a listen key, or those whose source a revocation ended; or the only ones on which a user or a signed token was revoked."
     },
     "expires": {
       "type": "string",
@@ -274,7 +283,7 @@
     "connections": {
       "type": "integer",
       "minimum": 0,
-      "description": "Connections that had this ID, that were moved, or that a listen key no longer lets in."
+      "description": "Connections that had this ID, that were moved, that a listen key no longer lets in, or that were ended with their user."
     },
     "changes": {
       "type": "array",

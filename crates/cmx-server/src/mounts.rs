@@ -864,7 +864,7 @@ impl MountRuntime {
                 .then(|| Some(moved(user).unwrap_or_else(|| Arc::clone(user)))),
             User::Preview(_) => self.config().preview().map(|_| Some(Arc::clone(user))),
             User::Asked(consent) => consent
-                .may_hear(&self.path, &self.config(), passwords.keys.tiers())
+                .may_hear(&self.path, &self.config(), &passwords.keys)
                 .then(|| Some(moved(user).unwrap_or_else(|| Arc::clone(user)))),
         }
     }

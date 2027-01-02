@@ -1305,6 +1305,57 @@
           }
         }
       }
+    },
+    "/sessions/revoke": {
+      "post": {
+        "operationId": "revokeSessions",
+        "summary": "End all streams of a user, a signed token or a listen key",
+        "tags": [
+          "listen keys"
+        ],
+        "description": "Sound and titles end within a second. With sub, tokens signed before now are refused from then on, and new ones work; a token that doesn't say when it was signed (iat) is refused for max_ttl and two minutes. With jti, that token is refused. With listen_key, the same as DELETE /listen-keys/{id}. A token with the role keys does all this for its own mounts only.",
+        "x-role": "keys",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Revoke"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "They are ended. Also if there were none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Revoked"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2706,6 +2757,111 @@
           }
         }
       },
+      "Revoke": {
+        "type": "object",
+        "description": "Exactly one of sub, jti and listen_key.",
+        "additionalProperties": false,
+        "properties": {
+          "sub": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128,
+            "description": "The user, as in the sub of signed tokens, listen keys and the callback's answers."
+          },
+          "jti": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128,
+            "description": "The ID of a signed token."
+          },
+          "listen_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128,
+            "description": "The ID of a listen key."
+          },
+          "listen_keys": {
+            "type": "boolean",
+            "default": false,
+            "description": "With sub: revoke the user's listen keys too. This can't be undone. Without it their devices are disconnected, and may come again at once."
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "sub"
+            ],
+            "properties": {
+              "sub": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "required": [
+              "jti"
+            ],
+            "properties": {
+              "jti": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "required": [
+              "listen_key"
+            ],
+            "properties": {
+              "listen_key": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "Revoked": {
+        "type": "object",
+        "description": "What was ended.",
+        "required": [
+          "disconnected",
+          "remembered_until",
+          "listen_keys_revoked",
+          "listen_keys_left"
+        ],
+        "properties": {
+          "disconnected": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Streams that were ended. null for a jti: they end, but are not counted."
+          },
+          "remembered_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Until when old tokens are refused because of this. null for a listen key, which is gone for good."
+          },
+          "listen_keys_revoked": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "listen_keys_left": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Listen keys of the user that still work."
+          }
+        }
+      },
       "MetadataUpdate": {
         "type": "object",
         "description": "A new title. One of title, artist and stream_title is needed. The complete rules: docs/schema/metadata-post-v1.json.",
@@ -3039,6 +3195,7 @@
               "listen_key_created",
               "listen_key_changed",
               "listen_key_revoked",
+              "sessions_revoked",
               "state_copied",
               "reloaded",
               "reload_refused",
@@ -3121,6 +3278,14 @@
                 "description": "Its name."
               }
             }
+          },
+          "sub": {
+            "type": "string",
+            "description": "The user whose streams were ended, as the platform calls them."
+          },
+          "jti": {
+            "type": "string",
+            "description": "The ID of the signed token whose streams were ended."
           },
           "source": {
             "type": "object",
@@ -3227,7 +3392,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The mounts of a new token or of a listen key, or those whose source a revocation ended."
+            "description": "The mounts of a new token or of a listen key, or those whose source a revocation ended; or the only ones on which a user or a signed token was revoked."
           },
           "expires": {
             "type": "string",
@@ -3265,7 +3430,7 @@
           "connections": {
             "type": "integer",
             "minimum": 0,
-            "description": "Connections that had this ID, that were moved, or that a listen key no longer lets in."
+            "description": "Connections that had this ID, that were moved, that a listen key no longer lets in, or that were ended with their user."
           },
           "changes": {
             "type": "array",

@@ -46,7 +46,7 @@ fn child() {
             tokens.revoke(&t.id).unwrap();
             say('-', &t.id);
             let whom = Whom::Token(t.id.as_str().into());
-            tokens.revoke_signed(None, whom, 1).unwrap();
+            tokens.revoke_signed(None, whom, 1).unwrap().1.unwrap();
             say('!', &t.id);
         }
     }

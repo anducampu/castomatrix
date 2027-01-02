@@ -799,6 +799,19 @@ impl Sessions {
         inner.joined - inner.moved
     }
 
+    /// How many streams the platform's user `sub` has on mounts that `on` picks. `groups`: the `user_group`s
+    /// there are, each once.
+    pub(crate) fn of_user<'a>(
+        &self,
+        groups: impl Iterator<Item = &'a str>,
+        sub: &str,
+        on: impl Fn(&str) -> bool,
+    ) -> usize {
+        let inner = self.lock();
+        let on = |m: u32| inner.mounts.get(m as usize).is_some_and(|path| on(path));
+        groups.map(|g| inner.streams.of_user(g, sub, on)).sum()
+    }
+
     /// Asks everybody who listens to `from` now to go to `to`. They see it
     /// ([`SessionGuard::destination`]) when their ring is nudged after this. `None`: they are being
     /// moved already.

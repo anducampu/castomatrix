@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cmx_api::answers::{
-    ListenKeyChange, ListenerMove, NewListenKey, NewToken, Reload, TokenChange,
+    ListenKeyChange, ListenerMove, NewListenKey, NewToken, Reload, Revoke, TokenChange,
 };
 use cmx_api::{Endpoint, OPENAPI};
 use serde_json::{Value, json};
@@ -171,6 +171,18 @@ fn requests_fit_their_schemas() {
     ] {
         let taken = serde_json::from_value::<ListenKeyChange>(body.clone()).is_ok();
         check("ListenKeyChange", body, taken, expected);
+    }
+    // That there is exactly one is for the server to say: here only what its type takes.
+    for (body, expected) in [
+        (json!({ "sub": "u1" }), true),
+        (json!({ "sub": "u1", "listen_keys": true }), true),
+        (json!({ "jti": "t1" }), true),
+        (json!({ "listen_key": "3VX8R1TC" }), true),
+        (json!({ "sub": 1 }), false),
+        (json!({ "user": "u1" }), false),
+    ] {
+        let taken = serde_json::from_value::<Revoke>(body.clone()).is_ok();
+        check("Revoke", body, taken, expected);
     }
     let change: ListenKeyChange = serde_json::from_value(json!({ "expires_in": null })).unwrap();
     assert_eq!(

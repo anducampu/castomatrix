@@ -32,6 +32,8 @@ pub enum Endpoint<'a> {
     ListenKeys,
     /// `/listen-keys/{id}`
     ListenKey(&'a str),
+    /// `/sessions/revoke`
+    Revoke,
     /// `/audit`
     Audit,
     /// `/certificates`
@@ -102,7 +104,7 @@ const PARTS: [(&str, Part); 4] = [
 
 impl<'a> Endpoint<'a> {
     /// Every kind, with example values, and its path in the description.
-    pub const ALL: [(Endpoint<'static>, &'static str); 16] = [
+    pub const ALL: [(Endpoint<'static>, &'static str); 17] = [
         (Endpoint::Description, "/openapi.json"),
         (Endpoint::Server, "/server"),
         (Endpoint::Mounts, "/mounts"),
@@ -116,6 +118,7 @@ impl<'a> Endpoint<'a> {
         (Endpoint::Token("7KQ2M9XA"), "/tokens/{id}"),
         (Endpoint::ListenKeys, "/listen-keys"),
         (Endpoint::ListenKey("3VX8R1TC"), "/listen-keys/{id}"),
+        (Endpoint::Revoke, "/sessions/revoke"),
         (Endpoint::Audit, "/audit"),
         (Endpoint::Certificates, "/certificates"),
         (Endpoint::Reload, "/reload"),
@@ -133,6 +136,7 @@ impl<'a> Endpoint<'a> {
             "mounts" => Self::Mounts,
             "tokens" => Self::Tokens,
             "listen-keys" => Self::ListenKeys,
+            "sessions/revoke" => Self::Revoke,
             "audit" => Self::Audit,
             "certificates" => Self::Certificates,
             "reload" => Self::Reload,
@@ -187,6 +191,7 @@ impl<'a> Endpoint<'a> {
                 (Method::Patch, Need::ManageKeys),
                 (Method::Delete, Need::ManageKeys),
             ],
+            Self::Revoke => &[(Method::Post, Need::ManageKeys)],
             Self::Audit => &[(Method::Get, Need::Administer)],
             Self::Reload => &[(Method::Post, Need::Administer)],
         }

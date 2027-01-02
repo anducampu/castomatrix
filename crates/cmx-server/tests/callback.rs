@@ -212,11 +212,22 @@ async fn start(limits: &str, mounts: &str) -> Srv {
 }
 
 async fn trusting(limits: &str, mounts: &str, root: Option<CertificateDer<'static>>) -> Srv {
+    start_with("", limits, mounts, root).await
+}
+
+/// `server`: more for that block.
+async fn start_with(
+    server: &str,
+    limits: &str,
+    mounts: &str,
+    root: Option<CertificateDer<'static>>,
+) -> Srv {
     let config = format!(
         r#"
 [server]
 admin_password_env = "PW"
 trusted_proxies = ["127.0.0.9"]
+{server}
 [limits]
 {limits}
 [[listen]]
@@ -1261,4 +1272,76 @@ async fn only_a_no_about_nobody_leads_to_a_preview() {
     // Trouble is no "no".
     down.store(true, Ordering::SeqCst);
     assert_eq!(played(6, "/p", "").await, (503, None));
+}
+
+/// A "yes" is worth nothing once the streams of its user were ended, whether it is remembered or on its way.
+#[tokio::test]
+async fn a_user_whose_streams_ended_is_asked_about_again() {
+    let dir = std::env::temp_dir().join(format!("cmx-callback-revoke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let admin = {
+        let tokens = cmx_auth::Tokens::load(cmx_auth::Store::open(&dir).unwrap()).unwrap();
+        let new = cmx_auth::NewToken {
+            name: "x".into(),
+            role: cmx_auth::Role::Admin,
+            mounts: Vec::new(),
+            priority: None,
+            expires: None,
+        };
+        let (_, secret) = tokens.create(new, cmx_auth::unix_now()).unwrap();
+        secret.reveal().to_owned()
+    };
+    let backend = Backend::start(|q| {
+        let user = q["credential"]["user"].clone();
+        let yes = json!({"allow": true, "sub": user, "cache_seconds": 300});
+        if q["credential"]["password"] == "slow" {
+            Reply::Late(600, yes)
+        } else {
+            Reply::Json(yes)
+        }
+    })
+    .await;
+    let state = format!("state_dir = {dir:?}");
+    let srv = start_with(&state, "", &backend.mount("/p", ""), None).await;
+    srv.source("/p").await;
+    let asked = || backend.asked.lock().unwrap().len();
+    let revoke = async |sub: &str| {
+        let body = json!({ "sub": sub }).to_string();
+        let request = format!(
+            "POST /api/v1/sessions/revoke HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {admin}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let a = send(srv.addr, "127.0.0.1", &request).await;
+        let status = a.status();
+        let body = a.body().await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+
+    let (ana, bo) = (login("ana", "x"), login("bo", "x"));
+    let mut first = srv.get(1, "/p", &ana).await;
+    let mut other = srv.get(1, "/p", &bo).await;
+    assert_eq!(srv.get(1, "/p", &ana).await.status(), 200);
+    assert_eq!(asked(), 2, "one answer is remembered");
+    assert!(revoke("ana").await["disconnected"].as_u64().unwrap() >= 1);
+    assert!(first.ends().await && !other.ends().await);
+    // The backend still says yes: that is for it to decide.
+    let mut again = srv.get(1, "/p", &ana).await;
+    assert_eq!(again.status(), 200);
+    assert_eq!(asked(), 3);
+    assert_eq!(srv.get(1, "/p", &bo).await.status(), 200);
+    assert_eq!(asked(), 3);
+    assert!(!again.ends().await);
+
+    // Two wait for one answer, which comes too late.
+    let slow = login("cleo", "slow");
+    let (a, b, _) = tokio::join!(srv.get(5, "/p", &slow), srv.get(5, "/p", &slow), async {
+        sleep(Duration::from_millis(250)).await;
+        revoke("cleo").await
+    });
+    assert_eq!((a.status(), b.status()), (503, 503), "{}", a.head);
+    assert_eq!(asked(), 4);
+    assert_eq!(srv.get(5, "/p", &slow).await.status(), 200);
+    assert_eq!(asked(), 5, "nor is it remembered");
+    let _ = std::fs::remove_dir_all(&dir);
 }

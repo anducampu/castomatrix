@@ -16,13 +16,14 @@ impl Tokens {
     }
 
     /// Revokes a user or a signed token, on the mounts of `by`, who asks for it (`None`: the machine itself,
-    /// and for an admin: everywhere). It holds from now on, whatever the disk says. Waits for the disk.
+    /// and for an admin: everywhere). It holds from now on, whatever the disk says: what it says comes with it.
+    /// Waits for the disk.
     pub fn revoke_signed(
         &self,
         by: Option<&Token>,
         whom: Whom,
         now: u64,
-    ) -> Result<Arc<Revocation>, ChangeError> {
+    ) -> Result<(Arc<Revocation>, Result<(), StoreError>), ChangeError> {
         let _one = self.turn(by, now)?;
         if !whom.is_valid() {
             return Err(ChangeError::BadId);
@@ -33,16 +34,13 @@ impl Tokens {
             .add(whom, mounts, now)
             .map_err(|_| ChangeError::TooManyRevoked)?;
         // The old ones first: one of them may have the name of the new one.
-        match self
+        let saved = self
             .store
-            .put_revocations(std::slice::from_ref(&new), &gone)
-        {
-            Ok(()) => {
-                new.set_saved();
-                Ok(new)
-            }
-            Err(e) => Err(ChangeError::RevokedInMemoryOnly(e)),
+            .put_revocations(std::slice::from_ref(&new), &gone);
+        if saved.is_ok() {
+            new.set_saved();
         }
+        Ok((new, saved))
     }
 
     /// Writes those that could not be written. What they replaced stays in the file until it is too old: it

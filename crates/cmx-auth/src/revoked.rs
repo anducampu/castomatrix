@@ -21,9 +21,10 @@ use crate::listener::{LEEWAY, MAX_ID};
 pub const MAX_REVOKED: usize = 100_000;
 
 /// How long one is remembered, in seconds: the longest that any token can still be good, whatever `max_ttl` a
-/// reload may bring.
+/// reload may bring. The clocks' difference counts three times: a token may say that it was signed that much
+/// later than now, be good for that much more than `max_ttl`, and be used that much after it expired.
 pub fn keep() -> u64 {
-    MAX_TTL.as_std().as_secs() + LEEWAY
+    MAX_TTL.as_std().as_secs() + 3 * LEEWAY
 }
 
 /// Whose streams end.
@@ -148,6 +149,10 @@ impl Revocation {
             (None, Some(id)) => Whom::Token(id),
             _ => return Err("it needs sub or jti"),
         };
+        // It would have the name of one for every mount.
+        if r.mounts.as_ref().is_some_and(Vec::is_empty) {
+            return Err("it is for no mount");
+        }
         let mounts = r.mounts.map(|m| m.iter().map(|m| m.parse()).collect());
         let new = Self {
             whom,
@@ -238,7 +243,8 @@ impl Revoked {
         let of_user = |r: &Revocation| {
             let old = match token.issued {
                 Some(issued) => issued <= r.at,
-                None => now < r.at.saturating_add(max_ttl).saturating_add(LEEWAY),
+                // Good for that much more than `max_ttl`, and used that much after it expired.
+                None => now < r.at.saturating_add(max_ttl).saturating_add(2 * LEEWAY),
             };
             old || r.mark > token.mark
         };
