@@ -180,7 +180,8 @@ Give each station's website a `keys` token of its own, for its mounts only, such
 - **What they share:** one server keeps at most 100,000 listen keys, and remembers 100,000 revocations for a week each. Each station may use an equal part, so that none takes the room of the others: with four stations 25,000 of each. One station alone has
   everything.
 - **A station** is the mounts of a valid `keys` token. Two tokens for the same mounts count as one station, so you can replace a token at any time.
-- **What counts** is every listen key and revocation for the station's own mounts only, also keys that you made for it, and expired ones until they are revoked. Your own commands and `admin` tokens have only the limit of the whole server.
+- **What counts:** the revocations that the station made, and every listen key for its own mounts only, also those that you made for it, and expired ones until they are revoked. If two stations have a mount in common, both see and can revoke its listen keys, and these
+  count for both: better give each its own mounts. Your own commands and `admin` tokens have only the limit of the whole server.
 - **Used up:** new listen keys get `409 too_many_listen_keys`, new revocations `503 too_many_revoked`. What is there goes on working.
 - **Another station comes:** the parts get smaller. Nothing is deleted, but a station that has more than its part makes no new ones until it is below it. If the server is full already, the new one has to wait for room too.
 

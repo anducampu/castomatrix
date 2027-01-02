@@ -260,8 +260,9 @@ impl Revoked {
         found.is_some_and(|all| all.iter().any(|r| r.is_for(mount) && is(r)))
     }
 
-    /// Whether one more, on the mounts `own`, leaves no more than `most` that are for these only. One that
-    /// takes the place of another needs no room.
+    /// Whether one more, by the station with the mounts `own`, leaves no more than `most` of its own: those
+    /// for exactly these mounts, since each has all the mounts of who made it. What another station makes on a
+    /// mount that both have isn't among them. One that takes the place of another needs no room.
     pub(crate) fn has_room(
         &self,
         whom: &Whom,
@@ -273,14 +274,15 @@ impl Revoked {
         if self.len() < most {
             return true;
         }
-        let is_own = |r: &Revocation| r.mounts().is_some_and(|m| within(own, m));
+        let replaced = |r: &Arc<Revocation>| r.mounts().is_some_and(|m| within(own, m));
         let each = self.read();
-        if each
-            .get(whom)
-            .is_some_and(|all| all.iter().any(|r| is_own(r)))
-        {
+        if each.get(whom).is_some_and(|all| all.iter().any(replaced)) {
             return true;
         }
+        let same = |m: &[MountPattern]| {
+            m == own || (m.iter().all(|m| own.contains(m)) && own.iter().all(|o| m.contains(o)))
+        };
+        let is_own = |r: &Revocation| r.mounts().is_some_and(same);
         let used = each.values().flatten();
         let used = used.filter(|r| r.until() > now && is_own(r));
         used.take(most).count() < most

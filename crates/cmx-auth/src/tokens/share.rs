@@ -3,7 +3,8 @@
 //! - **A station** is the mounts of a `keys` token that is good now. Two tokens for the same mounts are one
 //!   station, so changing a token for a new one gains nothing.
 //! - **Its share** is an equal part: everything if it is alone.
-//! - **It uses** whatever is for its own mounts only, whoever made it: that is what it can see and revoke.
+//! - **It uses** every listen key for its own mounts only, whoever made it: that is what it can see and revoke.
+//!   Of the revocations, which it can't take back, only those that it made.
 //! - Admins and the machine itself have no share of their own, only the limit of the server.
 
 use std::collections::HashSet;
@@ -83,6 +84,31 @@ mod tests {
 
     fn user(id: impl std::fmt::Display) -> Whom {
         Whom::Sub(id.to_string().into())
+    }
+
+    #[test]
+    fn revocations_of_a_station_with_the_same_mount_are_not_ours() {
+        let dir = Dir::new("share-nested");
+        let all = Tokens::load(Store::open(&dir.0).unwrap()).unwrap();
+        let wide = token(&all, Role::Keys, &["/a/*", "/b"], None);
+        let narrow = token(&all, Role::Keys, &["/a/x"], None);
+        let most = MAX_REVOKED / 2;
+        for i in 0..most {
+            let own = Some(narrow.own_mounts());
+            all.revoked.add(user(i), own, NOW).unwrap();
+        }
+        let revoke = |by: &Token| all.revoke_signed(Some(by), user("new"), NOW).map(|_| ());
+        assert!(matches!(revoke(&narrow), Err(ChangeError::RevokedShare(_))));
+        revoke(&wide).unwrap();
+        // The same mounts in another order are the same station.
+        let turned = || Some(vec!["/b".parse().unwrap(), "/a/*".parse().unwrap()]);
+        for i in 0..most - 1 {
+            let whom = user(format!("w{i}"));
+            all.revoked.add(whom, turned(), NOW).unwrap();
+        }
+        // Full as a whole too by now, but that is not what is said.
+        let r = all.revoke_signed(Some(&wide), user("one more"), NOW);
+        assert!(matches!(r, Err(ChangeError::RevokedShare(_))));
     }
 
     /// Ten stations: a tenth for each.
