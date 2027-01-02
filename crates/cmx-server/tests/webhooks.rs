@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use cmx_core::config::reload::Change;
@@ -59,7 +59,8 @@ const SCHEMAS: [(&str, &str); 2] = [
     ),
 ];
 
-fn validate(request: &Value) {
+/// Compiled once: the tests look at every request again and again.
+static SCHEMA: LazyLock<(boon::Schemas, boon::SchemaIndex)> = LazyLock::new(|| {
     let mut schemas = boon::Schemas::new();
     let mut c = boon::Compiler::new();
     c.enable_format_assertions();
@@ -70,7 +71,12 @@ fn validate(request: &Value) {
         c.add_resource(at, schema).unwrap();
     }
     let index = c.compile(SCHEMAS[0].0, &mut schemas).unwrap();
-    if let Err(e) = schemas.validate(request, index) {
+    (schemas, index)
+});
+
+fn validate(request: &Value) {
+    let (schemas, index) = &*SCHEMA;
+    if let Err(e) = schemas.validate(request, *index) {
         panic!("{request}: {e}");
     }
 }
