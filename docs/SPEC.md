@@ -170,7 +170,7 @@ Content-Type: application/json
 - **`PATCH`** (v0.3) changes only the fields it has, as a JSON merge patch (RFC 7396), of the current title, whoever set it. It doesn't take over: titles in the stream go on, and a scheduled title still
   comes, so it has no `delay_ms`. A changed `title` or `artist` removes a `stream_title` that isn't given. **`DELETE`** (v0.3) clears the title, also a scheduled one. Both take `If-Match` with the `seq` of the title that
   is meant, else `412 changed`. Same logins and rate limit as `POST`. A change is an event with a new `seq`; one that changes nothing isn't. An Ogg stream gets a new chain only if title, artist, album or tags changed.
-- From v0.3: outgoing webhooks (below).
+- Outgoing webhooks (below).
 
 ### Receiving metadata: one JSON format everywhere
 
@@ -196,7 +196,7 @@ Every out-of-band channel carries the same versioned object, so a client parses 
 | Snapshot | `/live/metadata.json` | Polling clients, ESP32 radios, widgets. `ETag` = `seq`, so an unchanged poll costs a `304`. `Cache-Control: max-age=1` lets a CDN absorb polls | v0.1 |
 | Status JSON | `/status-json.xsl` and `/api/v1/mounts` | The same object per mount | v0.1 / v0.3 |
 | WebSocket | `/live/metadata/ws` | Clients that already use WebSockets | v0.4 |
-| Outgoing webhooks | configured per mount | Websites, bots, scrobblers, royalty logs. Each request is signed with HMAC-SHA256 over the timestamp and body (`Castomatrix-Signature` header), retried with backoff, and replay-protected by the timestamp | v0.3 |
+| Outgoing webhooks | `[[webhook]]`, for the mounts it names | Websites, bots, scrobblers, royalty logs. Titles, on and off air, listeners who come and leave ([`schema/webhook-v1.json`](schema/webhook-v1.json)). Each request is signed with HMAC-SHA256 over the time and body (`Castomatrix-Signature` header), so an old one can be told. Sent at least once and in order, again with growing waits, from a bounded queue in memory; what is lost is counted and said | v0.3 |
 
 Hardware radios and plain players that never read JSON still get the title inside the audio. That means ICY for MP3, AAC and HE-AAC, and a new Ogg chain for Opus, Vorbis and Ogg FLAC. Native FLAC (`audio/flac`, not in Ogg) has no way to update metadata mid-stream, so its titles reach clients only through the JSON channels.
 
@@ -434,7 +434,7 @@ Typical flow: the user logs in on the platform → the platform's backend signs 
   - **Remembered** in the state file for the longest life a token can have (7 days), 100,000 at most. Stations on one server share these, and the 100,000 listen keys, in equal parts: a station is the mounts of a valid `keys` token, and its part counts the revocations it made and every listen key for its own mounts only. If the file can't be used, signed tokens still work (they need no state) and revocations from before the restart are unknown.
   - **Scope:** a `keys` token revokes on its own mounts only: two stations on one server can both have a user "17".
 - **Accounting.** With `[sessions] enabled = true` every connection produces a record when it ends: an ID of its own, session ID, `sub`, how they logged in, listen key, mount, start, length, bytes, player, why it ended, and the IP, hashed (the default), in full, as its network or not at all. Country: later.
-  - Records are lines in files of their own (`<state_dir>/sessions/`, a file per day, [`schema/session-v1.json`](schema/session-v1.json)), for `keep_days` and up to `max_size`; not in the state file, which would grow to gigabytes. `GET /api/v1/sessions` and `castomatrix sessions list` read them; signed webhooks come later.
+  - Records are lines in files of their own (`<state_dir>/sessions/`, a file per day, [`schema/session-v1.json`](schema/session-v1.json)), for `keep_days` and up to `max_size`; not in the state file, which would grow to gigabytes. `GET /api/v1/sessions` and `castomatrix sessions list` read them; a `[[webhook]]` gets them at once, without the address.
   - The hash is an HMAC with a random key that changes every day (UTC); the old one is deleted.
   - Nobody waits for the disk: a bounded queue, and what is lost is counted. After 60 records a minute those of one address on one mount are only counted.
   - Hours listened (by mount and hour) and the listeners of each song are added up as people listen, not from the records: they are right also if those are off or lost. They are in `stats.redb`, a file of its own: nothing that is wrong with it can stop tokens and listen keys. `GET /api/v1/stats/hours` and `/stats/songs`, `castomatrix hours` and `songs`.
@@ -585,7 +585,7 @@ Easy scale-out to very large audiences is a headline feature, not an afterthough
 | Audio fan-out | Each edge pulls each mount **once** from its parent and fans out locally with the zero-copy data path. The relay link resumes from the last `seq` after a short drop, so listeners hear no gap while the ring still holds the missing chunks |
 | Metadata | `seq` and `media_time_ms` are assigned **only at the origin** and travel inside the relay link with the audio. Every edge emits identical events, so an SSE client that reconnects to a different edge still resumes with `Last-Event-ID`, and timed titles stay correct on any edge |
 | SSE / WebSocket at scale | A metadata event is serialised to JSON **once per node** and shared as `Bytes` by every subscriber, like audio. The snapshot `metadata.json` is CDN-cacheable for 1 s, so millions of polls cost the origin almost nothing |
-| Webhooks | Sent by the origin only, once per event, never duplicated by edges |
+| Webhooks | Sent by the origin only, never again by edges |
 | Signed listener tokens | Verified locally on every edge with the public key, with no network call per listener. This is why tokens are the recommended method at scale |
 | Personal listen keys | Only the key hashes are replicated to edges and updated live over the control channel, so checks are local |
 | Auth backend (`callback`) | Called by each edge with caching. The docs warn that it needs a backend that scales with connection rate, and recommend tokens instead for large audiences |
@@ -738,7 +738,7 @@ Castomatrix is written in Rust. It has no garbage-collection pauses, has compile
 | Config | `serde` + `toml` | MIT / Apache-2.0 |
 | Password hashing | `argon2` | MIT / Apache-2.0 |
 | Listener tokens (JWT, EdDSA/ES256 only) | `jsonwebtoken` | MIT |
-| HMAC and SHA-2 (webhook signatures, key hashes) | `hmac`, `sha2` | MIT / Apache-2.0 |
+| HMAC and SHA-2 (webhook signatures, key hashes) | `aws-lc-rs` | ISC / Apache-2.0 |
 | Embedded state (keys, revocations, listening hours; v0.3) | `redb` | MIT / Apache-2.0 |
 | Rate limiting | own code (`cmx-server`, `gate.rs`): open connections and rate in one entry per address, in a table that open connections bound | |
 | Metrics, logs | `metrics` + Prometheus exporter, `tracing` | MIT |

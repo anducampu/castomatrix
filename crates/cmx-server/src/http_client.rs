@@ -412,7 +412,12 @@ impl Client {
             return Err(Failure::NoAnswer);
         }
         let (mut stream, head, got) = answer(stream).await?;
-        let body = timeout(time, read_body(&mut stream, head.body, got, most)).await;
+        let framing = match head.body {
+            // These never have a body (RFC 9110, 15.3.5), so nothing says how long it is.
+            BodyFraming::UntilClose if matches!(head.status, 204 | 304) => BodyFraming::Length(0),
+            as_it_says => as_it_says,
+        };
+        let body = timeout(time, read_body(&mut stream, framing, got, most)).await;
         let (body, clean) = match body.unwrap_or(Err(Failure::Timeout)) {
             Ok(read) => read,
             Err(e) => return Ok((head, Err(e))),

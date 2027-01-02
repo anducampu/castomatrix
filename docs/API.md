@@ -57,6 +57,7 @@ $ curl -H "Authorization: Bearer cmxt_7KQ2M9XA_…" https://stream.example.com/a
 | `GET /stats/hours` | [how long people listened](#listening-hours-and-songs), by hour, day or month | `viewer` |
 | `GET /stats/songs` | the songs, and how many heard them | `viewer` |
 | `GET /sessions` | [who listened](#session-records) to what, and for how long | `operator` |
+| `POST /webhooks/{name}/test` | sends a [webhook](DEPLOY.md#webhooks-the-server-tells-your-website) a test event and says what it answered | `admin` |
 | `POST /reload` | reads the config file again | `admin` |
 
 Mounts and settings are made in the config file only. The API shows them, and reloads the file.

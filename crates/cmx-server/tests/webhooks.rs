@@ -48,10 +48,38 @@ struct Request {
     taken: bool,
 }
 
+const SCHEMAS: [(&str, &str); 2] = [
+    (
+        "https://schemas.test/webhook-v1.json",
+        include_str!("../../../docs/schema/webhook-v1.json"),
+    ),
+    (
+        "https://schemas.test/metadata-v1.json",
+        include_str!("../../../docs/schema/metadata-v1.json"),
+    ),
+];
+
+fn validate(request: &Value) {
+    let mut schemas = boon::Schemas::new();
+    let mut c = boon::Compiler::new();
+    c.enable_format_assertions();
+    for (at, text) in SCHEMAS {
+        let mut schema: Value = serde_json::from_str(text).unwrap();
+        // Not the one on GitHub.
+        schema["$id"] = at.into();
+        c.add_resource(at, schema).unwrap();
+    }
+    let index = c.compile(SCHEMAS[0].0, &mut schemas).unwrap();
+    if let Err(e) = schemas.validate(request, index) {
+        panic!("{request}: {e}");
+    }
+}
+
 impl Request {
     fn events(&self) -> Vec<Value> {
         let all: Value = serde_json::from_str(&self.body).unwrap();
         assert_eq!((&all["v"], &all["webhook"]), (&json!(1), &json!("website")));
+        validate(&all);
         all["events"].as_array().unwrap().clone()
     }
 }
@@ -491,6 +519,20 @@ async fn only_the_status_of_an_answer_counts() {
     }
     sleep(Duration::from_millis(700)).await;
     assert_eq!(site.requests().len(), 3, "none came twice");
+
+    // An answer without a body is at its end at once.
+    let none = Reply::Raw("HTTP/1.1 204 No Content\r\n\r\n".into());
+    site.then(&vec![none; 20]);
+    let start = Instant::now();
+    for i in 0..20 {
+        srv.title("/live", &format!("no body {i}"));
+        let last = format!("no body {i}");
+        site.until(&last, |t| t.last().is_some_and(|l| l.ends_with(&last)))
+            .await;
+    }
+    // Half a second each, if it waited for one.
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
 #[tokio::test]
@@ -710,4 +752,112 @@ async fn who_connects_again_and_again_is_counted() {
     assert_eq!(of("session_started") as u64 + counted, 70);
     assert_eq!(of("session_started"), of("session_ended"));
     assert!(counted > 0);
+}
+
+#[tokio::test]
+async fn a_test_event_shows_what_the_website_answers() {
+    let dir = std::env::temp_dir().join(format!("cmx-webhook-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("control.sock");
+    let site = Website::start().await;
+    let off = site
+        .hook(ALL)
+        .replace("website", "off")
+        .replace("HOOK", "NONE");
+    let more = format!(
+        "{}{off}[server]\ncontrol_socket = {socket:?}\n",
+        site.hook(ALL)
+    );
+    let _srv = start(&more, 1).await;
+    let ask = async |name: &str| {
+        let mut s = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let post = format!("POST /api/v1/webhooks/{name}/test HTTP/1.0\r\n\r\n");
+        s.write_all(post.as_bytes()).await.unwrap();
+        let mut all = String::new();
+        timeout(WAIT, s.read_to_string(&mut all))
+            .await
+            .unwrap()
+            .unwrap();
+        let (head, body) = all.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str::<Value>(body).unwrap())
+    };
+    site.then(&[
+        status("204 No Content", ""),
+        status("401 Unauthorized", ""),
+        Reply::Close,
+    ]);
+    let (status, a) = ask("website").await;
+    assert!(a["ms"].is_u64());
+    assert_eq!(
+        (status, &a["delivered"], &a["status"]),
+        (200, &json!(true), &json!(204))
+    );
+    let (_, a) = ask("website").await;
+    assert_eq!(
+        (&a["delivered"], &a["status"]),
+        (&json!(false), &json!(401))
+    );
+    assert_eq!(a["error"], "status 401");
+    let before = site.requests().len();
+    assert_eq!(before, 2, "each once");
+    let (_, a) = ask("website").await;
+    assert!(
+        a["webhook"] == "website" && a["delivered"].is_boolean(),
+        "{a}"
+    );
+    let requests = site.requests();
+    assert!(requests.iter().all(is_signed));
+    let event = &requests[0].events()[0];
+    assert_eq!(event["event"], "test");
+    assert_eq!(event["data"]["mounts"], json!(["/live"]));
+    let (status, a) = ask("nobody").await;
+    assert_eq!((status, &a["error"]), (404, &json!("unknown_webhook")));
+    let (status, a) = ask("off").await;
+    assert_eq!((status, &a["error"]), (409, &json!("webhook_off")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listeners_lose_nothing_when_the_website_is_dead() {
+    let site = Website::start().await;
+    site.then(&vec![Reply::Hang; 1000]);
+    let hook = site.hook(&STAYS.replace("[\"session", "[\"metadata\", \"on_air\", \"session"));
+    let srv = start(&hook, 1).await;
+    let _live = srv.source("/live").await;
+    let mut all = Vec::new();
+    for _ in 0..200 {
+        all.push(srv.listener("/live", "").await);
+    }
+    for i in 0..3000 {
+        srv.title("/live", &i.to_string());
+    }
+    // The same sound for all: whole frames, one after the other.
+    let hear = all.into_iter().map(|mut s| {
+        tokio::spawn(async move {
+            let mut sound = vec![0; 417 * 50];
+            timeout(WAIT, s.read_exact(&mut sound))
+                .await
+                .unwrap()
+                .unwrap();
+            let first = sound.iter().position(|b| *b == 0xFF).unwrap();
+            let whole = sound[first..].chunks_exact(417);
+            assert!(whole.len() >= 49);
+            for frame in whole {
+                assert!(frame.starts_with(&[0xFF, 0xFB, 0x90, 0x00]));
+                assert!(frame[4..].iter().all(|b| *b == 0x55));
+            }
+        })
+    });
+    for task in hear.collect::<Vec<_>>() {
+        task.await.unwrap();
+    }
+    let metrics = srv.metrics().await;
+    assert!(metrics.contains("castomatrix_webhook_waiting{webhook=\"website\"}"));
+    let line = metrics
+        .lines()
+        .find(|l| l.contains("slow_client_skips_total{"));
+    assert!(line.is_none_or(|l| l.ends_with(" 0")), "{line:?}");
+    assert!(site.told().is_empty());
 }

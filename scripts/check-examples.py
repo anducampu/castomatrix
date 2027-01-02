@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Runs the examples for signing listener links (examples/signing) against a server with new keys. For each language:
-sound comes with its link; the same token opens no other private mount; a link signed with a key that the server doesn't
-know is refused. A language that isn't installed is left out, but not with CMX_REQUIRE_EXAMPLES=1 (CI).
+"""Runs the examples against a server with new keys, for each language:
+- examples/signing: sound comes with its link; the same token opens no other private mount; a link signed with a key that
+  the server doesn't know is refused.
+- examples/webhooks: the receiver takes what the server sends, each event once; a wrong or old signature is refused.
+A language that isn't installed is left out, but not with CMX_REQUIRE_EXAMPLES=1 (CI).
 
     scripts/check-examples.py [castomatrix binary, target/debug/castomatrix] [port, 8740]
 
 The libraries come from npm, PyPI, GitHub and Go's proxy, in the versions of the lock files, into a temporary folder.
 """
-import base64, concurrent.futures, http.client, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse
+import base64, concurrent.futures, hashlib, hmac, http.client, json, os, pathlib, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse
 
 BINARY = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/castomatrix").resolve()
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8740
-EXAMPLES = pathlib.Path(__file__).resolve().parent.parent / "examples/signing"
+ROOT = pathlib.Path(__file__).resolve().parent.parent / "examples"
+EXAMPLES = ROOT / "signing"
 REQUIRED = os.environ.get("CMX_REQUIRE_EXAMPLES") == "1"
 SOURCE_PW = os.urandom(12).hex()
+HOOK_SECRET = os.urandom(32).hex()
 # What has to be there, the key's algorithm, what installs the library, and what signs.
 LANGUAGES = {
     "node": (["node", "npm"], "EdDSA", [["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]], ["node", "sign.mjs"]),
@@ -28,6 +32,15 @@ LANGUAGES = {
     ], ["php", "sign.php"]),
     "go": (["go"], "EdDSA", [["go", "vet", "."], ["go", "build", "-o", "sign", "."]], ["./sign"]),
 }
+
+# What has to be there, what builds the receiver, and what runs it.
+RECEIVERS = {
+    "node": (["node"], [], ["node", "receive.mjs"]),
+    "python": (["python3"], [], ["python3", "-W", "error", "receive.py"]),
+    "php": (["php"], [["php", "-l", "receive.php"]], ["php", "-S", "127.0.0.1:{port}", "receive.php"]),
+    "go": (["go"], [["go", "vet", "."], ["go", "build", "-o", "receive", "."]], ["./receive"]),
+}
+TITLE = "Ana \u2013 Ploaie"
 
 
 def run(args, cwd, **env):
@@ -89,13 +102,82 @@ def check(name, work, ids):
     assert got[0] == 401, f"an unknown key: {got}"
 
 
+def hook_port(name):
+    return PORT + 10 + list(RECEIVERS).index(name)
+
+
+def until(what, done, server=None):
+    for _ in range(150):
+        if done():
+            return
+        if server and server.poll() is not None:
+            break
+        time.sleep(0.1)
+    raise RuntimeError(what)
+
+
+def is_open(port):
+    with socket.socket() as s:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def start_receiver(name, work):
+    _, build, command = RECEIVERS[name]
+    folder = work / f"hook-{name}"
+    shutil.copytree(ROOT / "webhooks" / name, folder)
+    (folder / "seen").mkdir()
+    for step in build:
+        run(step, folder)
+    port = hook_port(name)
+    env = {**os.environ, "CMX_WEBHOOK_SECRET": HOOK_SECRET, "PORT": str(port), "CMX_SEEN": str(folder / "seen")}
+    with (folder / "log").open("w") as log:
+        receiver = subprocess.Popen([a.format(port=port) for a in command], cwd=folder, env=env, stdout=log, stderr=log)
+    return receiver
+
+
+def check_receiver(name, work):
+    log = work / f"hook-{name}" / "log"
+    def post(body, age=0, secret=HOOK_SECRET):
+        t = int(time.time()) - age
+        signature = hmac.new(secret.encode(), f"{t}.{body}".encode(), hashlib.sha256).hexdigest()
+        c = http.client.HTTPConnection("127.0.0.1", hook_port(name), timeout=15)
+        c.request("POST", "/", body, {"Castomatrix-Signature": f"t={t},v1={signature}"})
+        status = c.getresponse().status
+        c.close()
+        return status
+    for line in ("on_air /premium/live", f"metadata /premium/live {TITLE}"):
+        until(f"never printed: {line}\n{log.read_text()}", lambda: line in log.read_text())
+    run([BINARY, "webhook", "test", name, "--socket", "control.sock"], work)
+    def body(number):
+        return json.dumps({"v": 1, "webhook": name, "events": [{"id": f"id-{number}", "event": "test", "at": "", "data": {"mount": f"/n{number}"}}]})
+    got = [post(body(1)), post(body(1)), post(body(2), secret="x" * 32), post(body(3), age=400), post(body(4), age=-400)]
+    assert got == [204, 204, 401, 401, 401], got
+    time.sleep(0.3)
+    printed = log.read_text()
+    times = [printed.count(f"test /n{n}") for n in (1, 2, 3, 4)]
+    assert times == [1, 0, 0, 0], f"{times}\n{printed}"
+
+
+def set_title():
+    login = base64.b64encode(f"source:{SOURCE_PW}".encode()).decode()
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=15)
+    query = urllib.parse.urlencode({"mode": "updinfo", "mount": "/premium/live", "song": TITLE, "charset": "UTF-8"})
+    c.request("GET", f"/admin/metadata?{query}", headers={"Authorization": f"Basic {login}"})
+    status = c.getresponse().status
+    assert status == 200, f"the title: {status}"
+
+
 def main():
     names = {n: [t for t in tools if not shutil.which(t)] for n, (tools, *_) in LANGUAGES.items()}
+    hooks = {n: [t for t in tools if not shutil.which(t)] for n, (tools, *_) in RECEIVERS.items()}
     failed = False
-    for name, missing in names.items():
-        if missing:
-            failed |= REQUIRED
-            print(f"{'FAIL' if REQUIRED else 'skip'}  {name}: not installed: {', '.join(missing)}")
+    for what, all_names in (("signing", names), ("webhooks", hooks)):
+        for name, missing in all_names.items():
+            if missing:
+                failed |= REQUIRED
+                print(f"{'FAIL' if REQUIRED else 'skip'}  {what} {name}: not installed: {', '.join(missing)}")
+    hooks = [n for n, missing in hooks.items() if not missing]
+    receivers = []
     with tempfile.TemporaryDirectory(prefix="cmx-examples-") as work:
         work = pathlib.Path(work)
         ids, blocks = {}, ""
@@ -105,32 +187,38 @@ def main():
             ids[algorithm] = re.search('id = "(.*)"', block)[1]
             blocks += block + "\n"
         mounts = "".join(f'[[mount]]\npath = "{m}"\nsource_password_env = "PW"\naccess = "private"\nauth = ["token"]\n' for m in ("/premium/live", "/premium/other"))
-        (work / "cmx.toml").write_text(f'[[listen]]\naddress = "127.0.0.1:{PORT}"\nroles = ["listeners", "sources"]\n'
-                                       f'[listener_tokens]\naudience = "stream.example.com"\n{blocks}{mounts}')
-        with (work / "server.log").open("w") as log:
-            server = subprocess.Popen([BINARY, "run", "--config", "cmx.toml"], cwd=work, env={**os.environ, "PW": SOURCE_PW}, stdout=log, stderr=log)
+        webhooks = "".join(f'[[webhook]]\nname = "{n}"\nurl = "http://127.0.0.1:{hook_port(n)}/"\nsecret_env = "HOOK"\n'
+                           f'events = ["metadata", "on_air", "off_air"]\nmounts = ["/premium/live"]\n' for n in hooks)
+        (work / "cmx.toml").write_text(f'[server]\ncontrol_socket = "{work}/control.sock"\n[[listen]]\naddress = "127.0.0.1:{PORT}"\nroles = ["listeners", "sources", "admin"]\n'
+                                       f'[listener_tokens]\naudience = "stream.example.com"\n{blocks}{mounts}{webhooks}')
+        server = None
         try:
-            for _ in range(100):
-                try:
-                    socket.create_connection(("127.0.0.1", PORT), 1).close()
-                    break
-                except OSError:
-                    if server.poll() is not None:
-                        break
-                    time.sleep(0.1)
-            if server.poll() is not None:
-                sys.exit((work / "server.log").read_text())
+            for name in hooks:
+                receivers.append(start_receiver(name, work))
+            for name, receiver in zip(hooks, receivers):
+                until(f"the receiver for {name} does not start", lambda: is_open(hook_port(name)), receiver)
+            with (work / "server.log").open("w") as log:
+                server = subprocess.Popen([BINARY, "run", "--config", "cmx.toml"], cwd=work, stdout=log, stderr=log,
+                                          env={**os.environ, "PW": SOURCE_PW, "HOOK": HOOK_SECRET})
+            try:
+                until("the server does not start", lambda: is_open(PORT), server)
+            except RuntimeError as e:
+                sys.exit(f"{e}\n{(work / 'server.log').read_text()}")
             source("/premium/live")
             source("/premium/other")
+            set_title()
             with concurrent.futures.ThreadPoolExecutor() as pool:
-                runs = {n: pool.submit(check, n, work, ids) for n, missing in names.items() if not missing}
+                runs = {f"signing {n}": pool.submit(check, n, work, ids) for n, missing in names.items() if not missing}
+                runs |= {f"webhooks {n}": pool.submit(check_receiver, n, work) for n in hooks}
             for name, result in runs.items():
                 error = result.exception()
                 failed |= error is not None
                 print(f"{'FAIL' if error else 'ok  '}  {name}{f': {error}' if error else ''}")
         finally:
-            server.terminate()
-            server.wait(20)
+            for process in [*receivers, server]:
+                if process:
+                    process.terminate()
+                    process.wait(20)
     sys.exit(failed)
 
 

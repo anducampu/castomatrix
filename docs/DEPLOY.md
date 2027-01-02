@@ -265,6 +265,53 @@ ENDED (UTC)          MOUNT     LISTENED  USER  ADDRESS           PLAYER      END
 - **Nobody waits for the disk.** Lines that can't be written are lost, the next one says how many (`records_lost`), and so does `castomatrix_session_records_lost_total`. The listening hours are right all the same: they don't come from the records.
 - **Against floods:** after 60 records in a minute the others of one address on one mount are only counted, in one line (`sessions_counted`). Listeners of a mobile network can share an address; they still count in the hours.
 
+### Webhooks: the server tells your website
+
+A new title, on air, off air, somebody began to listen, somebody left: the server sends it to an address of yours at once, signed, so that nobody else can tell your website something:
+
+```toml
+[[webhook]]
+name = "website"
+url = "https://www.example.com/castomatrix"
+secret_env = "CMX_WEBHOOK_WEBSITE"
+events = ["metadata", "on_air", "off_air"]     # and "session_started", "session_ended"
+mounts = ["/live", "/premium/*"]
+```
+
+Make the secret with `openssl rand -hex 32`, put it into the service's environment (`secrets.env`, [section 2](#2-a-first-configuration); not into `secrets_file`, which has only hashes), and give the same one to your website. After a change of `secrets.env` the server has to be restarted. Then try it:
+
+```console
+$ sudo castomatrix webhook test website
+website took the event: status 204, after 38 ms
+```
+
+A request looks like this:
+
+```
+POST /castomatrix HTTP/1.1
+Content-Type: application/json
+Castomatrix-Signature: t=1799096400,v1=5257a869e7…
+
+{"v":1,"webhook":"website","events":[
+  {"id":"0c9e…","event":"metadata","at":"2027-01-04T21:00:00.120Z","data":{"v":1,"mount":"/live","seq":5121,"stream_title":"Ana - First",…}}]}
+```
+
+[Complete receivers](../examples/webhooks/README.md) for Node, Python, PHP and Go check the signature. [`webhook-v1.json`](schema/webhook-v1.json) describes every event.
+
+- **Your website answers** with any status from 200 to 299, within 10 seconds. What it says doesn't matter.
+- **If it doesn't answer,** the same request comes again after 1, 5, 30 and 120 seconds, and then every 5 minutes, for a day. `408`, `429` and `5xx` count as no answer, and `Retry-After` is respected up to 5 minutes. Any other status is a no: after 5 tries those events are thrown
+  away. Redirects aren't followed.
+- **An event can come twice,** when your answer got lost. It has the same `id` then.
+- **In order, one request at a time.** What happens meanwhile goes together into the next one, up to 500 events. Listeners have requests of their own, so a title doesn't wait for them.
+- **What waits is in memory:** up to 1,000 titles and mounts on or off air, and 20,000 events of listeners (more if `max_listeners` is higher). Then the oldest go, and the next request says how many (`events_lost`). When the server stops, it sends what it can for 5 seconds; the
+  rest is lost. For accounting that must be complete, use the [session records](#listening-hours-songs-and-session-records).
+- **Nobody else waits for your website:** neither sources nor listeners.
+- **Listeners** come with the ID of the session record, `sub`, how they logged in, and the player; at the end also with duration, bytes and the reason. Never with an address or a password. It is still personal data: tell your listeners. Who was there before the webhook was set up is not reported.
+- **Against floods:** of one address on one mount 60 stays a minute are told. Of the others there is only the number (`sessions_counted`).
+- **`https://` only,** except to this machine or a private network.
+- **After a reload** what waits goes to the new address. Without the `[[webhook]]`, it is thrown away.
+- **Watch it:** `castomatrix_webhook_events_total{webhook,result="sent"|"lost"}` and `castomatrix_webhook_waiting{webhook}`. The journal says when a webhook doesn't answer, at most once a minute, and when it does again.
+
 ### Who may take over a mount
 
 By default a mount takes one source, and the next one is refused until the first leaves. With `takeover` a new source
@@ -735,7 +782,7 @@ no login: everybody in that network gets in.
   start of shutdown) on every listener. Use them for load balancers and probes.
 - **Prometheus:** `/metrics` on a `[[listen]]` block with `roles = ["metrics"]`, ideally bound to
   `127.0.0.1` (the example config does this). It covers listeners, egress, distance from live,
-  slow-client skips, the time listened, source state, relays, bytes received per mount, refused connections, auth failures, TLS handshakes and when each certificate expires.
+  slow-client skips, the time listened, source state, relays, webhooks, bytes received per mount, refused connections, auth failures, TLS handshakes and when each certificate expires.
 - **Status:** `/status-json.xsl` in Icecast's JSON shape for existing dashboards, plus the status
   page at `/`.
 - **Logs:** to the journal (`journalctl -u castomatrix`). `--log-format json` gives one JSON object

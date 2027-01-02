@@ -127,7 +127,7 @@ jobs:
           RUSTFLAGS: --cfg fuzzing -D warnings
       - run: scripts/fuzz.sh ${{ github.event_name == 'schedule' && 300 || 60 }}
 
-  # The examples for signing listener links (examples/signing), against a real server. Node, Python, PHP and Go
+  # The examples (signing listener links, receiving webhooks), against a real server. Node, Python, PHP and Go
   # are the ones of GitHub's machines; the libraries are pinned.
   examples:
     runs-on: ubuntu-latest

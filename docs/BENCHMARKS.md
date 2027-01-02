@@ -113,6 +113,20 @@ The differences in CPU time and pauses are within what two runs differ by anyway
 
 **Reading** a full directory (941 MB, 2.9 million records, in the page cache): the last 100 in 0.02 s, all of a user who isn't there in 2 s.
 
+## Webhooks for listeners
+
+2027-01-02, loopback, 5,000 listeners of a public mount, each with an address of its own. The website is told when each comes and leaves; or it takes the connection and never answers. Half of the listeners are cut at the same moment. Two runs each way.
+
+| | No webhook | Webhook | Dead website |
+| --- | --- | --- | --- |
+| CPU for a listener to come | 40, 44 µs | 40, 40 µs | 50, 40 µs |
+| Memory for each listener | 1.48, 1.53 KiB | 1.71, 1.66 KiB | 2.28, 2.13 KiB |
+| CPU in the 3 s with the cut | 0.45, 0.48 s | 0.48, 0.49 s | 0.46, 0.47 s |
+| Longest pause of who stayed | 106 ms | 106 ms | 106 ms |
+| Events that arrived, of 7,501 | – | 7,501, in 51 and 55 requests | 0; they wait |
+
+The differences in CPU time are within what two runs differ by anyway.
+
 ## Endurance
 
 Every release runs for at least 24 hours on a 1 vCPU server with about 235 listeners. Some of them come and go; the source flaps, titles change,
@@ -132,4 +146,4 @@ encoders take over, the config is reloaded, and for some hours the network loses
 - `scripts/bench-icecast-compare.sh`: the comparison with Icecast.
 - `scripts/bench-cpu-fixed-clock.sh`: servers side by side at a fixed clock.
 - `scripts/bench-tls-surge.sh`, `scripts/bench-tls-stalled.sh`: TLS handshakes. `scripts/bench-login-flood.sh`: wrong logins.
-- `scripts/bench-callback.py`: a backend that decides about listeners. `scripts/bench-streams.py`: limits of streams, and previews that end together. `scripts/bench-revoke.py`: ending all streams of a user.
+- `scripts/bench-callback.py`: a backend that decides about listeners. `scripts/bench-streams.py`: limits of streams, and previews that end together. `scripts/bench-revoke.py`: ending all streams of a user. `scripts/bench-webhooks.py`: webhooks for listeners.

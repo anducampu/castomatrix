@@ -242,6 +242,14 @@ cors_origins = []
 # allow_header = "icecast-auth-user: 1"
 # time_limit_header = "icecast-auth-timelimit"
 
+# Your website is told what happens, with signed requests (docs/DEPLOY.md; receivers in examples/webhooks):
+# [[webhook]]
+# name = "website"
+# url = "https://www.example.com/castomatrix"   # http:// only to this machine or a private network
+# secret_env = "CMX_WEBHOOK_WEBSITE"            # at least 32 characters: openssl rand -hex 32
+# events = ["metadata", "on_air", "off_air"]    # and "session_started", "session_ended": who listens, personal data
+# mounts = ["/live", "/premium/*"]
+
 # A mount that takes its stream from another server (Icecast, Castomatrix or another ICY server).
 # An encoder that publishes here replaces the relay, and gives the mount back when it leaves.
 # [[mount]]

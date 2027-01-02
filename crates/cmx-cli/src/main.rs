@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use cmx_cli::{
     audit, hash_password, hours, import, listen_key, listener_token, sessions, songs, token,
+    webhook,
 };
 use cmx_core::config::{Config, Warning};
 use logging::LogFormat;
@@ -65,6 +66,8 @@ enum Command {
     Hours(hours::Args),
     /// Show the songs, and how many heard them (as root).
     Songs(songs::Args),
+    /// Send a webhook a test event, and show what it answers (as root).
+    Webhook(webhook::Args),
     /// Show the audit log: who was on air, who changed what, refused logins (as root).
     Audit(audit::Args),
 }
@@ -130,6 +133,7 @@ fn main() -> Result<()> {
         Command::Sessions(args) => sessions::run(args),
         Command::Hours(args) => hours::run(args),
         Command::Songs(args) => songs::run(args),
+        Command::Webhook(args) => webhook::run(&args),
         Command::Audit(args) => audit::run(args),
     }
 }

@@ -44,6 +44,8 @@ pub enum Endpoint<'a> {
     Audit,
     /// `/certificates`
     Certificates,
+    /// `/webhooks/{name}/test`
+    WebhookTest(&'a str),
     /// `/reload`
     Reload,
 }
@@ -110,7 +112,7 @@ const PARTS: [(&str, Part); 4] = [
 
 impl<'a> Endpoint<'a> {
     /// Every kind, with example values, and its path in the description.
-    pub const ALL: [(Endpoint<'static>, &'static str); 20] = [
+    pub const ALL: [(Endpoint<'static>, &'static str); 21] = [
         (Endpoint::Description, "/openapi.json"),
         (Endpoint::Server, "/server"),
         (Endpoint::Mounts, "/mounts"),
@@ -130,6 +132,7 @@ impl<'a> Endpoint<'a> {
         (Endpoint::Revoke, "/sessions/revoke"),
         (Endpoint::Audit, "/audit"),
         (Endpoint::Certificates, "/certificates"),
+        (Endpoint::WebhookTest("website"), "/webhooks/{name}/test"),
         (Endpoint::Reload, "/reload"),
     ];
 
@@ -161,6 +164,9 @@ impl<'a> Endpoint<'a> {
                 }
                 if let Some(id) = rest.strip_prefix("listen-keys/") {
                     return one(id).map(Self::ListenKey);
+                }
+                if let Some(name) = rest.strip_prefix("webhooks/") {
+                    return one(name.strip_suffix("/test")?).map(Self::WebhookTest);
                 }
                 return under_mount(rest.strip_prefix("mounts")?);
             }
@@ -209,7 +215,7 @@ impl<'a> Endpoint<'a> {
             ],
             Self::Revoke => &[(Method::Post, Need::ManageKeys)],
             Self::Audit => &[(Method::Get, Need::Administer)],
-            Self::Reload => &[(Method::Post, Need::Administer)],
+            Self::Reload | Self::WebhookTest(_) => &[(Method::Post, Need::Administer)],
         }
     }
 
@@ -286,6 +292,7 @@ mod tests {
                 _ => "",
             };
             let path = path.replace("{mount}", "live").replace("{id}", id);
+            let path = path.replace("{name}", "website");
             let path = format!("/api/v1{path}");
             assert_eq!(Endpoint::find(&path), Some(endpoint), "{path}");
         }
@@ -308,6 +315,9 @@ mod tests {
             "/api/v1/sessions/",
             "/api/v1/stats",
             "/api/v1/listeners/",
+            "/api/v1/webhooks/website",
+            "/api/v1/webhooks//test",
+            "/api/v1/webhooks/a/b/test",
             "/api/v1/mounts/a//source",
             "/api/v1/mounts/../source",
         ] {

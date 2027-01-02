@@ -41,8 +41,9 @@ New on `main`: private mounts, whose listeners log in with a user name and passw
 own for a radio or an app, or are let in by your own backend, also one written for Icecast. Each user can play so many streams at once and no more.
 Who has no login can hear the first minute, and a radio with an expired subscription plays your message instead of nothing.
 The server counts the hours listened and who heard which song, and can keep a record of each listener.
+Your website is told of titles, of going on and off air, and of listeners who come and leave, with signed requests ([examples](examples/webhooks/README.md)).
 
-Planned: webhooks (v0.3); transcoding, YP, file fallbacks (v0.4); HLS, WebRTC and scale-out (v0.5+).
+Planned: transcoding, YP, file fallbacks (v0.4); HLS, WebRTC and scale-out (v0.5+).
 See [`docs/SPEC.md`](docs/SPEC.md).
 
 ## Install

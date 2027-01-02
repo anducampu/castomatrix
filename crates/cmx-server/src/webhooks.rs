@@ -314,15 +314,14 @@ impl Hook {
             // Looked up each time: a reload may have brought another address.
             let settings = self.settings();
             let (error, after) = match attempt(&settings, &batch.body, pace.limit()).await {
-                Ok(()) => {
+                Ok(_) => {
                     self.sent.fetch_add(batch.events as u64, Ordering::Relaxed);
                     lane.fine(&settings.config.name);
                     return;
                 }
-                Err(Refusal::Trouble(e, after)) => (e, after),
-                Err(Refusal::Unwanted(e)) => {
-                    unwanted += 1;
-                    (e, None)
+                Err(r) => {
+                    unwanted += u32::from(r.unwanted);
+                    (r.error, r.after)
                 }
             };
             failed += 1;
@@ -355,33 +354,49 @@ impl Hook {
 }
 
 /// Why events were not taken.
-enum Refusal {
-    /// Later it may work; the website can say when.
-    Trouble(String, Option<Duration>),
-    /// The website answers, and doesn't want them.
-    Unwanted(String),
+struct Refusal {
+    error: String,
+    status: Option<u16>,
+    /// The website answers, and doesn't want them. Else it may work later.
+    unwanted: bool,
+    /// When, as the website says.
+    after: Option<Duration>,
 }
 
-async fn attempt(settings: &Settings, body: &str, limit: Duration) -> Result<(), Refusal> {
+/// What came of a test.
+pub(crate) struct Tested {
+    pub(crate) status: Option<u16>,
+    pub(crate) error: Option<String>,
+    pub(crate) took: Duration,
+}
+
+async fn attempt(settings: &Settings, body: &str, limit: Duration) -> Result<u16, Refusal> {
     let signature = signature::header(&settings.secret, time::now() / 1000, body);
     let headers = format!("Content-Type: application/json\r\n{signature}");
     let answer = settings.client.tell(&headers, body.as_bytes());
-    let trouble = |e: String| Refusal::Trouble(e, None);
+    let trouble = |error: String| Refusal {
+        error,
+        status: None,
+        unwanted: false,
+        after: None,
+    };
     let head = match timeout(limit, answer).await {
         Ok(Ok(head)) => head,
         Ok(Err(e)) => return Err(trouble(e.to_string())),
         Err(_) => return Err(trouble(Failure::Timeout.to_string())),
     };
-    let error = format!("status {}", head.status);
-    match head.status {
-        200..=299 => Ok(()),
-        408 | 429 | 500.. => {
-            let after = head.header_str("retry-after");
-            let after = after.and_then(|s| s.trim().parse().ok());
-            Err(Refusal::Trouble(error, after.map(Duration::from_secs)))
-        }
-        _ => Err(Refusal::Unwanted(error)),
+    if (200..300).contains(&head.status) {
+        return Ok(head.status);
     }
+    let unwanted = !matches!(head.status, 408 | 429 | 500..);
+    let after = head.header_str("retry-after").filter(|_| !unwanted);
+    let after = after.and_then(|s| s.trim().parse().ok());
+    Err(Refusal {
+        error: format!("status {}", head.status),
+        status: Some(head.status),
+        unwanted,
+        after: after.map(Duration::from_secs),
+    })
 }
 
 /// How long to wait after failure number `failed`, of which `unwanted` were a clear no, with events that are
@@ -581,6 +596,28 @@ impl Webhooks {
         });
         *hook.tasks.lock().unwrap_or_else(PoisonError::into_inner) = tasks.into();
         hook
+    }
+
+    /// Sends an event to this webhook at once, past all that waits, and only once. `None`: it is off.
+    pub(crate) async fn test(&self, name: &str) -> Option<Tested> {
+        let (_, hook) = self.all().into_iter().find(|(n, _)| n == name)?;
+        let settings = hook.settings();
+        let WebhookConfig { events, mounts, .. } = &settings.config;
+        let data = json!({"events": events, "mounts": mounts}).to_string();
+        let event = json_event(&crate::sessions::new_id(), "test", time::now(), &data);
+        let body = format!(r#"{{"v":1,"webhook":"{name}","events":[{event}]}}"#);
+        let began = Instant::now();
+        let answer = attempt(&settings, &body, LIMIT).await;
+        let (status, error) = match answer {
+            Ok(status) => (Some(status), None),
+            Err(r) => (r.status, Some(r.error)),
+        };
+        let took = began.elapsed();
+        Some(Tested {
+            status,
+            error,
+            took,
+        })
     }
 
     /// Each with its name, as in the config.

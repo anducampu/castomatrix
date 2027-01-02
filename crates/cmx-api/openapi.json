@@ -266,6 +266,59 @@
         }
       }
     },
+    "/webhooks/{name}/test": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "Its name in the config file.",
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "testWebhook",
+        "summary": "Send a webhook a test event",
+        "tags": [
+          "server"
+        ],
+        "description": "One signed request with an event of the kind test, now, whatever else waits. The answer says what came of it, also if the webhook didn't take it. It isn't sent again.",
+        "x-role": "admin",
+        "responses": {
+          "200": {
+            "description": "What the webhook answered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookTested"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/reload": {
       "post": {
         "operationId": "reload",
@@ -3017,6 +3070,37 @@
             "type": "integer",
             "minimum": 0,
             "description": "Connections that came with it, sound and titles. They were ended."
+          }
+        }
+      },
+      "WebhookTested": {
+        "type": "object",
+        "description": "What came of a test event.",
+        "required": [
+          "webhook",
+          "delivered",
+          "ms"
+        ],
+        "properties": {
+          "webhook": {
+            "type": "string"
+          },
+          "delivered": {
+            "type": "boolean",
+            "description": "It answered with a status from 200 to 299."
+          },
+          "status": {
+            "type": "integer",
+            "description": "Of its answer. Missing: there was none."
+          },
+          "error": {
+            "type": "string",
+            "description": "Why it isn't delivered, for people."
+          },
+          "ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How long it took."
           }
         }
       },

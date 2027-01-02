@@ -1,0 +1,433 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/anducampu/castomatrix/blob/main/docs/schema/webhook-v1.json",
+  "title": "Castomatrix webhook request, format v1",
+  "description": "The body of a request to a [[webhook]]. Fields without a value are left out. New fields and events may be added within v1, so ignore those you don't know. The header Castomatrix-Signature is t=<Unix time in seconds>,v1=<HMAC-SHA256 of '<t>.<body>' with the webhook's secret, in hex>.",
+  "type": "object",
+  "required": [
+    "v",
+    "webhook",
+    "events"
+  ],
+  "properties": {
+    "v": {
+      "const": 1,
+      "description": "Format version."
+    },
+    "webhook": {
+      "type": "string",
+      "description": "The name of the webhook in the config file."
+    },
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "description": "In the order in which they happened. Those of listeners come in requests of their own.",
+      "items": {
+        "$ref": "#/$defs/event"
+      }
+    }
+  },
+  "$defs": {
+    "event": {
+      "type": "object",
+      "required": [
+        "id",
+        "event",
+        "at",
+        "data"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Of this event. No other event has it, on any server; if the same event comes again, it has the same."
+        },
+        "event": {
+          "type": "string",
+          "description": "What happened.",
+          "examples": [
+            "metadata",
+            "on_air",
+            "off_air",
+            "session_started",
+            "session_ended",
+            "sessions_counted",
+            "events_lost",
+            "test"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+          "description": "When it happened, in UTC."
+        },
+        "data": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "metadata"
+              }
+            }
+          },
+          "then": {
+            "description": "A new title, or its end: then there is neither title nor stream_title.",
+            "properties": {
+              "data": {
+                "$ref": "metadata-v1.json"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "on_air"
+              }
+            }
+          },
+          "then": {
+            "description": "The mount began to send sound of its own.",
+            "properties": {
+              "data": {
+                "required": [
+                  "mount",
+                  "content_type"
+                ],
+                "properties": {
+                  "mount": {
+                    "type": "string",
+                    "description": "The mount."
+                  },
+                  "content_type": {
+                    "type": "string",
+                    "description": "Such as audio/mpeg."
+                  },
+                  "codec": {
+                    "type": "string",
+                    "description": "In an Ogg stream: opus, vorbis or flac."
+                  },
+                  "bitrate_kbps": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "As the source says."
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "off_air"
+              }
+            }
+          },
+          "then": {
+            "description": "The mount stopped sending sound of its own. Its listeners may hear a fallback.",
+            "properties": {
+              "data": {
+                "required": [
+                  "mount"
+                ],
+                "properties": {
+                  "mount": {
+                    "type": "string",
+                    "description": "The mount."
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "session_started"
+              }
+            }
+          },
+          "then": {
+            "description": "Somebody began to listen.",
+            "properties": {
+              "data": {
+                "required": [
+                  "id",
+                  "session",
+                  "mount",
+                  "https",
+                  "preview"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Of this stay: the same in session_started and session_ended, and in the session record if there is one."
+                  },
+                  "session": {
+                    "type": "string",
+                    "description": "The listener's session ID (Castomatrix-Session). A player can choose it and use it again."
+                  },
+                  "mount": {
+                    "type": "string",
+                    "description": "The mount that was asked for, also if a fallback was heard."
+                  },
+                  "sub": {
+                    "type": "string",
+                    "description": "The platform's ID of the user: of their token, their listen key, or as the backend said."
+                  },
+                  "login": {
+                    "type": "string",
+                    "description": "How they logged in, on a private mount. password: with a name from the config, which is not in the record.",
+                    "examples": [
+                      "token",
+                      "key",
+                      "backend",
+                      "password"
+                    ]
+                  },
+                  "listen_key": {
+                    "type": "string",
+                    "description": "The public ID of the listen key."
+                  },
+                  "player": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "What the player calls itself (User-Agent)."
+                  },
+                  "https": {
+                    "type": "boolean"
+                  },
+                  "preview": {
+                    "type": "boolean",
+                    "description": "It was a preview of a private mount."
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "session_ended"
+              }
+            }
+          },
+          "then": {
+            "description": "They left this mount.",
+            "properties": {
+              "data": {
+                "required": [
+                  "id",
+                  "session",
+                  "mount",
+                  "https",
+                  "preview",
+                  "start",
+                  "duration_ms",
+                  "bytes",
+                  "reason"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Of this stay: the same in session_started and session_ended, and in the session record if there is one."
+                  },
+                  "session": {
+                    "type": "string",
+                    "description": "The listener's session ID (Castomatrix-Session). A player can choose it and use it again."
+                  },
+                  "mount": {
+                    "type": "string",
+                    "description": "The mount that was asked for, also if a fallback was heard."
+                  },
+                  "sub": {
+                    "type": "string",
+                    "description": "The platform's ID of the user: of their token, their listen key, or as the backend said."
+                  },
+                  "login": {
+                    "type": "string",
+                    "description": "How they logged in, on a private mount. password: with a name from the config, which is not in the record.",
+                    "examples": [
+                      "token",
+                      "key",
+                      "backend",
+                      "password"
+                    ]
+                  },
+                  "listen_key": {
+                    "type": "string",
+                    "description": "The public ID of the listen key."
+                  },
+                  "player": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "What the player calls itself (User-Agent)."
+                  },
+                  "https": {
+                    "type": "boolean"
+                  },
+                  "preview": {
+                    "type": "boolean",
+                    "description": "It was a preview of a private mount."
+                  },
+                  "start": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                    "description": "When it began on this mount."
+                  },
+                  "duration_ms": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Sound that was sent, with its titles."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "Why it ended.",
+                    "examples": [
+                      "closed",
+                      "source_gone",
+                      "source_changed",
+                      "fallback_format",
+                      "too_slow",
+                      "stalled",
+                      "write_error",
+                      "mount_removed",
+                      "disconnected",
+                      "logged_out",
+                      "time_up",
+                      "replaced",
+                      "preview_over",
+                      "moved",
+                      "server_stopped",
+                      "failed"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "sessions_counted"
+              }
+            }
+          },
+          "then": {
+            "description": "One address had more than 60 stays on one mount in a minute. For these there is neither session_started nor session_ended.",
+            "properties": {
+              "data": {
+                "required": [
+                  "mount",
+                  "since",
+                  "count"
+                ],
+                "properties": {
+                  "mount": {
+                    "type": "string",
+                    "description": "The mount."
+                  },
+                  "since": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+                    "description": "When the first of them began."
+                  },
+                  "count": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "events_lost"
+              }
+            }
+          },
+          "then": {
+            "description": "These are missing: too many waited, or they were not taken.",
+            "properties": {
+              "data": {
+                "required": [
+                  "count",
+                  "events"
+                ],
+                "properties": {
+                  "count": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "events": {
+                    "type": "object",
+                    "description": "How many of which event.",
+                    "additionalProperties": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "test"
+              }
+            }
+          },
+          "then": {
+            "description": "Sent by castomatrix webhook test.",
+            "properties": {
+              "data": {
+                "required": [
+                  "events",
+                  "mounts"
+                ],
+                "properties": {
+                  "events": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "mounts": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

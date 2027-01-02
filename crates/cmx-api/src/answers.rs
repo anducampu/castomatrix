@@ -416,6 +416,22 @@ pub struct ListenKeyRevoked<'a> {
     pub disconnected: usize,
 }
 
+/// `POST /webhooks/{name}/test`
+#[derive(Debug, Serialize)]
+pub struct WebhookTested<'a> {
+    pub webhook: &'a str,
+    /// It answered that it has the event.
+    pub delivered: bool,
+    /// Of its answer, if there was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Why not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// How long it took.
+    pub ms: u64,
+}
+
 /// `POST /sessions/revoke` takes this: exactly one of the first three.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

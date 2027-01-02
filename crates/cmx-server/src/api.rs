@@ -36,6 +36,7 @@ mod sessions;
 mod show;
 mod stats;
 mod tokens;
+mod webhooks;
 
 /// Who asks.
 #[derive(Debug, Clone)]
@@ -398,6 +399,7 @@ where
         (Endpoint::Hours, ..) => stats::hours(head, who, ctx).await,
         (Endpoint::Songs, ..) => stats::songs(head, who, ctx).await,
         (Endpoint::Revoke, ..) => sessions::revoke(stream, head, body, who, ctx).await,
+        (Endpoint::WebhookTest(name), ..) => webhooks::test(head, name, ctx).await,
         (Endpoint::Reload, ..) => reload::reload(stream, head, body, who, ctx).await,
         // Answered before this, or the endpoint has a mount and `mount` is there.
         _ => error(head, 404, "Not Found", "not_found", "no such endpoint"),

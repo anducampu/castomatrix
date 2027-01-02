@@ -407,6 +407,7 @@ fn path_of(endpoint: &Endpoint<'_>) -> String {
         _ => "",
     };
     let path = template.replace("{mount}", "live").replace("{id}", id);
+    let path = path.replace("{name}", "website");
     format!("/api/v1{path}")
 }
 
