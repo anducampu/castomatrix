@@ -1306,6 +1306,178 @@
         }
       }
     },
+    "/sessions": {
+      "get": {
+        "operationId": "listSessions",
+        "summary": "Listeners who left, the newest first",
+        "tags": [
+          "listeners"
+        ],
+        "description": "Only with [sessions] enabled = true. Personal data. A token for some mounts sees only theirs.",
+        "x-role": "operator",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Ended not before this: a day or a time in UTC, such as 2027-01-04 or 2027-01-04T19:58:02Z.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Ended before this, written the same way.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "query",
+            "description": "Only those who listened to this mount, such as /live.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sub",
+            "in": "query",
+            "description": "Only those of this user, by the platform's ID.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many, at most. There may be fewer although next is not null.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Go on where an answer ended (its next). Keep the other parameters.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A part of the records.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sessions"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/stats/hours": {
+      "get": {
+        "operationId": "getHours",
+        "summary": "Hours listened, by mount and hour, day or month",
+        "tags": [
+          "listeners"
+        ],
+        "description": "Nothing in it is about a person. The numbers of several servers can be added up, but not their peaks.",
+        "x-role": "viewer",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Periods from this time on: a day or a time in UTC, such as 2027-01-04 or 2027-01-04T19:00:00Z. Without it: 30 days before until.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Before this time, written the same way. Without it: now.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "description": "What is added up to one row. Days and months are those of UTC.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "hour",
+                "day",
+                "month"
+              ],
+              "default": "day"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "query",
+            "description": "Only this mount, such as /live. It may be gone from the config.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The hours.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Hours"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/sessions/revoke": {
       "post": {
         "operationId": "revokeSessions",
@@ -3360,6 +3532,7 @@
             "examples": [
               "view",
               "listeners",
+              "sessions",
               "tokens",
               "listen_keys",
               "audit",
@@ -3473,6 +3646,254 @@
           "version": {
             "type": "string",
             "description": "The server's."
+          }
+        }
+      },
+      "Sessions": {
+        "type": "object",
+        "description": "Records of listeners who left.",
+        "required": [
+          "enabled",
+          "sessions",
+          "next",
+          "unreadable"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Records are being written now ([sessions] enabled). Older ones may be there either way."
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Session"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ask again with cursor set to this. null: there are no more."
+          },
+          "unreadable": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Damaged lines that were passed over for this answer."
+          }
+        }
+      },
+      "Session": {
+        "description": "One line about listeners who left: a file per day in <state_dir>/sessions, and sessions in GET /api/v1/sessions. Fields without a value are left out. New fields, events and reasons may be added within v1, so ignore those you don't know.",
+        "type": "object",
+        "required": [
+          "v",
+          "at",
+          "event"
+        ],
+        "properties": {
+          "v": {
+            "const": 1,
+            "description": "Format version."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "description": "When it ended. Of records that were only counted: the last one."
+          },
+          "event": {
+            "type": "string",
+            "description": "session_ended: a listener left a mount. sessions_counted: one address had more than 60 on one mount in a minute, and these got no record of their own. records_lost: so many could not be written.",
+            "examples": [
+              "session_ended",
+              "sessions_counted",
+              "records_lost"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "Of this record. No other record has it, on any server."
+          },
+          "session": {
+            "type": "string",
+            "description": "The listener's session ID (Castomatrix-Session). A player can choose it and use it again."
+          },
+          "mount": {
+            "type": "string",
+            "description": "The mount that was asked for, also if a fallback was heard."
+          },
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "description": "When it began on this mount."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Sound that was sent, with its titles."
+          },
+          "sub": {
+            "type": "string",
+            "description": "The platform's ID of the user: of their token, their listen key, or as the backend said."
+          },
+          "login": {
+            "type": "string",
+            "description": "How they logged in, on a private mount. password: with a name from the config, which is not in the record.",
+            "examples": [
+              "token",
+              "key",
+              "backend",
+              "password"
+            ]
+          },
+          "listen_key": {
+            "type": "string",
+            "description": "The public ID of the listen key."
+          },
+          "player": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "What the player calls itself (User-Agent)."
+          },
+          "address": {
+            "type": "string",
+            "description": "The client's address, or its network, as [sessions] addresses says."
+          },
+          "address_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$",
+            "description": "Instead of the address: the same for one address (IPv6: a /64) on one day (UTC). It can't be turned back."
+          },
+          "https": {
+            "type": "boolean"
+          },
+          "preview": {
+            "type": "boolean",
+            "description": "It was a preview of a private mount."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it ended.",
+            "examples": [
+              "closed",
+              "source_gone",
+              "source_changed",
+              "fallback_format",
+              "too_slow",
+              "stalled",
+              "write_error",
+              "mount_removed",
+              "disconnected",
+              "logged_out",
+              "time_up",
+              "replaced",
+              "preview_over",
+              "moved",
+              "server_stopped",
+              "failed"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+            "description": "Of sessions_counted: the first one."
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "Hours": {
+        "type": "object",
+        "description": "How long people listened.",
+        "required": [
+          "by",
+          "since",
+          "until",
+          "periods"
+        ],
+        "properties": {
+          "by": {
+            "type": "string",
+            "enum": [
+              "hour",
+              "day",
+              "month"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "What was asked for, or 30 days."
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "What was asked for, or now."
+          },
+          "periods": {
+            "type": "array",
+            "description": "The oldest first. Where nobody listened there is none.",
+            "items": {
+              "$ref": "#/components/schemas/Period"
+            }
+          }
+        }
+      },
+      "Period": {
+        "type": "object",
+        "description": "A mount in one hour, day or month.",
+        "required": [
+          "start",
+          "mount",
+          "listened_ms",
+          "starts",
+          "short",
+          "peak",
+          "bytes"
+        ],
+        "properties": {
+          "start": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it began."
+          },
+          "mount": {
+            "type": "string",
+            "description": "The mount that was asked for, also if a fallback was heard."
+          },
+          "listened_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Time listened, by all together, in milliseconds."
+          },
+          "starts": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Connections that started."
+          },
+          "short": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How many ended within a minute."
+          },
+          "peak": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The most at once."
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Sound sent."
           }
         }
       }

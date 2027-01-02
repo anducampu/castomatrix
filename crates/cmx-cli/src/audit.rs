@@ -56,7 +56,7 @@ pub struct Args {
 }
 
 /// Milliseconds since 1970.
-fn parse_when(text: &str) -> Result<u64, String> {
+pub(crate) fn parse_when(text: &str) -> Result<u64, String> {
     time::parse(text)
         .or_else(|| {
             let ago: Duration = parse_time(text).ok()?;
@@ -69,7 +69,7 @@ fn parse_when(text: &str) -> Result<u64, String> {
 }
 
 /// For the query: everything but letters, digits and a few signs as `%xx`.
-fn encoded(text: &str) -> String {
+pub(crate) fn encoded(text: &str) -> String {
     let one = |b: u8| match b {
         b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'/' | b':' => {
             char::from(b).to_string()
@@ -141,7 +141,7 @@ fn who(v: &Value) -> String {
     }
 }
 
-fn duration(ms: u64) -> String {
+pub(crate) fn duration(ms: u64) -> String {
     let s = ms / 1000;
     match (s / 3600, s / 60 % 60, s % 60) {
         (0, 0, s) => format!("{s}s"),

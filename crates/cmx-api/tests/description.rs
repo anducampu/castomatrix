@@ -192,13 +192,23 @@ fn requests_fit_their_schemas() {
     );
 }
 
-/// The audit log's lines are described twice: for those who read the files and for those who use the API.
+/// The lines of these files are described twice: for those who read the files and for those who use the API.
 #[test]
-fn the_audit_log_has_one_format() {
-    let mut file: Value =
-        serde_json::from_str(include_str!("../../../docs/schema/audit-v1.json")).unwrap();
-    for key in ["$schema", "$id", "title"] {
-        file.as_object_mut().unwrap().remove(key);
+fn each_log_has_one_format() {
+    for (file, name) in [
+        (
+            include_str!("../../../docs/schema/audit-v1.json"),
+            "AuditEvent",
+        ),
+        (
+            include_str!("../../../docs/schema/session-v1.json"),
+            "Session",
+        ),
+    ] {
+        let mut file: Value = serde_json::from_str(file).unwrap();
+        for key in ["$schema", "$id", "title"] {
+            file.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(file, doc()["components"]["schemas"][name]);
     }
-    assert_eq!(file, doc()["components"]["schemas"]["AuditEvent"]);
 }

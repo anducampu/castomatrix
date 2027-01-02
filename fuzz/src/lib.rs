@@ -33,6 +33,7 @@ pub mod proxy_header;
 pub mod request;
 pub mod response;
 pub mod revoke;
+pub mod sessions;
 mod sync;
 pub mod tls;
 pub mod token;

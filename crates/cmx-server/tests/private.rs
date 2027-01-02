@@ -2228,6 +2228,8 @@ struct Desk {
     /// Of the website: for `/t` only.
     site: String,
     viewer: String,
+    /// For `/t` only.
+    operator: String,
     /// The ID and the text.
     key: (String, String),
 }
@@ -2262,6 +2264,7 @@ impl Desk {
             admin: token(Role::Admin, &[]),
             site: token(Role::Keys, &["/t"]),
             viewer: token(Role::Viewer, &[]),
+            operator: token(Role::Operator, &["/t"]),
             key: (key.id.clone(), secret.reveal().to_owned()),
             dir,
         }
@@ -2740,4 +2743,127 @@ async fn a_fallback_is_the_same_stay_and_after_a_preview_it_is_another() {
     for mount in ["/t", "/msg"] {
         assert!(of(mount)["bytes"].as_u64() > Some(1000), "{mount}");
     }
+}
+
+async fn ask_json(srv: &Srv, token: &str, path: &str) -> (u16, serde_json::Value) {
+    let request = format!(
+        "GET /api/v1{path} HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+        bearer(token)
+    );
+    let a = srv.send("127.0.0.1", &request).await;
+    let status = a.status();
+    (status, serde_json::from_str(&a.body().await).unwrap())
+}
+
+fn fits(answer: &serde_json::Value, name: &str) {
+    let mut schemas = boon::Schemas::new();
+    let mut compiler = boon::Compiler::new();
+    let doc = serde_json::from_str(cmx_api::OPENAPI).unwrap();
+    compiler.add_resource("api.json", doc).unwrap();
+    let at = format!("api.json#/components/schemas/{name}");
+    let schema = compiler.compile(&at, &mut schemas).unwrap();
+    if let Err(e) = schemas.validate(answer, schema) {
+        panic!("{answer}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn records_and_hours_are_there_at_once_for_those_who_may() {
+    let (platform, desk) = (Platform::new(), Desk::new("records-api"));
+    let srv = desk
+        .start(&platform, "\n[sessions]\nenabled = true\n")
+        .await;
+    for mount in ["/t", "/k"] {
+        srv.source(mount).await;
+    }
+    let token = bearer(&platform.good());
+    let other = bearer(&platform.sign(|c| c["sub"] = "u9".into()));
+    for (i, login) in [&token, &token, &other].into_iter().enumerate() {
+        let a = srv.get(1, &format!("/t?session=session-{i}"), login).await;
+        assert!(hears_bytes(a, 300).await > 0);
+    }
+    let a = srv
+        .get(3, &format!("/k?session=the-radio&key={}", desk.key.1), "")
+        .await;
+    assert!(hears_bytes(a, 300).await > 0);
+    // The server sees with its next write that they are gone.
+    for _ in 0..50 {
+        if ["/t", "/k"]
+            .iter()
+            .all(|m| srv.mounts.stats(m).unwrap().listeners == 0)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let found = async |who: &str, query: &str| {
+        let (status, answer) = ask_json(&srv, who, &format!("/sessions{query}")).await;
+        assert_eq!(status, 200, "{answer}");
+        fits(&answer, "Sessions");
+        let all = answer["sessions"].as_array().unwrap().iter();
+        let ids: Vec<_> = all
+            .map(|s| s["session"].as_str().unwrap().to_owned())
+            .collect();
+        (ids.join(" "), answer["next"].as_str().map(str::to_owned))
+    };
+    let all = "the-radio session-2 session-1 session-0";
+    assert_eq!(found(&desk.admin, "").await, (all.into(), None));
+    assert_eq!(
+        found(&desk.operator, "").await.0,
+        "session-2 session-1 session-0"
+    );
+    assert_eq!(
+        found(&desk.operator, "?mount=/t&sub=u9").await.0,
+        "session-2"
+    );
+    assert_eq!(
+        found(&desk.operator, "?sub=u123").await.0,
+        "session-1 session-0"
+    );
+    assert_eq!(found(&desk.admin, "?until=2027-01-01").await.0, "");
+    let (first, next) = found(&desk.admin, "?limit=3").await;
+    let rest = format!("?limit=3&cursor={}", next.unwrap());
+    let (rest, next) = found(&desk.admin, &rest).await;
+    assert_eq!((format!("{first} {rest}"), next), (all.into(), None));
+
+    let (status, hours) = ask_json(&srv, &desk.viewer, "/stats/hours?by=month&mount=/t").await;
+    assert_eq!(status, 200, "{hours}");
+    fits(&hours, "Hours");
+    let periods = hours["periods"].as_array().unwrap();
+    let sum = |k: &str| periods.iter().map(|p| p[k].as_u64().unwrap()).sum::<u64>();
+    assert_eq!((sum("starts"), sum("short")), (3, 3));
+    assert!(sum("listened_ms") >= 600 && sum("bytes") > 1000, "{hours}");
+
+    for (who, path, status, error) in [
+        (&desk.viewer, "/sessions", 403, "forbidden"),
+        (&desk.site, "/sessions", 403, "forbidden"),
+        (&desk.site, "/stats/hours", 403, "forbidden"),
+        (&desk.operator, "/sessions?mount=/k", 404, "unknown_mount"),
+        (&desk.admin, "/sessions?limit=0", 400, "invalid_field"),
+        (&desk.admin, "/sessions?user=u1", 400, "invalid_field"),
+        (&desk.admin, "/sessions?cursor=../x", 400, "invalid_field"),
+        (&desk.admin, "/stats/hours?by=week", 400, "invalid_field"),
+        (
+            &desk.admin,
+            "/stats/hours?since=monday",
+            400,
+            "invalid_field",
+        ),
+    ] {
+        let (got, answer) = ask_json(&srv, who, path).await;
+        assert_eq!((got, &answer["error"]), (status, &error.into()), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn without_records_the_answer_says_so() {
+    let (platform, desk) = (Platform::new(), Desk::new("records-off"));
+    let srv = desk.start(&platform, "").await;
+    srv.source("/open").await;
+    hears_bytes(srv.get(1, "/open", "").await, 300).await;
+    let (status, answer) = ask_json(&srv, &desk.admin, "/sessions").await;
+    assert_eq!((status, &answer["enabled"]), (200, &false.into()));
+    assert_eq!(answer["sessions"], serde_json::json!([]));
+    assert!(!desk.dir.join("sessions").exists());
 }

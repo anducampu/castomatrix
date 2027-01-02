@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 pub mod audit;
+mod csv;
 pub mod hash_password;
+pub mod hours;
 pub mod import;
 pub mod listen_key;
 pub mod listener_token;

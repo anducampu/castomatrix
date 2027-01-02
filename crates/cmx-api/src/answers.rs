@@ -104,6 +104,44 @@ pub struct Listeners<'a> {
     pub next: Option<String>,
 }
 
+/// What `GET /stats/hours` adds up to one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    Hour,
+    Day,
+    Month,
+}
+
+/// `GET /stats/hours`
+#[derive(Debug, Serialize)]
+pub struct Hours {
+    pub by: By,
+    /// What was asked for, or the last 30 days.
+    pub since: String,
+    pub until: String,
+    /// The oldest first. Times and mounts without a listener are not there.
+    pub periods: Vec<Period>,
+}
+
+/// A mount in one hour, day or month (UTC).
+#[derive(Debug, Serialize)]
+pub struct Period {
+    /// When it began.
+    pub start: String,
+    pub mount: String,
+    /// By all together.
+    pub listened_ms: u64,
+    /// Connections that started.
+    pub starts: u64,
+    /// Of these, how many ended within a minute.
+    pub short: u64,
+    /// The most at once.
+    pub peak: u64,
+    /// Of sound.
+    pub bytes: u64,
+}
+
 /// `PATCH /mounts/{mount}/listeners` takes this.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

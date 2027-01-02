@@ -190,6 +190,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "sessions"
+path = "fuzz_targets/sessions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "networks"
 path = "fuzz_targets/networks.rs"
 test = false

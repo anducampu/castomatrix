@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use cmx_auth::StoreError;
 use cmx_auth::stats::{HOUR, Hour, Stats, Totals};
 use cmx_auth::unix_now;
 
+use crate::audit::NotRead;
 use crate::conn::Ctx;
 use crate::mounts::MountRuntime;
 
@@ -48,6 +49,8 @@ struct Inner {
 #[derive(Debug, Default)]
 pub(crate) struct Statistics {
     inner: Mutex<Inner>,
+    /// A request is reading the file.
+    reading: AtomicBool,
     failures: AtomicU64,
 }
 
@@ -189,6 +192,40 @@ impl Inner {
             }
         }
         out
+    }
+}
+
+/// What `f` finds in the file, with everything until now. One request at a time.
+pub(crate) async fn read<T: Send + 'static>(
+    ctx: &Arc<Ctx>,
+    f: impl FnOnce(&Stats) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, NotRead> {
+    if ctx.statistics.reading.swap(true, Ordering::Acquire) {
+        return Err(NotRead::Busy);
+    }
+    let held = Arc::clone(ctx);
+    let read = move || {
+        // Also if it panics, or the client goes.
+        let _turn = Turn(&held.statistics.reading);
+        held.statistics.save_or_say(&held);
+        let inner = held.statistics.lock();
+        let File::Open(stats) = &inner.file else {
+            return Err(NotRead::Off);
+        };
+        f(stats).map_err(|e| {
+            tracing::error!("the listening hours can't be read: {e}");
+            NotRead::Failed
+        })
+    };
+    let found = tokio::task::spawn_blocking(read).await;
+    found.unwrap_or(Err(NotRead::Failed))
+}
+
+struct Turn<'a>(&'a AtomicBool);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

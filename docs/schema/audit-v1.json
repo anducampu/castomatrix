@@ -213,6 +213,7 @@
       "examples": [
         "view",
         "listeners",
+        "sessions",
         "tokens",
         "listen_keys",
         "audit",

@@ -34,6 +34,7 @@ pub(crate) mod people;
 mod reload;
 mod sessions;
 mod show;
+mod stats;
 mod tokens;
 
 /// Who asks.
@@ -202,6 +203,7 @@ fn used_for(endpoint: &Endpoint<'_>, method: Method, answer: &[u8]) -> Option<&'
             Endpoint::Tokens => "tokens",
             Endpoint::ListenKeys | Endpoint::ListenKey(_) => "listen_keys",
             Endpoint::Audit => "audit",
+            Endpoint::Sessions => "sessions",
             _ => "view",
         });
     }
@@ -380,6 +382,8 @@ where
             listen_keys::change(stream, head, body, id, who, ctx).await
         }
         (Endpoint::ListenKey(id), ..) => listen_keys::revoke(head, id, who, ctx).await,
+        (Endpoint::Sessions, ..) => sessions::list(head, who, ctx).await,
+        (Endpoint::Hours, ..) => stats::hours(head, ctx).await,
         (Endpoint::Revoke, ..) => sessions::revoke(stream, head, body, who, ctx).await,
         (Endpoint::Reload, ..) => reload::reload(stream, head, body, who, ctx).await,
         // Answered before this, or the endpoint has a mount and `mount` is there.

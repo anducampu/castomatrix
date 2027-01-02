@@ -19,11 +19,14 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::hmac;
-use cmx_audit::{Files, Limits, Login, SESSIONS_DIR, Session, SessionLine, time};
+use cmx_audit::{
+    Files, Limits, Login, Page, SESSIONS_DIR, Session, SessionLine, SessionQuery, time,
+};
 use cmx_core::config::{Addresses, ListenerAddresses, SessionsConfig};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::admission::User;
+use crate::audit::NotRead;
 use crate::conn::Peer;
 use crate::listen::End;
 use crate::lockout::Key;
@@ -41,6 +44,10 @@ const GATHER: Duration = Duration::from_secs(1);
 const BATCH: usize = 5000;
 /// How long the server waits for the last records when it stops.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How long a request waits for the last records.
+const FLUSH_WAIT: Duration = Duration::from_secs(1);
+/// How long a request may read; then it answers with what it has.
+const READ_BUDGET: Duration = Duration::from_secs(2);
 /// The key for the addresses of today, beside the records.
 const KEY_FILE: &str = "address-key";
 
@@ -135,16 +142,37 @@ pub(crate) struct Ended {
 
 enum Message {
     Ended(Box<Ended>),
+    /// Answered when everything before it is written.
+    Flush(oneshot::Sender<()>),
     /// The last one; answered when everything is written.
     Close(oneshot::Sender<()>),
 }
 
 /// The records. Does nothing until [`Self::open`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Records {
-    queue: OnceLock<SyncSender<Message>>,
+    open: OnceLock<Open>,
+    /// One request at a time reads the files.
+    reading: Arc<Semaphore>,
     shared: Arc<Shared>,
     stopping: AtomicBool,
+}
+
+impl Default for Records {
+    fn default() -> Self {
+        Self {
+            open: OnceLock::new(),
+            reading: Arc::new(Semaphore::new(1)),
+            shared: Arc::default(),
+            stopping: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Open {
+    queue: SyncSender<Message>,
+    dir: PathBuf,
 }
 
 #[derive(Debug, Default)]
@@ -177,7 +205,7 @@ impl Records {
         let writer = Writer {
             files: Files::new(dir.clone(), limits(config)),
             key: None,
-            dir,
+            dir: dir.clone(),
             shared: Arc::clone(&self.shared),
             trouble: false,
             seen: HashMap::new(),
@@ -188,7 +216,7 @@ impl Records {
             .spawn(move || writer.run(&messages));
         match started {
             Ok(_) => {
-                let _ = self.queue.set(queue);
+                let _ = self.open.set(Open { queue, dir });
             }
             Err(e) => tracing::error!(error = %e, "no session records: cannot start their thread"),
         }
@@ -200,16 +228,41 @@ impl Records {
         *current.unwrap_or_else(PoisonError::into_inner) = config;
     }
 
-    fn is_on(&self) -> bool {
-        self.queue.get().is_some() && self.shared.config().enabled
+    pub(crate) fn is_on(&self) -> bool {
+        self.open.get().is_some() && self.shared.config().enabled
     }
 
     fn push(&self, record: Ended) {
-        let Some(queue) = self.queue.get() else {
+        let Some(Open { queue, .. }) = self.open.get() else {
             return;
         };
         if queue.try_send(Message::Ended(Box::new(record))).is_err() {
             self.shared.lose(1);
+        }
+    }
+
+    /// What there is in the files, with everybody who left until now.
+    pub(crate) async fn read(&self, query: SessionQuery) -> Result<Page, NotRead> {
+        let open = self.open.get().ok_or(NotRead::Off)?;
+        let turn = Arc::clone(&self.reading).try_acquire_owned();
+        let turn = turn.map_err(|_| NotRead::Busy)?;
+        let (done, written) = oneshot::channel();
+        // Too much to do, or a slow disk: then without the last ones.
+        if open.queue.try_send(Message::Flush(done)).is_ok() {
+            let _ = tokio::time::timeout(FLUSH_WAIT, written).await;
+        }
+        let dir = open.dir.clone();
+        let read = move || {
+            let _turn = turn;
+            cmx_audit::read(&dir, &query, READ_BUDGET)
+        };
+        match tokio::task::spawn_blocking(read).await {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "the session records can't be read");
+                Err(NotRead::Failed)
+            }
+            Err(_) => Err(NotRead::Failed),
         }
     }
 
@@ -220,7 +273,7 @@ impl Records {
 
     /// Writes what is left. Not longer than [`CLOSE_WAIT`], whatever the disk does.
     pub(crate) async fn close(&self) {
-        let Some(queue) = self.queue.get() else {
+        let Some(Open { queue, .. }) = self.open.get() else {
             return;
         };
         let (done, written) = oneshot::channel();
@@ -287,6 +340,7 @@ impl Writer {
         loop {
             let mut lines = Vec::new();
             let mut close = None;
+            let mut flushed = None;
             let mut gone = false;
             let mut until = minute + MINUTE;
             loop {
@@ -298,11 +352,12 @@ impl Writer {
                         }
                         lines.extend(self.line(*r));
                     }
+                    Ok(Message::Flush(done)) => flushed = Some(done),
                     Ok(Message::Close(done)) => close = Some(done),
                     Err(RecvTimeoutError::Disconnected) => gone = true,
                     Err(RecvTimeoutError::Timeout) => break,
                 }
-                if close.is_some() || gone || lines.len() >= BATCH {
+                if close.is_some() || flushed.is_some() || gone || lines.len() >= BATCH {
                     break;
                 }
             }
@@ -313,7 +368,7 @@ impl Writer {
                 self.tidy();
             }
             self.write(lines);
-            if let Some(done) = close {
+            if let Some(done) = close.or(flushed) {
                 let _ = done.send(());
             }
             if last {

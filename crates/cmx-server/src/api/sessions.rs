@@ -1,19 +1,22 @@
-//! Ending all streams of a user, a signed token or a listen key at once.
+//! Ending all streams of a user, a signed token or a listen key at once; and the records of those who left.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::BytesMut;
 use cmx_api::answers::{Revoke, Revoked};
-use cmx_audit::{Event, Record};
+use cmx_audit::{Event, Record, SessionQuery, time};
+use cmx_auth::Permission;
 use cmx_auth::revoked::{Revocation, Whom};
 use cmx_auth::{ChangeError, Tokens, revokes_on, unix_now};
+use cmx_icy::query;
 use cmx_icy::request::RequestHead;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::show::date;
 use super::tokens::{failed, no_body, open};
 use super::{Who, error, listen_keys, ok, read_json};
+use crate::audit::NotRead;
 use crate::conn::Ctx;
 
 pub(super) async fn revoke<S>(
@@ -193,4 +196,76 @@ fn count(ctx: &Ctx, whom: &Whom, on: impl Fn(&str) -> bool) -> Option<usize> {
     let configs: Vec<_> = mounts.iter().map(|m| m.config()).collect();
     let groups: BTreeSet<&str> = configs.iter().map(|c| c.user_group()).collect();
     Some(ctx.sessions.of_user(groups.into_iter(), sub, on))
+}
+
+/// The query of `GET /sessions`, or what is wrong with it.
+fn wanted(head: &RequestHead) -> Result<SessionQuery, &'static str> {
+    let mut wanted = SessionQuery::default();
+    wanted.span.limit = cmx_api::DEFAULT_PAGE;
+    for (key, value) in head.query.as_deref().map(query::parse).unwrap_or_default() {
+        let value = std::str::from_utf8(&value).map_err(|_| "the query is not UTF-8")?;
+        let when = || time::parse(value).ok_or(super::stats::WHEN);
+        match &*key {
+            "since" => wanted.span.since = Some(when()?),
+            "until" => wanted.span.until = Some(when()?),
+            "mount" => wanted.mount = Some(value.to_owned()),
+            "sub" => wanted.sub = Some(value.to_owned()),
+            "cursor" => {
+                let e = "cursor must be the next of an answer";
+                wanted.span.cursor = Some(value.parse().map_err(|()| e)?);
+            }
+            "limit" => {
+                let limit = value.parse().ok();
+                wanted.span.limit = limit
+                    .filter(|n| (1..=cmx_api::MAX_PAGE).contains(n))
+                    .ok_or("limit must be a number from 1 to 1000")?;
+            }
+            _ => return Err("the query may have since, until, mount, sub, limit and cursor"),
+        }
+    }
+    Ok(wanted)
+}
+
+/// `GET /sessions`: the records of those who left, the newest first.
+pub(super) async fn list(head: &RequestHead, who: &Who, ctx: &Ctx) -> Vec<u8> {
+    let mut wanted = match wanted(head) {
+        Ok(wanted) => wanted,
+        Err(e) => return error(head, 400, "Bad Request", "invalid_field", e),
+    };
+    // As if there were no others.
+    if let Some(m) = &wanted.mount
+        && !who.may(Permission::Operate(m))
+    {
+        return super::unknown_mount(head);
+    }
+    wanted.only = who
+        .token()
+        .map(|t| t.mounts.clone())
+        .filter(|m| !m.is_empty());
+    let records = ctx.sessions.records();
+    let unavailable = |code, detail| error(head, 503, "Service Unavailable", code, detail);
+    let page = match records.read(wanted).await {
+        Ok(page) => page,
+        Err(NotRead::Off) => {
+            let detail = "the server has no state directory for session records";
+            return unavailable("no_session_records", detail);
+        }
+        Err(NotRead::Busy) => {
+            let detail = "another request is reading the session records; try again";
+            return unavailable("busy", detail);
+        }
+        Err(NotRead::Failed) => {
+            let detail = "the session records can't be read; the server's log says why";
+            return error(head, 500, "Internal Server Error", "failed", detail);
+        }
+    };
+    // Each line is JSON already, and goes out as it is, with fields of later versions.
+    let next = page.next.map_or("null".to_owned(), |c| format!("\"{c}\""));
+    let body = format!(
+        "{{\"enabled\":{},\"sessions\":[{}],\"next\":{next},\"unreadable\":{}}}",
+        records.is_on(),
+        page.lines.join(","),
+        page.unreadable
+    );
+    super::json(head, 200, "OK", &body)
 }

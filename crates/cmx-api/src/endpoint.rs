@@ -32,6 +32,10 @@ pub enum Endpoint<'a> {
     ListenKeys,
     /// `/listen-keys/{id}`
     ListenKey(&'a str),
+    /// `/sessions`
+    Sessions,
+    /// `/stats/hours`
+    Hours,
     /// `/sessions/revoke`
     Revoke,
     /// `/audit`
@@ -104,7 +108,7 @@ const PARTS: [(&str, Part); 4] = [
 
 impl<'a> Endpoint<'a> {
     /// Every kind, with example values, and its path in the description.
-    pub const ALL: [(Endpoint<'static>, &'static str); 17] = [
+    pub const ALL: [(Endpoint<'static>, &'static str); 19] = [
         (Endpoint::Description, "/openapi.json"),
         (Endpoint::Server, "/server"),
         (Endpoint::Mounts, "/mounts"),
@@ -118,6 +122,8 @@ impl<'a> Endpoint<'a> {
         (Endpoint::Token("7KQ2M9XA"), "/tokens/{id}"),
         (Endpoint::ListenKeys, "/listen-keys"),
         (Endpoint::ListenKey("3VX8R1TC"), "/listen-keys/{id}"),
+        (Endpoint::Sessions, "/sessions"),
+        (Endpoint::Hours, "/stats/hours"),
         (Endpoint::Revoke, "/sessions/revoke"),
         (Endpoint::Audit, "/audit"),
         (Endpoint::Certificates, "/certificates"),
@@ -136,6 +142,8 @@ impl<'a> Endpoint<'a> {
             "mounts" => Self::Mounts,
             "tokens" => Self::Tokens,
             "listen-keys" => Self::ListenKeys,
+            "sessions" => Self::Sessions,
+            "stats/hours" => Self::Hours,
             "sessions/revoke" => Self::Revoke,
             "audit" => Self::Audit,
             "certificates" => Self::Certificates,
@@ -159,9 +167,10 @@ impl<'a> Endpoint<'a> {
     pub fn methods(&self) -> &'static [(Method, Need)] {
         match self {
             Self::Description => &[(Method::Get, Need::Nothing)],
-            Self::Server | Self::Mounts | Self::Mount(_) | Self::Certificates => {
+            Self::Server | Self::Mounts | Self::Mount(_) | Self::Certificates | Self::Hours => {
                 &[(Method::Get, Need::View)]
             }
+            Self::Sessions => &[(Method::Get, Need::Operate)],
             Self::Source(_) => &[
                 (Method::Get, Need::Operate),
                 (Method::Delete, Need::Operate),
@@ -289,6 +298,8 @@ mod tests {
             "/api/v1/listen-keys/",
             "/api/v1/listen-keys/a/b",
             "/api/v1/listeners",
+            "/api/v1/sessions/",
+            "/api/v1/stats",
             "/api/v1/listeners/",
             "/api/v1/mounts/a//source",
             "/api/v1/mounts/../source",

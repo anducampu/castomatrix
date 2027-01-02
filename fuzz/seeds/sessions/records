@@ -1,0 +1,3 @@
+{"v":1,"at":"2027-01-04T19:58:02.120Z","event":"session_ended","id":"0123","session":"s-1","mount":"/a","start":"2027-01-04T19:57:02.120Z","duration_ms":60000,"bytes":960000,"sub":"u1","login":"token","player":"VLC","https":true,"preview":false,"reason":"closed"}
+{"v":1,"at":"2027-01-04T19:59:02.120Z","event":"sessions_counted","mount":"/b","since":"2027-01-04T19:58:30.000Z","count":7}
+{"v":1,"at":"2027-01-04T20:00:00.000Z","event":"records_lost","count":3}

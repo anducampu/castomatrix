@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use cmx_cli::{audit, hash_password, import, listen_key, listener_token, sessions, token};
+use cmx_cli::{audit, hash_password, hours, import, listen_key, listener_token, sessions, token};
 use cmx_core::config::{Config, Warning};
 use logging::LogFormat;
 
@@ -57,8 +57,10 @@ enum Command {
     Token(token::Args),
     /// Make, list and revoke listen keys, for radios and apps that keep one address for years (as root).
     ListenKey(listen_key::Args),
-    /// End all streams of a user at once (as root).
+    /// Show who listened, or end all streams of a user at once (as root).
     Sessions(sessions::Args),
+    /// Show how long people listened, by mount and hour, day or month (as root).
+    Hours(hours::Args),
     /// Show the audit log: who was on air, who changed what, refused logins (as root).
     Audit(audit::Args),
 }
@@ -88,11 +90,11 @@ fn main() -> Result<()> {
                 }
             }
             if let Some(dir) = &cfg.server.state_dir
-                && cfg.audit.enabled
+                && (cfg.audit.enabled || cfg.sessions.enabled)
                 && !dir.is_dir()
             {
                 tracing::warn!(
-                    "server.state_dir {} is not there: no audit log can be written, and no access tokens",
+                    "server.state_dir {} is not there: no audit log or session records can be written, and no access tokens",
                     dir.display()
                 );
                 warnings += 1;
@@ -122,6 +124,7 @@ fn main() -> Result<()> {
         Command::Token(args) => token::run(args),
         Command::ListenKey(args) => listen_key::run(args),
         Command::Sessions(args) => sessions::run(args),
+        Command::Hours(args) => hours::run(args),
         Command::Audit(args) => audit::run(args),
     }
 }
