@@ -23,7 +23,7 @@ pub use token::{
     DEFAULT_PRIORITY, NewToken, PREFIX, PRIORITIES, Permission, Presented, Role, Secret, Token,
     TokenError,
 };
-pub use tokens::{ChangeError, Position, Refused, Tokens};
+pub use tokens::{ChangeError, Position, Refused, Tokens, revokes_on};
 
 /// Seconds since 1970, the only form of time that is stored.
 pub fn unix_now() -> u64 {

@@ -28,7 +28,7 @@ impl Tokens {
         if !whom.is_valid() {
             return Err(ChangeError::BadId);
         }
-        let mounts = by.filter(|t| t.role != Role::Admin).map(own_mounts);
+        let mounts = revokes_on(by);
         let (new, gone) = self
             .revoked
             .add(whom, mounts, now)
@@ -58,6 +58,8 @@ impl Tokens {
     }
 }
 
-fn own_mounts(t: &Token) -> Vec<MountPattern> {
-    t.mounts.iter().filter_map(|m| m.parse().ok()).collect()
+/// The mounts on which `by` revokes; `None`: all.
+pub fn revokes_on(by: Option<&Token>) -> Option<Vec<MountPattern>> {
+    let own = |t: &Token| t.mounts.iter().filter_map(|m| m.parse().ok()).collect();
+    by.filter(|t| t.role != Role::Admin).map(own)
 }

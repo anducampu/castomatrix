@@ -2,6 +2,7 @@
 
 mod keys;
 mod revoking;
+pub use revoking::revokes_on;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

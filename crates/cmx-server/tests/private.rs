@@ -2533,3 +2533,33 @@ async fn a_cookie_and_a_fallback_help_nobody() {
     assert!(!public.ends().await);
     assert_eq!(srv.get(2, "/t", &cookie).await.status(), 401);
 }
+
+/// Each revocation makes everybody look again, so the next user may be gone before anybody counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_are_counted_when_many_users_end_at_once() {
+    let (platform, desk) = (Platform::new(), Desk::new("many"));
+    let srv = desk.start(&platform, "").await;
+    srv.source("/t").await;
+    let mut all = Vec::new();
+    for i in 0..60_u8 {
+        let token = bearer(&platform.sign(|c| c["sub"] = format!("many-{i}").into()));
+        all.push(srv.get(i, "/t", &token).await);
+    }
+    let bodies: Vec<_> = (0..60)
+        .map(|i| format!(r#"{{"sub": "many-{i}"}}"#))
+        .collect();
+    for some in bodies.chunks(4) {
+        let (a, b, c, d) = tokio::join!(
+            end(&srv, &desk.admin, &some[0]),
+            end(&srv, &desk.admin, &some[1]),
+            end(&srv, &desk.admin, &some[2]),
+            end(&srv, &desk.admin, &some[3])
+        );
+        for (status, answer) in [a, b, c, d] {
+            assert_eq!((status, &answer["disconnected"]), (200, &1.into()));
+        }
+    }
+    for a in &mut all {
+        assert!(a.ends().await);
+    }
+}

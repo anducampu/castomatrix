@@ -15,7 +15,7 @@ use super::show::date;
 use super::tokens::{MAX_EXPIRES_IN, failed, no_body, open};
 use super::{Who, done, error, json, ok, read_json};
 use crate::conn::Ctx;
-use crate::keyed::cut_off;
+use crate::keyed::{cut_off, here};
 
 fn shown<'a>(k: &'a ListenKey, now: u64, key: Option<&'a str>) -> answers::ListenKey<'a> {
     answers::ListenKey {
@@ -264,10 +264,12 @@ pub(super) async fn end(
     let revoked = tokio::task::spawn_blocking(move || {
         let id = owned;
         let before = keys.listen_key(by.as_deref(), &id);
+        // Those who just look again because somebody else was ended are gone before they are counted below.
+        let were = here(&server, &id);
         let result = keys.revoke_key(by.as_deref(), &id, unix_now());
         // Whatever became of the file, it is refused from now on.
         if let Ok(_) | Err(ChangeError::RevokedInMemoryOnly(_)) = result {
-            let disconnected = cut_off(&server, &id, |_| false);
+            let disconnected = cut_off(&server, &id, |_| false).max(were);
             record.at = cmx_audit::time::now();
             let name = before.map_or(String::new(), |k| k.name.clone());
             record.listen_key = Some(cmx_audit::TokenRef::new(&id, &name));

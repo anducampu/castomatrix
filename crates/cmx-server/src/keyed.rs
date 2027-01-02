@@ -147,6 +147,14 @@ impl Drop for Keyed {
     }
 }
 
+/// How many came with the key `id`, sound and titles.
+pub(crate) fn here(ctx: &Ctx, id: &str) -> usize {
+    let private = |m: &Arc<MountRuntime>| m.config().is_private();
+    let mounts = ctx.mounts.sorted();
+    let with = mounts.iter().filter(|m| private(m));
+    with.map(|m| m.keyed().with(id)).sum()
+}
+
 /// Disconnects whoever came with the key `id` to a mount that it doesn't open any more, sound and
 /// titles. Returns how many that were. Call it after the change: a client that isn't counted yet looks
 /// again once it is.

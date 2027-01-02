@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use cmx_api::answers::{Revoke, Revoked};
 use cmx_audit::{Event, Record};
 use cmx_auth::revoked::{Revocation, Whom};
-use cmx_auth::{ChangeError, Tokens, unix_now};
+use cmx_auth::{ChangeError, Tokens, revokes_on, unix_now};
 use cmx_icy::request::RequestHead;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -92,20 +92,24 @@ async fn by_sub(
     };
     let found = tokio::task::spawn_blocking(find).await;
     let found = found.map_err(|_| ChangeError::Failed)?;
-    let (mut gone, mut left) = (0, 0);
+    let (mut gone, mut left, mut trouble) = (0, 0, None);
     for key in &found {
         if keys_too {
             match listen_keys::end(Arc::clone(&tokens), &key.id, who, ctx).await {
                 Ok(_) => gone += 1,
                 // Somebody else did it meanwhile.
                 Err(ChangeError::NoSuchKey) => {}
-                Err(e) => return Err(e),
+                // The others have to go all the same.
+                Err(e) => trouble = Some(e),
             }
         } else if !key.is_expired(unix_now()) {
             left += 1;
         }
     }
     let ended = ended?;
+    if let Some(e) = trouble {
+        return Err(e);
+    }
     Ok(Revoked {
         listen_keys_revoked: gone,
         listen_keys_left: left,
@@ -130,8 +134,16 @@ async fn signed(
     // All of it there: it ends them even if nobody waits for the answer any more.
     let work = move || {
         let by = who.token();
+        // Those who just look again because somebody else was ended are gone before they are counted again.
+        let mounts = revokes_on(by.as_deref());
+        let on = |path: &str| {
+            let own = mounts.as_ref();
+            own.is_none_or(|m| m.iter().any(|p| p.contains(path)))
+        };
+        let were = count(&server, &whom, on);
         let (revoked, saved) = tokens.revoke_signed(by.as_deref(), whom, unix_now())?;
-        let streams = cut_off(&server, &revoked);
+        let streams = count(&server, revoked.whom(), on).max(were);
+        cut_off(&server, &revoked);
         let record = record(&who, &revoked, streams, saved.is_ok(), &server);
         server.audit.record(record);
         // The user is in the audit log, which has its own rules for who reads it and for how long.
@@ -164,21 +176,21 @@ fn record(
 
 /// Ends the sound and titles of whoever `revoked` is about. Call it after the change: a client that isn't
 /// counted yet looks again once it is.
-fn cut_off(ctx: &Ctx, revoked: &Revocation) -> Option<usize> {
-    let mounts = ctx.mounts.sorted();
-    let streams = match revoked.whom() {
-        Whom::Sub(sub) => {
-            let configs: Vec<_> = mounts.iter().map(|m| m.config()).collect();
-            let groups: BTreeSet<&str> = configs.iter().map(|c| c.user_group()).collect();
-            let on = |path: &str| revoked.is_for(path);
-            Some(ctx.sessions.of_user(groups.into_iter(), sub, on))
-        }
-        Whom::Token(_) => None,
-    };
-    for mount in mounts {
+fn cut_off(ctx: &Ctx, revoked: &Revocation) {
+    for mount in ctx.mounts.sorted() {
         if mount.config().is_private() && revoked.is_for(&mount.path) {
             mount.look_again();
         }
     }
-    streams
+}
+
+/// How many streams a user has on the mounts that `on` picks; `None` for a token: nobody counts by that.
+fn count(ctx: &Ctx, whom: &Whom, on: impl Fn(&str) -> bool) -> Option<usize> {
+    let Whom::Sub(sub) = whom else {
+        return None;
+    };
+    let mounts = ctx.mounts.sorted();
+    let configs: Vec<_> = mounts.iter().map(|m| m.config()).collect();
+    let groups: BTreeSet<&str> = configs.iter().map(|c| c.user_group()).collect();
+    Some(ctx.sessions.of_user(groups.into_iter(), sub, on))
 }
